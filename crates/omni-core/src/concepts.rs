@@ -105,7 +105,7 @@ pub enum Concept {
     备忘,
     /// 概念: 背德感 | 代码: builtin.sense_of_immorality
     背德感,
-    /// 概念: 背调 | 代码: builtin.h_9c01e4f3
+    /// 概念: 背调 | 代码: builtin.back_tone
     背调,
     /// 概念: 背景 | 代码: hownet.000000237195.n
     背景,
@@ -115,9 +115,9 @@ pub enum Concept {
     本地文件存储读写,
     /// 概念: 比价 | 代码: omw.13326620.n
     比价,
-    /// 概念: 笔试题 | 代码: builtin.h_50f938b8
+    /// 概念: 笔试题 | 代码: builtin.written_test_questions
     笔试题,
-    /// 概念: 笔刷 | 代码: builtin.h_1b143302
+    /// 概念: 笔刷 | 代码: builtin.brush
     笔刷,
     /// 概念: 毕业证 | 代码: omw.06478582.n
     毕业证,
@@ -149,7 +149,7 @@ pub enum Concept {
     播放列表,
     /// 概念: 播客 | 代码: omw.00968962.v
     播客,
-    /// 概念: 步骤图 | 代码: builtin.h_82316424
+    /// 概念: 步骤图 | 代码: builtin.step_diagram
     步骤图,
     /// 概念: 擦边诱惑 | 代码: builtin.temptation_on_the_edge
     擦边诱惑,
@@ -161,7 +161,7 @@ pub enum Concept {
     财务档案,
     /// 概念: 财务类型 | 代码: builtin.financial_type
     财务类型,
-    /// 概念: 裁定书 | 代码: builtin.h_395f16c2
+    /// 概念: 裁定书 | 代码: builtin.ruling
     裁定书,
     /// 概念: 采购订单 | 代码: builtin.purchase_order
     采购订单,
@@ -173,7 +173,7 @@ pub enum Concept {
     残留,
     /// 概念: 草稿 | 代码: omw.06390962.n
     草稿,
-    /// 概念: 策划库 | 代码: builtin.h_6d351b38
+    /// 概念: 策划库 | 代码: builtin.planning_library
     策划库,
     /// 概念: 策略 | 代码: omw.00473170.r
     策略,
@@ -185,13 +185,13 @@ pub enum Concept {
     拆改,
     /// 概念: 产权证 | 代码: builtin.certificate_of_property
     产权证,
-    /// 概念: 场记 | 代码: builtin.t_7749a814
+    /// 概念: 场记 | 代码: hownet.000000087916.n
     场记,
     /// 概念: 场景照 | 代码: builtin.scene_photo
     场景照,
     /// 概念: 超扁平 | 代码: builtin.superflat
     超扁平,
-    /// 概念: 超宽 | 代码: builtin.h_b8729be3
+    /// 概念: 超宽 | 代码: builtin.ultra_wide
     超宽,
     /// 概念: 超宽长条 | 代码: builtin.extra_wide_strip
     超宽长条,
@@ -199,7 +199,7 @@ pub enum Concept {
     超清1080P,
     /// 概念: 超现实CG | 代码: builtin.surreal_cg
     超现实CG,
-    /// 概念: 车船税 | 代码: builtin.h_0641b3a2
+    /// 概念: 车船税 | 代码: builtin.vehicle_and_vessel_tax
     车船税,
     /// 概念: 车牌 | 代码: omw.03661180.n
     车牌,
@@ -237,7 +237,7 @@ pub enum Concept {
     出版书,
     /// 概念: 出版状态 | 代码: builtin.publication_status
     出版状态,
-    /// 概念: 出行 | 代码: builtin.t_927fd4fb
+    /// 概念: 出行 | 代码: hownet.000000056217.v
     出行,
     /// 概念: 初稿 | 代码: hownet.000000057931.n
     初稿,
@@ -275,15 +275,15 @@ pub enum Concept {
     粗暴性爱,
     /// 概念: 粗野性交 | 代码: builtin.hardcore_sex
     粗野性交,
-    /// 概念: 错题 | 代码: builtin.h_3bd9fba9
+    /// 概念: 错题 | 代码: builtin.wrong_question
     错题,
-    /// 概念: 错题本 | 代码: builtin.h_22197cbf
+    /// 概念: 错题本 | 代码: builtin.wrong_question_book
     错题本,
     /// 概念: 答案 | 代码: omw.06743506.n
     答案,
     /// 概念: 答辩 | 代码: omw.06560254.n
     答辩,
-    /// 概念: 答辩状 | 代码: builtin.h_165bfe65
+    /// 概念: 答辩状 | 代码: builtin.reply
     答辩状,
     /// 概念: 打板 | 代码: builtin.hit_the_board
     打板,
@@ -421,11 +421,11 @@ pub enum Concept {
     发布包,
     /// 概念: 发票 | 代码: omw.06516955.n
     发票,
-    /// 概念: 法务 | 代码: builtin.h_b6f5d69c
+    /// 概念: 法务 | 代码: builtin.legal_affairs
     法务,
     /// 概念: 法语 | 代码: omw.06964901.n
     法语,
-    /// 概念: 番剧 | 代码: builtin.h_6c25a758
+    /// 概念: 番剧 | 代码: builtin.fan_opera
     番剧,
     /// 概念: 番外 | 代码: builtin.extra
     番外,
@@ -477,7 +477,7 @@ pub enum Concept {
     复古CRT,
     /// 概念: 复诊 | 代码: hownet.000000091393.v
     复诊,
-    /// 概念: 概念图 | 代码: builtin.h_b5859f45
+    /// 概念: 概念图 | 代码: builtin.concept_diagram
     概念图,
     /// 概念: 感动 | 代码: omw.01767949.v
     感动,
@@ -505,7 +505,7 @@ pub enum Concept {
     个月,
     /// 概念: 各地美食 | 代码: builtin.world_cuisine
     各地美食,
-    /// 概念: 跟拍 | 代码: builtin.h_3069fbf8
+    /// 概念: 跟拍 | 代码: builtin.follow_up
     跟拍,
     /// 概念: 工程技术 | 代码: builtin.engineering_technology
     工程技术,
@@ -531,7 +531,7 @@ pub enum Concept {
     公开,
     /// 概念: 公开课 | 代码: hownet.000000050721.n
     公开课,
-    /// 概念: 攻略 | 代码: builtin.t_d4f7151e
+    /// 概念: 攻略 | 代码: hownet.000000149346.v
     攻略,
     /// 概念: 构建 | 代码: omw.00637115.v
     构建,
@@ -577,7 +577,7 @@ pub enum Concept {
     国风水墨,
     /// 概念: 海报宣发 | 代码: builtin.poster_promo
     海报宣发,
-    /// 概念: 海外仓 | 代码: builtin.h_25d39aee
+    /// 概念: 海外仓 | 代码: builtin.overseas_warehouse
     海外仓,
     /// 概念: 函件 | 代码: omw.06623614.n
     函件,
@@ -595,7 +595,7 @@ pub enum Concept {
     航空航拍,
     /// 概念: 航拍 | 代码: hownet.000000241072.n
     航拍,
-    /// 概念: 耗材 | 代码: builtin.h_c01fea8e
+    /// 概念: 耗材 | 代码: builtin.consumables
     耗材,
     /// 概念: 合规 | 代码: builtin.compliance
     合规,
@@ -607,7 +607,7 @@ pub enum Concept {
     合同票据细分,
     /// 概念: 荷兰语 | 代码: omw.06952572.n
     荷兰语,
-    /// 概念: 盒照 | 代码: builtin.h_e0666e25
+    /// 概念: 盒照 | 代码: builtin.passport_photo
     盒照,
     /// 概念: 黑白 | 代码: omw.02666952.a
     黑白,
@@ -643,7 +643,7 @@ pub enum Concept {
     画幅,
     /// 概念: 画面倾斜 | 代码: builtin.tilted_image
     画面倾斜,
-    /// 概念: 画质 | 代码: builtin.h_77ccdb7b
+    /// 概念: 画质 | 代码: builtin.image_quality
     画质,
     /// 概念: 画质等级 | 代码: builtin.image_quality_level
     画质等级,
@@ -653,7 +653,7 @@ pub enum Concept {
     欢乐,
     /// 概念: 环境建筑 | 代码: builtin.environmental_architecture
     环境建筑,
-    /// 概念: 环境音 | 代码: builtin.h_bd82f02d
+    /// 概念: 环境音 | 代码: builtin.ambient
     环境音,
     /// 概念: 缓存 | 代码: omw.13366912.n
     缓存,
@@ -687,7 +687,7 @@ pub enum Concept {
     婚外情欲,
     /// 概念: 婚外情欲细分 | 代码: builtin.extramarital_lust_breakdown
     婚外情欲细分,
-    /// 概念: 混音 | 代码: builtin.h_f4379dff
+    /// 概念: 混音 | 代码: builtin.mix
     混音,
     /// 概念: 机翻 | 代码: builtin.machine_translation
     机翻,
@@ -753,7 +753,7 @@ pub enum Concept {
     检查单,
     /// 概念: 简历 | 代码: omw.06468403.n
     简历,
-    /// 概念: 简历库 | 代码: builtin.h_78fdc98c
+    /// 概念: 简历库 | 代码: builtin.resume_library
     简历库,
     /// 概念: 建模 | 代码: omw.00898804.n
     建模,
@@ -767,7 +767,7 @@ pub enum Concept {
     交互稿,
     /// 概念: 交响 | 代码: builtin.symphonic_music
     交响,
-    /// 概念: 角色歌 | 代码: builtin.h_727ede02
+    /// 概念: 角色歌 | 代码: builtin.character_song
     角色歌,
     /// 概念: 脚本 | 代码: omw.06756111.n
     脚本,
@@ -793,9 +793,9 @@ pub enum Concept {
     街拍抓拍,
     /// 概念: 结婚证 | 代码: omw.06551339.n
     结婚证,
-    /// 概念: 结算单 | 代码: builtin.h_d2679617
+    /// 概念: 结算单 | 代码: builtin.statement
     结算单,
-    /// 概念: 结营 | 代码: builtin.h_9c286d06
+    /// 概念: 结营 | 代码: builtin.camp_closure
     结营,
     /// 概念: 截图 | 代码: hownet.000000135085.v
     截图,
@@ -805,7 +805,7 @@ pub enum Concept {
     姐弟情色,
     /// 概念: 解谜 | 代码: builtin.puzzle_mystery
     解谜,
-    /// 概念: 解协议 | 代码: builtin.h_a3fba508
+    /// 概念: 解协议 | 代码: builtin.solution_agreement
     解协议,
     /// 概念: 金属 | 代码: omw.01527420.a
     金属,
@@ -825,7 +825,7 @@ pub enum Concept {
     惊悚,
     /// 概念: 精简优化版 | 代码: builtin.lite_version
     精简优化版,
-    /// 概念: 精修 | 代码: builtin.h_a5f7ad7e
+    /// 概念: 精修 | 代码: builtin.refined
     精修,
     /// 概念: 精选 | 代码: omw.04728604.n
     精选,
@@ -883,7 +883,7 @@ pub enum Concept {
     科普,
     /// 概念: 课表 | 代码: hownet.000000258948.n
     课表,
-    /// 概念: 课件 | 代码: builtin.h_50fc9c68
+    /// 概念: 课件 | 代码: builtin.courseware
     课件,
     /// 概念: 空姐情色 | 代码: builtin.stewardess_erotica
     空姐情色,
@@ -905,11 +905,11 @@ pub enum Concept {
     窥视暴露,
     /// 概念: 窥视暴露细分 | 代码: builtin.peep_wardrobe_malfunction_segmentation
     窥视暴露细分,
-    /// 概念: 拉丁 | 代码: hownet.000000140393.n
+    /// 概念: 拉丁 | 代码: omw.03080351.a
     拉丁,
     /// 概念: 蓝调 | 代码: builtin.blues_music
     蓝调,
-    /// 概念: 蓝光 | 代码: builtin.h_0cde1d04
+    /// 概念: 蓝光 | 代码: builtin.blu_ray
     蓝光,
     /// 概念: 蓝色 | 代码: omw.00370869.s
     蓝色,
@@ -929,7 +929,7 @@ pub enum Concept {
     连载,
     /// 概念: 连载中 | 代码: builtin.serializing
     连载中,
-    /// 概念: 联调 | 代码: builtin.h_ddcc4fe6
+    /// 概念: 联调 | 代码: builtin.joint_investigation
     联调,
     /// 概念: 恋爱 | 代码: omw.01775535.v
     恋爱,
@@ -937,7 +937,7 @@ pub enum Concept {
     恋物性癖,
     /// 概念: 量产 | 代码: omw.00914182.n
     量产,
-    /// 概念: 量房 | 代码: builtin.h_1236941e
+    /// 概念: 量房 | 代码: builtin.measuring_the_room
     量房,
     /// 概念: 聊天 | 代码: omw.01038666.v
     聊天,
@@ -947,7 +947,7 @@ pub enum Concept {
     邻里情色,
     /// 概念: 临时文件 | 代码: builtin.temporary_files
     临时文件,
-    /// 概念: 灵感图 | 代码: builtin.h_f57fb7de
+    /// 概念: 灵感图 | 代码: builtin.inspiration_map
     灵感图,
     /// 概念: 流畅360P | 代码: builtin.smooth_360p
     流畅360P,
@@ -955,7 +955,7 @@ pub enum Concept {
     流程,
     /// 概念: 流行 | 代码: omw.00337313.r
     流行,
-    /// 概念: 流转单 | 代码: builtin.h_1d451c27
+    /// 概念: 流转单 | 代码: builtin.transfer_order
     流转单,
     /// 概念: 录屏 | 代码: builtin.record_screen
     录屏,
@@ -1003,7 +1003,7 @@ pub enum Concept {
     美食,
     /// 概念: 门诊 | 代码: hownet.000000282388.n
     门诊,
-    /// 概念: 萌照 | 代码: builtin.h_32096010
+    /// 概念: 萌照 | 代码: builtin.cute_photo
     萌照,
     /// 概念: 迷奸下药 | 代码: builtin.drug_facilitated_sexual_assault
     迷奸下药,
@@ -1029,11 +1029,11 @@ pub enum Concept {
     模特车模情色,
     /// 概念: 模型 | 代码: omw.02979662.n
     模型,
-    /// 概念: 模组 | 代码: builtin.h_9ea6b481
+    /// 概念: 模组 | 代码: builtin.module
     模组,
     /// 概念: 魔幻 | 代码: hownet.000000296971.n
     魔幻,
-    /// 概念: 母带 | 代码: builtin.h_6439bcf7
+    /// 概念: 母带 | 代码: builtin.mastering
     母带,
     /// 概念: 母子情色 | 代码: builtin.mother_and_child_erotica
     母子情色,
@@ -1075,29 +1075,29 @@ pub enum Concept {
     女佣情色,
     /// 概念: 暖色调 | 代码: hownet.000000158935.n
     暖色调,
-    /// 概念: 欧美剧 | 代码: builtin.h_f8f62810
+    /// 概念: 欧美剧 | 代码: builtin.european_and_american_dramas
     欧美剧,
     /// 概念: 欧美情色 | 代码: builtin.western_erotica
     欧美情色,
     /// 概念: 偶像 | 代码: omw.03560161.n
     偶像,
-    /// 概念: 排期 | 代码: builtin.t_38cd5baa
+    /// 概念: 排期 | 代码: builtin.scheduling
     排期,
     /// 概念: 排障 | 代码: builtin.troubleshooting
     排障,
     /// 概念: 盘点 | 代码: hownet.000000212181.v
     盘点,
-    /// 概念: 盘点表 | 代码: builtin.h_d3ba69c2
+    /// 概念: 盘点表 | 代码: builtin.inventory_table
     盘点表,
-    /// 概念: 跑分 | 代码: builtin.h_e777ec10
+    /// 概念: 跑分 | 代码: builtin.running_points
     跑分,
     /// 概念: 培训 | 代码: omw.00602805.v
     培训,
-    /// 概念: 配方卡 | 代码: builtin.h_30836bb1
+    /// 概念: 配方卡 | 代码: builtin.recipe_card
     配方卡,
     /// 概念: 配色 | 代码: hownet.000000274980.v
     配色,
-    /// 概念: 配图 | 代码: builtin.h_1aba780d
+    /// 概念: 配图 | 代码: builtin.with_picture
     配图,
     /// 概念: 配置 | 代码: omw.01143409.n
     配置,
@@ -1107,7 +1107,7 @@ pub enum Concept {
     朋克,
     /// 概念: 皮克斯渲染 | 代码: builtin.pixar_rendering
     皮克斯渲染,
-    /// 概念: 片库 | 代码: builtin.h_ab5fa842
+    /// 概念: 片库 | 代码: builtin.film_library
     片库,
     /// 概念: 拼贴 | 代码: omw.03067912.n
     拼贴,
@@ -1143,7 +1143,7 @@ pub enum Concept {
     轻微过曝,
     /// 概念: 轻微欠曝 | 代码: builtin.slightly_underexposed
     轻微欠曝,
-    /// 概念: 轻小说 | 代码: builtin.h_60c63bf5
+    /// 概念: 轻小说 | 代码: builtin.light_novel
     轻小说,
     /// 概念: 清单 | 代码: hownet.000000191951.n
     清单,
@@ -1281,7 +1281,7 @@ pub enum Concept {
     设备导入,
     /// 概念: 设定 | 代码: hownet.000000256879.v
     设定,
-    /// 概念: 设定集 | 代码: builtin.h_056455e2
+    /// 概念: 设定集 | 代码: builtin.set_of_settings
     设定集,
     /// 概念: 设计稿 | 代码: builtin.design_draft
     设计稿,
@@ -1289,7 +1289,7 @@ pub enum Concept {
     设计素材,
     /// 概念: 设置 | 代码: omw.00240938.n
     设置,
-    /// 概念: 社保表 | 代码: builtin.h_70211b88
+    /// 概念: 社保表 | 代码: builtin.social_security_form
     社保表,
     /// 概念: 社保卡 | 代码: hownet.000000217510.n
     社保卡,
@@ -1439,7 +1439,7 @@ pub enum Concept {
     四格漫,
     /// 概念: 素材 | 代码: omw.06635509.n
     素材,
-    /// 概念: 素材库 | 代码: builtin.h_89e90648
+    /// 概念: 素材库 | 代码: builtin.material_library
     素材库,
     /// 概念: 算法抽象 | 代码: builtin.algorithmic_abstraction
     算法抽象,
@@ -1453,9 +1453,9 @@ pub enum Concept {
     泰语,
     /// 概念: 探店 | 代码: builtin.visit_the_store
     探店,
-    /// 概念: 汤羹 | 代码: builtin.h_c792b54d
+    /// 概念: 汤羹 | 代码: builtin.soup_soup
     汤羹,
-    /// 概念: 特别篇 | 代码: builtin.h_2ad1a072
+    /// 概念: 特别篇 | 代码: builtin.special_article
     特别篇,
     /// 概念: 特典 | 代码: builtin.special_offer
     特典,
@@ -1479,11 +1479,11 @@ pub enum Concept {
     田园,
     /// 概念: 条漫 | 代码: builtin.webtoon
     条漫,
-    /// 概念: 贴片 | 代码: builtin.h_17980a62
+    /// 概念: 贴片 | 代码: builtin.patch
     贴片,
-    /// 概念: 贴图 | 代码: builtin.h_622da046
+    /// 概念: 贴图 | 代码: builtin.texture
     贴图,
-    /// 概念: 贴纸 | 代码: builtin.h_4152c4a0
+    /// 概念: 贴纸 | 代码: builtin.sticker
     贴纸,
     /// 概念: 通讯接收 | 代码: builtin.communication_reception
     通讯接收,
@@ -1539,7 +1539,7 @@ pub enum Concept {
     推理,
     /// 概念: 脱焦 | 代码: builtin.defocused
     脱焦,
-    /// 概念: 网课 | 代码: builtin.h_b3f596ae
+    /// 概念: 网课 | 代码: builtin.online_class
     网课,
     /// 概念: 网络赌博 | 代码: builtin.online_gambling
     网络赌博,
@@ -1639,7 +1639,7 @@ pub enum Concept {
     系统报错截图,
     /// 概念: 系统镜像 | 代码: builtin.system_image
     系统镜像,
-    /// 概念: 系统流 | 代码: builtin.h_65b9b0f0
+    /// 概念: 系统流 | 代码: builtin.system_flow
     系统流,
     /// 概念: 系统生态 | 代码: builtin.system_ecology
     系统生态,
@@ -1659,7 +1659,7 @@ pub enum Concept {
     仙侠,
     /// 概念: 现场 | 代码: omw.01637583.s
     现场,
-    /// 概念: 线稿 | 代码: builtin.h_009c4d85
+    /// 概念: 线稿 | 代码: builtin.line_draft
     线稿,
     /// 概念: 乡村 | 代码: omw.02050452.a
     乡村,
@@ -1669,7 +1669,7 @@ pub enum Concept {
     相册,
     /// 概念: 像素艺术 | 代码: builtin.pixel_art
     像素艺术,
-    /// 概念: 消费贷 | 代码: builtin.h_ce691e74
+    /// 概念: 消费贷 | 代码: builtin.consumer_loan
     消费贷,
     /// 概念: 小说 | 代码: omw.03833065.n
     小说,
@@ -1717,7 +1717,7 @@ pub enum Concept {
     虚焦,
     /// 概念: 虚拟空间 | 代码: omw.03580615.n
     虚拟空间,
-    /// 概念: 续保 | 代码: builtin.h_228bcf71
+    /// 概念: 续保 | 代码: builtin.renewal
     续保,
     /// 概念: 宣传片 | 代码: builtin.promotional_video
     宣传片,
@@ -1727,9 +1727,9 @@ pub enum Concept {
     宣发图,
     /// 概念: 悬疑 | 代码: hownet.000000130740.v
     悬疑,
-    /// 概念: 选课 | 代码: builtin.h_fd17d86d
+    /// 概念: 选课 | 代码: builtin.course_selection
     选课,
-    /// 概念: 选校 | 代码: builtin.h_3f93dbe6
+    /// 概念: 选校 | 代码: builtin.school_selection
     选校,
     /// 概念: 渲染 | 代码: omw.01804753.v
     渲染,
@@ -1775,7 +1775,7 @@ pub enum Concept {
     演示文稿,
     /// 概念: 验收 | 代码: hownet.000000295329.v
     验收,
-    /// 概念: 验收单 | 代码: builtin.h_42a57eef
+    /// 概念: 验收单 | 代码: builtin.acceptance_form
     验收单,
     /// 概念: 仰视 | 代码: omw.00877083.v
     仰视,
@@ -1817,7 +1817,7 @@ pub enum Concept {
     艺术设计,
     /// 概念: 易拉宝 | 代码: builtin.roll_up_banner
     易拉宝,
-    /// 概念: 疫苗本 | 代码: builtin.h_a7dd9446
+    /// 概念: 疫苗本 | 代码: builtin.vaccine_book
     疫苗本,
     /// 概念: 意大利语 | 代码: omw.06964247.n
     意大利语,
@@ -1833,7 +1833,7 @@ pub enum Concept {
     音频扩展名,
     /// 概念: 音频细分 | 代码: builtin.audio_segmentation
     音频细分,
-    /// 概念: 音视频 | 代码: builtin.h_b89b44a5
+    /// 概念: 音视频 | 代码: builtin.audio_and_video
     音视频,
     /// 概念: 音效 | 代码: omw.05917869.n
     音效,
@@ -1917,9 +1917,9 @@ pub enum Concept {
     预付款,
     /// 概念: 预警 | 代码: omw.07225450.n
     预警,
-    /// 概念: 预算表 | 代码: builtin.h_63ee53a9
+    /// 概念: 预算表 | 代码: builtin.budget_table
     预算表,
-    /// 概念: 预约单 | 代码: builtin.h_4e489c38
+    /// 概念: 预约单 | 代码: builtin.reservation_form
     预约单,
     /// 概念: 欲望 | 代码: omw.07485626.n
     欲望,
@@ -1945,7 +1945,7 @@ pub enum Concept {
     源代码细分,
     /// 概念: 源文件 | 代码: hownet.000000194535.n
     源文件,
-    /// 概念: 约稿 | 代码: builtin.h_01e19ce1
+    /// 概念: 约稿 | 代码: builtin.appointment
     约稿,
     /// 概念: 月度 | 代码: hownet.000000160151.a
     月度,
@@ -1957,7 +1957,7 @@ pub enum Concept {
     越南语,
     /// 概念: 云同步 | 代码: builtin.cloud_sync
     云同步,
-    /// 概念: 运单 | 代码: builtin.h_d873350a
+    /// 概念: 运单 | 代码: builtin.waybill
     运单,
     /// 概念: 运动抖动 | 代码: builtin.motion_jitter
     运动抖动,
@@ -2043,15 +2043,15 @@ pub enum Concept {
     终端控制台截图,
     /// 概念: 重度猎奇 | 代码: builtin.extreme_grotesque
     重度猎奇,
-    /// 概念: 重绘 | 代码: builtin.h_f56d491d
+    /// 概念: 重绘 | 代码: builtin.redraw
     重绘,
-    /// 概念: 重疾险 | 代码: builtin.h_e215572b
+    /// 概念: 重疾险 | 代码: builtin.critical_illness
     重疾险,
     /// 概念: 重口变态 | 代码: builtin.hardcore_perversion
     重口变态,
     /// 概念: 重口猎奇 | 代码: builtin.hardcore_grotesque
     重口猎奇,
-    /// 概念: 逐字稿 | 代码: builtin.h_df527d63
+    /// 概念: 逐字稿 | 代码: builtin.verbatim
     逐字稿,
     /// 概念: 主妇情欲 | 代码: builtin.housewife_lust
     主妇情欲,
@@ -2071,7 +2071,7 @@ pub enum Concept {
     注册表,
     /// 概念: 抓包 | 代码: builtin.capture_packets
     抓包,
-    /// 概念: 追更 | 代码: builtin.h_4c091120
+    /// 概念: 追更 | 代码: builtin.chasing_more
     追更,
     /// 概念: 桌面全屏截图 | 代码: builtin.full_screen_desktop_screenshot
     桌面全屏截图,
@@ -2109,7 +2109,7 @@ pub enum Concept {
     走光露底,
     /// 概念: 走私贩私 | 代码: hownet.000000263362.v
     走私贩私,
-    /// 概念: 组件库 | 代码: builtin.h_d4bc6f4a
+    /// 概念: 组件库 | 代码: builtin.component_library
     组件库,
     /// 概念: 罪恶感 | 代码: builtin.guilt
     罪恶感,
@@ -2928,13 +2928,13 @@ impl Concept {
             Concept::悲伤 => "omw.01365785.s",
             Concept::备忘 => "builtin.memo",
             Concept::背德感 => "builtin.sense_of_immorality",
-            Concept::背调 => "builtin.h_9c01e4f3",
+            Concept::背调 => "builtin.back_tone",
             Concept::背景 => "hownet.000000237195.n",
             Concept::本地创建 => "builtin.created_locally",
             Concept::本地文件存储读写 => "builtin.local_file_i_o",
             Concept::比价 => "omw.13326620.n",
-            Concept::笔试题 => "builtin.h_50f938b8",
-            Concept::笔刷 => "builtin.h_1b143302",
+            Concept::笔试题 => "builtin.written_test_questions",
+            Concept::笔刷 => "builtin.brush",
             Concept::毕业证 => "omw.06478582.n",
             Concept::编程语言 => "omw.06898352.n",
             Concept::编制 => "omw.01671039.v",
@@ -2950,32 +2950,32 @@ impl Concept {
             Concept::波普艺术 => "builtin.pop_art",
             Concept::播放列表 => "builtin.playlist",
             Concept::播客 => "omw.00968962.v",
-            Concept::步骤图 => "builtin.h_82316424",
+            Concept::步骤图 => "builtin.step_diagram",
             Concept::擦边诱惑 => "builtin.temptation_on_the_edge",
             Concept::材质 => "hownet.000000163161.n",
             Concept::材质包 => "builtin.texture_pack",
             Concept::财务档案 => "builtin.financial_archives",
             Concept::财务类型 => "builtin.financial_type",
-            Concept::裁定书 => "builtin.h_395f16c2",
+            Concept::裁定书 => "builtin.ruling",
             Concept::采购订单 => "builtin.purchase_order",
             Concept::采样 => "omw.01195299.v",
             Concept::参考图 => "builtin.reference_picture",
             Concept::残留 => "hownet.000000173300.v",
             Concept::草稿 => "omw.06390962.n",
-            Concept::策划库 => "builtin.h_6d351b38",
+            Concept::策划库 => "builtin.planning_library",
             Concept::策略 => "omw.00473170.r",
             Concept::插画 => "omw.03561345.n",
             Concept::差异文件 => "builtin.diff_files",
             Concept::拆改 => "builtin.dismantle_and_modify",
             Concept::产权证 => "builtin.certificate_of_property",
-            Concept::场记 => "builtin.t_7749a814",
+            Concept::场记 => "hownet.000000087916.n",
             Concept::场景照 => "builtin.scene_photo",
             Concept::超扁平 => "builtin.superflat",
-            Concept::超宽 => "builtin.h_b8729be3",
+            Concept::超宽 => "builtin.ultra_wide",
             Concept::超宽长条 => "builtin.extra_wide_strip",
             Concept::超清1080P => "builtin.ultra_hd_1080p",
             Concept::超现实CG => "builtin.surreal_cg",
-            Concept::车船税 => "builtin.h_0641b3a2",
+            Concept::车船税 => "builtin.vehicle_and_vessel_tax",
             Concept::车牌 => "omw.03661180.n",
             Concept::车震 => "hownet.000000266277.n",
             Concept::成稿 => "builtin.completed_manuscript",
@@ -2994,7 +2994,7 @@ impl Concept {
             Concept::宠物照 => "builtin.pet_photos",
             Concept::出版书 => "builtin.published_book",
             Concept::出版状态 => "builtin.publication_status",
-            Concept::出行 => "builtin.t_927fd4fb",
+            Concept::出行 => "hownet.000000056217.v",
             Concept::初稿 => "hownet.000000057931.n",
             Concept::处理状态 => "builtin.processing_status",
             Concept::处女情结 => "builtin.virginity_complex",
@@ -3013,11 +3013,11 @@ impl Concept {
             Concept::磁盘映像细分 => "builtin.disk_image_segmentation",
             Concept::粗暴性爱 => "builtin.rough_sex",
             Concept::粗野性交 => "builtin.hardcore_sex",
-            Concept::错题 => "builtin.h_3bd9fba9",
-            Concept::错题本 => "builtin.h_22197cbf",
+            Concept::错题 => "builtin.wrong_question",
+            Concept::错题本 => "builtin.wrong_question_book",
             Concept::答案 => "omw.06743506.n",
             Concept::答辩 => "omw.06560254.n",
-            Concept::答辩状 => "builtin.h_165bfe65",
+            Concept::答辩状 => "builtin.reply",
             Concept::打板 => "builtin.hit_the_board",
             Concept::打码程度 => "builtin.mosaic_censorship_level",
             Concept::打样 => "omw.01745052.v",
@@ -3086,9 +3086,9 @@ impl Concept {
             Concept::俄语 => "omw.06944348.n",
             Concept::发布包 => "builtin.release_package",
             Concept::发票 => "omw.06516955.n",
-            Concept::法务 => "builtin.h_b6f5d69c",
+            Concept::法务 => "builtin.legal_affairs",
             Concept::法语 => "omw.06964901.n",
-            Concept::番剧 => "builtin.h_6c25a758",
+            Concept::番剧 => "builtin.fan_opera",
             Concept::番外 => "builtin.extra",
             Concept::翻译 => "omw.10212501.n",
             Concept::反党反政 => "builtin.anti_party_and_anti_government",
@@ -3114,7 +3114,7 @@ impl Concept {
             Concept::复古未来 => "builtin.retro_futurism",
             Concept::复古CRT => "builtin.retro_crt",
             Concept::复诊 => "hownet.000000091393.v",
-            Concept::概念图 => "builtin.h_b5859f45",
+            Concept::概念图 => "builtin.concept_diagram",
             Concept::感动 => "omw.01767949.v",
             Concept::肛交 => "omw.00849294.n",
             Concept::高饱和鲜艳 => "builtin.highly_saturated_and_vivid",
@@ -3128,7 +3128,7 @@ impl Concept {
             Concept::个税 => "builtin.personal_tax",
             Concept::个月 => "builtin.months",
             Concept::各地美食 => "builtin.world_cuisine",
-            Concept::跟拍 => "builtin.h_3069fbf8",
+            Concept::跟拍 => "builtin.follow_up",
             Concept::工程技术 => "builtin.engineering_technology",
             Concept::工程量 => "builtin.engineering_quantity",
             Concept::工具应用 => "builtin.tools_utilities",
@@ -3141,7 +3141,7 @@ impl Concept {
             Concept::公共空间暴露 => "builtin.public_exposure",
             Concept::公开 => "omw.00053394.r",
             Concept::公开课 => "hownet.000000050721.n",
-            Concept::攻略 => "builtin.t_d4f7151e",
+            Concept::攻略 => "hownet.000000149346.v",
             Concept::构建 => "omw.00637115.v",
             Concept::构图不良 => "builtin.poor_composition",
             Concept::姑侄情色 => "builtin.aunt_and_nephew_erotica",
@@ -3164,7 +3164,7 @@ impl Concept {
             Concept::国产剧 => "builtin.domestic_drama",
             Concept::国风水墨 => "builtin.chinese_style_ink_wash",
             Concept::海报宣发 => "builtin.poster_promo",
-            Concept::海外仓 => "builtin.h_25d39aee",
+            Concept::海外仓 => "builtin.overseas_warehouse",
             Concept::函件 => "omw.06623614.n",
             Concept::寒暑假 => "builtin.winter_and_summer_vacation",
             Concept::韩语 => "omw.06929171.n",
@@ -3173,13 +3173,13 @@ impl Concept {
             Concept::汉化组 => "builtin.translation_team",
             Concept::航空航拍 => "builtin.aerial_photography",
             Concept::航拍 => "hownet.000000241072.n",
-            Concept::耗材 => "builtin.h_c01fea8e",
+            Concept::耗材 => "builtin.consumables",
             Concept::合规 => "builtin.compliance",
             Concept::合同 => "omw.02702656.a",
             Concept::合同票据 => "builtin.contracts_bills",
             Concept::合同票据细分 => "builtin.contracts_bills_breakdown",
             Concept::荷兰语 => "omw.06952572.n",
-            Concept::盒照 => "builtin.h_e0666e25",
+            Concept::盒照 => "builtin.passport_photo",
             Concept::黑白 => "omw.02666952.a",
             Concept::黑色 => "omw.00389231.s",
             Concept::横屏 => "hownet.000000169382.v",
@@ -3197,12 +3197,12 @@ impl Concept {
             Concept::化学 => "omw.06084469.n",
             Concept::画幅 => "builtin.frame",
             Concept::画面倾斜 => "builtin.tilted_image",
-            Concept::画质 => "builtin.h_77ccdb7b",
+            Concept::画质 => "builtin.image_quality",
             Concept::画质等级 => "builtin.image_quality_level",
             Concept::怀旧 => "omw.00889098.s",
             Concept::欢乐 => "omw.01367651.s",
             Concept::环境建筑 => "builtin.environmental_architecture",
-            Concept::环境音 => "builtin.h_bd82f02d",
+            Concept::环境音 => "builtin.ambient",
             Concept::缓存 => "omw.13366912.n",
             Concept::换妻情欲 => "builtin.wife_swap_lust",
             Concept::黄色 => "omw.00385756.s",
@@ -3219,7 +3219,7 @@ impl Concept {
             Concept::婚纱照 => "hownet.000000099986.n",
             Concept::婚外情欲 => "builtin.extramarital_lust",
             Concept::婚外情欲细分 => "builtin.extramarital_lust_breakdown",
-            Concept::混音 => "builtin.h_f4379dff",
+            Concept::混音 => "builtin.mix",
             Concept::机翻 => "builtin.machine_translation",
             Concept::机密 => "omw.00415696.s",
             Concept::机械有机 => "builtin.mechanical_organic",
@@ -3252,14 +3252,14 @@ impl Concept {
             Concept::监控录像 => "hownet.000000211878.n",
             Concept::检查单 => "builtin.checklist",
             Concept::简历 => "omw.06468403.n",
-            Concept::简历库 => "builtin.h_78fdc98c",
+            Concept::简历库 => "builtin.resume_library",
             Concept::建模 => "omw.00898804.n",
             Concept::建筑摄影 => "builtin.architectural_photography",
             Concept::讲义 => "hownet.000000256546.n",
             Concept::交付库 => "builtin.delivery_library",
             Concept::交互稿 => "builtin.interactive_manuscript",
             Concept::交响 => "builtin.symphonic_music",
-            Concept::角色歌 => "builtin.h_727ede02",
+            Concept::角色歌 => "builtin.character_song",
             Concept::脚本 => "omw.06756111.n",
             Concept::缴费 => "omw.02251743.v",
             Concept::教案 => "hownet.000000150407.n",
@@ -3272,13 +3272,13 @@ impl Concept {
             Concept::街机 => "builtin.arcade",
             Concept::街拍抓拍 => "builtin.street_photography_candid_shots",
             Concept::结婚证 => "omw.06551339.n",
-            Concept::结算单 => "builtin.h_d2679617",
-            Concept::结营 => "builtin.h_9c286d06",
+            Concept::结算单 => "builtin.statement",
+            Concept::结营 => "builtin.camp_closure",
             Concept::截图 => "hownet.000000135085.v",
             Concept::截图细分 => "builtin.screenshot_categories",
             Concept::姐弟情色 => "builtin.sister_and_brother_erotica",
             Concept::解谜 => "builtin.puzzle_mystery",
-            Concept::解协议 => "builtin.h_a3fba508",
+            Concept::解协议 => "builtin.solution_agreement",
             Concept::金属 => "omw.01527420.a",
             Concept::金属质感 => "builtin.metallic_texture",
             Concept::紧张 => "omw.06602935.n",
@@ -3288,7 +3288,7 @@ impl Concept {
             Concept::经营 => "omw.01095966.n",
             Concept::惊悚 => "omw.00080357.s",
             Concept::精简优化版 => "builtin.lite_version",
-            Concept::精修 => "builtin.h_a5f7ad7e",
+            Concept::精修 => "builtin.refined",
             Concept::精选 => "omw.04728604.n",
             Concept::景别 => "builtin.shot_size",
             Concept::警匪 => "builtin.cops_and_robbers",
@@ -3317,7 +3317,7 @@ impl Concept {
             Concept::科幻情色 => "builtin.sci_fi_erotica",
             Concept::科普 => "hownet.000000219743.n",
             Concept::课表 => "hownet.000000258948.n",
-            Concept::课件 => "builtin.h_50fc9c68",
+            Concept::课件 => "builtin.courseware",
             Concept::空姐情色 => "builtin.stewardess_erotica",
             Concept::恐怖主义 => "omw.00759694.n",
             Concept::口交 => "omw.00854876.n",
@@ -3328,9 +3328,9 @@ impl Concept {
             Concept::快捷方式 => "builtin.shortcut",
             Concept::窥视暴露 => "builtin.peeping_wardrobe_malfunction",
             Concept::窥视暴露细分 => "builtin.peep_wardrobe_malfunction_segmentation",
-            Concept::拉丁 => "hownet.000000140393.n",
+            Concept::拉丁 => "omw.03080351.a",
             Concept::蓝调 => "builtin.blues_music",
-            Concept::蓝光 => "builtin.h_0cde1d04",
+            Concept::蓝光 => "builtin.blu_ray",
             Concept::蓝色 => "omw.00370869.s",
             Concept::冷色调 => "builtin.cool_colors",
             Concept::理财 => "hownet.000000205359.v",
@@ -3340,20 +3340,20 @@ impl Concept {
             Concept::立案 => "omw.02471690.v",
             Concept::连载 => "omw.00279075.v",
             Concept::连载中 => "builtin.serializing",
-            Concept::联调 => "builtin.h_ddcc4fe6",
+            Concept::联调 => "builtin.joint_investigation",
             Concept::恋爱 => "omw.01775535.v",
             Concept::恋物性癖 => "builtin.fetish_sexual_kink",
             Concept::量产 => "omw.00914182.n",
-            Concept::量房 => "builtin.h_1236941e",
+            Concept::量房 => "builtin.measuring_the_room",
             Concept::聊天 => "omw.01038666.v",
             Concept::聊天截图 => "builtin.chat_screenshot",
             Concept::邻里情色 => "builtin.neighborhood_erotica",
             Concept::临时文件 => "builtin.temporary_files",
-            Concept::灵感图 => "builtin.h_f57fb7de",
+            Concept::灵感图 => "builtin.inspiration_map",
             Concept::流畅360P => "builtin.smooth_360p",
             Concept::流程 => "hownet.000000183011.n",
             Concept::流行 => "omw.00337313.r",
-            Concept::流转单 => "builtin.h_1d451c27",
+            Concept::流转单 => "builtin.transfer_order",
             Concept::录屏 => "builtin.record_screen",
             Concept::录屏库 => "builtin.screen_recording_library",
             Concept::录取 => "omw.00050037.n",
@@ -3377,7 +3377,7 @@ impl Concept {
             Concept::美乳美腿 => "builtin.beautiful_breasts_and_legs",
             Concept::美食 => "omw.05751707.n",
             Concept::门诊 => "hownet.000000282388.n",
-            Concept::萌照 => "builtin.h_32096010",
+            Concept::萌照 => "builtin.cute_photo",
             Concept::迷奸下药 => "builtin.drug_facilitated_sexual_assault",
             Concept::密集排版 => "builtin.dense_typography",
             Concept::密钥 => "hownet.000000106278.n",
@@ -3390,9 +3390,9 @@ impl Concept {
             Concept::模拟卷 => "builtin.simulation_roll",
             Concept::模特车模情色 => "builtin.model_car_model_erotica",
             Concept::模型 => "omw.02979662.n",
-            Concept::模组 => "builtin.h_9ea6b481",
+            Concept::模组 => "builtin.module",
             Concept::魔幻 => "hownet.000000296971.n",
-            Concept::母带 => "builtin.h_6439bcf7",
+            Concept::母带 => "builtin.mastering",
             Concept::母子情色 => "builtin.mother_and_child_erotica",
             Concept::男老师情色 => "builtin.male_teacher_erotica",
             Concept::男上司情色 => "builtin.male_boss_erotica",
@@ -3413,23 +3413,23 @@ impl Concept {
             Concept::女同学情色 => "builtin.female_classmate_erotica",
             Concept::女佣情色 => "builtin.maid_erotica",
             Concept::暖色调 => "hownet.000000158935.n",
-            Concept::欧美剧 => "builtin.h_f8f62810",
+            Concept::欧美剧 => "builtin.european_and_american_dramas",
             Concept::欧美情色 => "builtin.western_erotica",
             Concept::偶像 => "omw.03560161.n",
-            Concept::排期 => "builtin.t_38cd5baa",
+            Concept::排期 => "builtin.scheduling",
             Concept::排障 => "builtin.troubleshooting",
             Concept::盘点 => "hownet.000000212181.v",
-            Concept::盘点表 => "builtin.h_d3ba69c2",
-            Concept::跑分 => "builtin.h_e777ec10",
+            Concept::盘点表 => "builtin.inventory_table",
+            Concept::跑分 => "builtin.running_points",
             Concept::培训 => "omw.00602805.v",
-            Concept::配方卡 => "builtin.h_30836bb1",
+            Concept::配方卡 => "builtin.recipe_card",
             Concept::配色 => "hownet.000000274980.v",
-            Concept::配图 => "builtin.h_1aba780d",
+            Concept::配图 => "builtin.with_picture",
             Concept::配置 => "omw.01143409.n",
             Concept::配置文件 => "builtin.configuration_file",
             Concept::朋克 => "builtin.punk",
             Concept::皮克斯渲染 => "builtin.pixar_rendering",
-            Concept::片库 => "builtin.h_ab5fa842",
+            Concept::片库 => "builtin.film_library",
             Concept::拼贴 => "omw.03067912.n",
             Concept::平视 => "hownet.000000115512.v",
             Concept::评审 => "hownet.000000257141.v",
@@ -3447,7 +3447,7 @@ impl Concept {
             Concept::轻松 => "omw.02230615.v",
             Concept::轻微过曝 => "builtin.slightly_overexposed",
             Concept::轻微欠曝 => "builtin.slightly_underexposed",
-            Concept::轻小说 => "builtin.h_60c63bf5",
+            Concept::轻小说 => "builtin.light_novel",
             Concept::清单 => "hownet.000000191951.n",
             Concept::情妇小三情色 => "builtin.mistress_erotica",
             Concept::情色奇遇 => "builtin.erotic_encounters",
@@ -3516,11 +3516,11 @@ impl Concept {
             Concept::少女漫 => "builtin.girls_comics",
             Concept::设备导入 => "builtin.device_import",
             Concept::设定 => "hownet.000000256879.v",
-            Concept::设定集 => "builtin.h_056455e2",
+            Concept::设定集 => "builtin.set_of_settings",
             Concept::设计稿 => "builtin.design_draft",
             Concept::设计素材 => "builtin.design_assets",
             Concept::设置 => "omw.00240938.n",
-            Concept::社保表 => "builtin.h_70211b88",
+            Concept::社保表 => "builtin.social_security_form",
             Concept::社保卡 => "hownet.000000217510.n",
             Concept::社交动态截图 => "builtin.screenshot_of_a_social_media_post",
             Concept::射击 => "omw.00122661.n",
@@ -3595,15 +3595,15 @@ impl Concept {
             Concept::思维题 => "builtin.thinking_questions",
             Concept::四格漫 => "builtin.4_koma_manga",
             Concept::素材 => "omw.06635509.n",
-            Concept::素材库 => "builtin.h_89e90648",
+            Concept::素材库 => "builtin.material_library",
             Concept::算法抽象 => "builtin.algorithmic_abstraction",
             Concept::塔防 => "builtin.tower_defense",
             Concept::拓展 => "hownet.000000140863.v",
             Concept::台账 => "builtin.ledger",
             Concept::泰语 => "omw.09734294.n",
             Concept::探店 => "builtin.visit_the_store",
-            Concept::汤羹 => "builtin.h_c792b54d",
-            Concept::特别篇 => "builtin.h_2ad1a072",
+            Concept::汤羹 => "builtin.soup_soup",
+            Concept::特别篇 => "builtin.special_article",
             Concept::特典 => "builtin.special_offer",
             Concept::特殊XP => "builtin.special_xp",
             Concept::特写 => "omw.03049695.n",
@@ -3615,9 +3615,9 @@ impl Concept {
             Concept::体育 => "omw.05756888.n",
             Concept::田园 => "omw.08645033.n",
             Concept::条漫 => "builtin.webtoon",
-            Concept::贴片 => "builtin.h_17980a62",
-            Concept::贴图 => "builtin.h_622da046",
-            Concept::贴纸 => "builtin.h_4152c4a0",
+            Concept::贴片 => "builtin.patch",
+            Concept::贴图 => "builtin.texture",
+            Concept::贴纸 => "builtin.sticker",
             Concept::通讯接收 => "builtin.communication_reception",
             Concept::同人 => "omw.09936215.n",
             Concept::同人本 => "builtin.doujinshi",
@@ -3645,7 +3645,7 @@ impl Concept {
             Concept::团建 => "hownet.000000085221.v",
             Concept::推理 => "omw.01430716.s",
             Concept::脱焦 => "builtin.defocused",
-            Concept::网课 => "builtin.h_b3f596ae",
+            Concept::网课 => "builtin.online_class",
             Concept::网络赌博 => "builtin.online_gambling",
             Concept::网络情欲 => "builtin.online_lust",
             Concept::网络通信工具 => "builtin.network_communication_tools",
@@ -3695,7 +3695,7 @@ impl Concept {
             Concept::喜剧 => "omw.07015510.n",
             Concept::系统报错截图 => "builtin.screenshot_of_the_system_error_message",
             Concept::系统镜像 => "builtin.system_image",
-            Concept::系统流 => "builtin.h_65b9b0f0",
+            Concept::系统流 => "builtin.system_flow",
             Concept::系统生态 => "builtin.system_ecology",
             Concept::系统维护 => "builtin.system_maintenance",
             Concept::系统文件 => "builtin.system_files",
@@ -3705,12 +3705,12 @@ impl Concept {
             Concept::夏季绿荫 => "builtin.summer_shade",
             Concept::仙侠 => "builtin.xianxia",
             Concept::现场 => "omw.01637583.s",
-            Concept::线稿 => "builtin.h_009c4d85",
+            Concept::线稿 => "builtin.line_draft",
             Concept::乡村 => "omw.02050452.a",
             Concept::乡间情色 => "builtin.countryside_erotica",
             Concept::相册 => "omw.06591815.n",
             Concept::像素艺术 => "builtin.pixel_art",
-            Concept::消费贷 => "builtin.h_ce691e74",
+            Concept::消费贷 => "builtin.consumer_loan",
             Concept::小说 => "omw.03833065.n",
             Concept::小姨子情色 => "builtin.wife_s_younger_sister_erotica",
             Concept::效果图 => "builtin.renderings",
@@ -3734,13 +3734,13 @@ impl Concept {
             Concept::羞耻 => "omw.14440137.n",
             Concept::虚焦 => "builtin.out_of_focus",
             Concept::虚拟空间 => "omw.03580615.n",
-            Concept::续保 => "builtin.h_228bcf71",
+            Concept::续保 => "builtin.renewal",
             Concept::宣传片 => "builtin.promotional_video",
             Concept::宣传图 => "builtin.promotional_picture",
             Concept::宣发图 => "builtin.publicity_map",
             Concept::悬疑 => "hownet.000000130740.v",
-            Concept::选课 => "builtin.h_fd17d86d",
-            Concept::选校 => "builtin.h_3f93dbe6",
+            Concept::选课 => "builtin.course_selection",
+            Concept::选校 => "builtin.school_selection",
             Concept::渲染 => "omw.01804753.v",
             Concept::学弟学妹情色 => "builtin.underclassmen_erotica",
             Concept::学科领域 => "builtin.subject_area",
@@ -3763,7 +3763,7 @@ impl Concept {
             Concept::颜射吞精 => "builtin.facial_swallowing",
             Concept::演示文稿 => "hownet.000000195814.n",
             Concept::验收 => "hownet.000000295329.v",
-            Concept::验收单 => "builtin.h_42a57eef",
+            Concept::验收单 => "builtin.acceptance_form",
             Concept::仰视 => "omw.00877083.v",
             Concept::养成 => "hownet.000000052128.v",
             Concept::养生 => "hownet.000000052148.v",
@@ -3784,7 +3784,7 @@ impl Concept {
             Concept::已完结 => "builtin.serialization_completed",
             Concept::艺术设计 => "builtin.art_design",
             Concept::易拉宝 => "builtin.roll_up_banner",
-            Concept::疫苗本 => "builtin.h_a7dd9446",
+            Concept::疫苗本 => "builtin.vaccine_book",
             Concept::意大利语 => "omw.06964247.n",
             Concept::意外险 => "builtin.accident_insurance",
             Concept::音乐 => "omw.00543233.n",
@@ -3792,7 +3792,7 @@ impl Concept {
             Concept::音频 => "omw.05056386.n",
             Concept::音频扩展名 => "builtin.audio_extensions",
             Concept::音频细分 => "builtin.audio_segmentation",
-            Concept::音视频 => "builtin.h_b89b44a5",
+            Concept::音视频 => "builtin.audio_and_video",
             Concept::音效 => "omw.05917869.n",
             Concept::银行回单 => "builtin.bank_receipt",
             Concept::银行卡 => "omw.13376426.n",
@@ -3834,8 +3834,8 @@ impl Concept {
             Concept::语音备忘 => "builtin.voice_memo",
             Concept::预付款 => "omw.13375891.n",
             Concept::预警 => "omw.07225450.n",
-            Concept::预算表 => "builtin.h_63ee53a9",
-            Concept::预约单 => "builtin.h_4e489c38",
+            Concept::预算表 => "builtin.budget_table",
+            Concept::预约单 => "builtin.reservation_form",
             Concept::欲望 => "omw.07485626.n",
             Concept::原创 => "omw.01687586.s",
             Concept::原画 => "builtin.original_painting",
@@ -3848,13 +3848,13 @@ impl Concept {
             Concept::源代码扩展名 => "builtin.source_code_extensions",
             Concept::源代码细分 => "builtin.source_code_segmentation",
             Concept::源文件 => "hownet.000000194535.n",
-            Concept::约稿 => "builtin.h_01e19ce1",
+            Concept::约稿 => "builtin.appointment",
             Concept::月度 => "hownet.000000160151.a",
             Concept::岳父岳母情色 => "builtin.father_in_law_mother_in_law_erotica",
             Concept::阅读 => "omw.00625119.v",
             Concept::越南语 => "omw.06937229.n",
             Concept::云同步 => "builtin.cloud_sync",
-            Concept::运单 => "builtin.h_d873350a",
+            Concept::运单 => "builtin.waybill",
             Concept::运动抖动 => "builtin.motion_jitter",
             Concept::运行平台 => "builtin.operating_platform",
             Concept::运行时框架 => "builtin.runtime_framework",
@@ -3897,11 +3897,11 @@ impl Concept {
             Concept::中性黑白灰 => "builtin.neutral_black_white_and_gray",
             Concept::终端控制台截图 => "builtin.screenshot_of_the_terminal_console",
             Concept::重度猎奇 => "builtin.extreme_grotesque",
-            Concept::重绘 => "builtin.h_f56d491d",
-            Concept::重疾险 => "builtin.h_e215572b",
+            Concept::重绘 => "builtin.redraw",
+            Concept::重疾险 => "builtin.critical_illness",
             Concept::重口变态 => "builtin.hardcore_perversion",
             Concept::重口猎奇 => "builtin.hardcore_grotesque",
-            Concept::逐字稿 => "builtin.h_df527d63",
+            Concept::逐字稿 => "builtin.verbatim",
             Concept::主妇情欲 => "builtin.housewife_lust",
             Concept::主色调 => "builtin.main_color",
             Concept::主食 => "hownet.000000033151.n",
@@ -3911,7 +3911,7 @@ impl Concept {
             Concept::主图 => "builtin.main_picture",
             Concept::注册表 => "omw.06507041.n",
             Concept::抓包 => "builtin.capture_packets",
-            Concept::追更 => "builtin.h_4c091120",
+            Concept::追更 => "builtin.chasing_more",
             Concept::桌面全屏截图 => "builtin.full_screen_desktop_screenshot",
             Concept::资产证明 => "builtin.proof_of_assets",
             Concept::资质 => "hownet.000000262320.n",
@@ -3930,7 +3930,7 @@ impl Concept {
             Concept::棕色 => "omw.00245112.s",
             Concept::走光露底 => "builtin.wardrobe_malfunction",
             Concept::走私贩私 => "hownet.000000263362.v",
-            Concept::组件库 => "builtin.h_d4bc6f4a",
+            Concept::组件库 => "builtin.component_library",
             Concept::罪恶感 => "builtin.guilt",
             Concept::作品集 => "builtin.portfolio",
             Concept::作品来源 => "builtin.source_of_work",
@@ -5846,7 +5846,7 @@ impl Concept {
             Concept::差异文件 => "Diff files",
             Concept::拆改 => "Dismantle and modify",
             Concept::产权证 => "Certificate of Property",
-            Concept::场记 => "T 7749a814",
+            Concept::场记 => "Continuity Notes",
             Concept::场景照 => "Scene photo",
             Concept::超扁平 => "Superflat",
             Concept::超宽 => "Ultra wide",
@@ -5872,7 +5872,7 @@ impl Concept {
             Concept::宠物照 => "Pet Photos",
             Concept::出版书 => "Published book",
             Concept::出版状态 => "Publication status",
-            Concept::出行 => "T 927fd4fb",
+            Concept::出行 => "Outings",
             Concept::初稿 => "First draft",
             Concept::处理状态 => "Processing status",
             Concept::处女情结 => "Virginity complex",
@@ -6019,7 +6019,7 @@ impl Concept {
             Concept::公共空间暴露 => "Public Exposure",
             Concept::公开 => "Public",
             Concept::公开课 => "Open class",
-            Concept::攻略 => "T d4f7151e",
+            Concept::攻略 => "Walkthrough",
             Concept::构建 => "Build",
             Concept::构图不良 => "Poor composition",
             Concept::姑侄情色 => "Aunt and nephew erotica",
@@ -6049,7 +6049,7 @@ impl Concept {
             Concept::汉化 => "Sinicization",
             Concept::汉化版 => "Localized Version",
             Concept::汉化组 => "Translation Team",
-            Concept::航空航拍 => "Aerial Photography",
+            Concept::航空航拍 => "Aerial photography",
             Concept::航拍 => "Aerial photography",
             Concept::耗材 => "Consumables",
             Concept::合规 => "Compliance",
@@ -6294,7 +6294,7 @@ impl Concept {
             Concept::欧美剧 => "European and American dramas",
             Concept::欧美情色 => "Western Erotica",
             Concept::偶像 => "Idol",
-            Concept::排期 => "T 38cd5baa",
+            Concept::排期 => "Scheduling",
             Concept::排障 => "Troubleshooting",
             Concept::盘点 => "Inventory",
             Concept::盘点表 => "Inventory table",
@@ -6688,7 +6688,7 @@ impl Concept {
             Concept::影片 => "Film",
             Concept::影视 => "Film and television",
             Concept::影视视频截图 => "Screenshots from Movies and TV Shows",
-            Concept::影音 => "audio and video",
+            Concept::影音 => "Audio and video",
             Concept::影音创作 => "Video creation",
             Concept::硬件加速与3D图形 => "Hardware Acceleration & 3D Graphics",
             Concept::用品 => "Supplies",
@@ -7040,7 +7040,7 @@ impl Concept {
             Concept::Origin => "Origin",
             Concept::otf => "otf",
             Concept::ova => "ova",
-            Concept::patch => "patch",
+            Concept::patch => "Patch",
             Concept::PC => "PC",
             Concept::pcap => "pcap",
             Concept::pcapng => "pcapng",
@@ -8683,13 +8683,13 @@ impl Concept {
             "omw.01365785.s" => Some(Concept::悲伤),
             "builtin.memo" => Some(Concept::备忘),
             "builtin.sense_of_immorality" => Some(Concept::背德感),
-            "builtin.h_9c01e4f3" => Some(Concept::背调),
+            "builtin.back_tone" => Some(Concept::背调),
             "hownet.000000237195.n" => Some(Concept::背景),
             "builtin.created_locally" => Some(Concept::本地创建),
             "builtin.local_file_i_o" => Some(Concept::本地文件存储读写),
             "omw.13326620.n" => Some(Concept::比价),
-            "builtin.h_50f938b8" => Some(Concept::笔试题),
-            "builtin.h_1b143302" => Some(Concept::笔刷),
+            "builtin.written_test_questions" => Some(Concept::笔试题),
+            "builtin.brush" => Some(Concept::笔刷),
             "omw.06478582.n" => Some(Concept::毕业证),
             "omw.06898352.n" => Some(Concept::编程语言),
             "omw.01671039.v" => Some(Concept::编制),
@@ -8705,32 +8705,32 @@ impl Concept {
             "builtin.pop_art" => Some(Concept::波普艺术),
             "builtin.playlist" => Some(Concept::播放列表),
             "omw.00968962.v" => Some(Concept::播客),
-            "builtin.h_82316424" => Some(Concept::步骤图),
+            "builtin.step_diagram" => Some(Concept::步骤图),
             "builtin.temptation_on_the_edge" => Some(Concept::擦边诱惑),
             "hownet.000000163161.n" => Some(Concept::材质),
             "builtin.texture_pack" => Some(Concept::材质包),
             "builtin.financial_archives" => Some(Concept::财务档案),
             "builtin.financial_type" => Some(Concept::财务类型),
-            "builtin.h_395f16c2" => Some(Concept::裁定书),
+            "builtin.ruling" => Some(Concept::裁定书),
             "builtin.purchase_order" => Some(Concept::采购订单),
             "omw.01195299.v" => Some(Concept::采样),
             "builtin.reference_picture" => Some(Concept::参考图),
             "hownet.000000173300.v" => Some(Concept::残留),
             "omw.06390962.n" => Some(Concept::草稿),
-            "builtin.h_6d351b38" => Some(Concept::策划库),
+            "builtin.planning_library" => Some(Concept::策划库),
             "omw.00473170.r" => Some(Concept::策略),
             "omw.03561345.n" => Some(Concept::插画),
             "builtin.diff_files" => Some(Concept::差异文件),
             "builtin.dismantle_and_modify" => Some(Concept::拆改),
             "builtin.certificate_of_property" => Some(Concept::产权证),
-            "builtin.t_7749a814" => Some(Concept::场记),
+            "hownet.000000087916.n" => Some(Concept::场记),
             "builtin.scene_photo" => Some(Concept::场景照),
             "builtin.superflat" => Some(Concept::超扁平),
-            "builtin.h_b8729be3" => Some(Concept::超宽),
+            "builtin.ultra_wide" => Some(Concept::超宽),
             "builtin.extra_wide_strip" => Some(Concept::超宽长条),
             "builtin.ultra_hd_1080p" => Some(Concept::超清1080P),
             "builtin.surreal_cg" => Some(Concept::超现实CG),
-            "builtin.h_0641b3a2" => Some(Concept::车船税),
+            "builtin.vehicle_and_vessel_tax" => Some(Concept::车船税),
             "omw.03661180.n" => Some(Concept::车牌),
             "hownet.000000266277.n" => Some(Concept::车震),
             "builtin.completed_manuscript" => Some(Concept::成稿),
@@ -8749,7 +8749,7 @@ impl Concept {
             "builtin.pet_photos" => Some(Concept::宠物照),
             "builtin.published_book" => Some(Concept::出版书),
             "builtin.publication_status" => Some(Concept::出版状态),
-            "builtin.t_927fd4fb" => Some(Concept::出行),
+            "hownet.000000056217.v" => Some(Concept::出行),
             "hownet.000000057931.n" => Some(Concept::初稿),
             "builtin.processing_status" => Some(Concept::处理状态),
             "builtin.virginity_complex" => Some(Concept::处女情结),
@@ -8768,11 +8768,11 @@ impl Concept {
             "builtin.disk_image_segmentation" => Some(Concept::磁盘映像细分),
             "builtin.rough_sex" => Some(Concept::粗暴性爱),
             "builtin.hardcore_sex" => Some(Concept::粗野性交),
-            "builtin.h_3bd9fba9" => Some(Concept::错题),
-            "builtin.h_22197cbf" => Some(Concept::错题本),
+            "builtin.wrong_question" => Some(Concept::错题),
+            "builtin.wrong_question_book" => Some(Concept::错题本),
             "omw.06743506.n" => Some(Concept::答案),
             "omw.06560254.n" => Some(Concept::答辩),
-            "builtin.h_165bfe65" => Some(Concept::答辩状),
+            "builtin.reply" => Some(Concept::答辩状),
             "builtin.hit_the_board" => Some(Concept::打板),
             "builtin.mosaic_censorship_level" => Some(Concept::打码程度),
             "omw.01745052.v" => Some(Concept::打样),
@@ -8840,9 +8840,9 @@ impl Concept {
             "omw.06944348.n" => Some(Concept::俄语),
             "builtin.release_package" => Some(Concept::发布包),
             "omw.06516955.n" => Some(Concept::发票),
-            "builtin.h_b6f5d69c" => Some(Concept::法务),
+            "builtin.legal_affairs" => Some(Concept::法务),
             "omw.06964901.n" => Some(Concept::法语),
-            "builtin.h_6c25a758" => Some(Concept::番剧),
+            "builtin.fan_opera" => Some(Concept::番剧),
             "builtin.extra" => Some(Concept::番外),
             "omw.10212501.n" => Some(Concept::翻译),
             "builtin.anti_party_and_anti_government" => Some(Concept::反党反政),
@@ -8868,7 +8868,7 @@ impl Concept {
             "builtin.retro_futurism" => Some(Concept::复古未来),
             "builtin.retro_crt" => Some(Concept::复古CRT),
             "hownet.000000091393.v" => Some(Concept::复诊),
-            "builtin.h_b5859f45" => Some(Concept::概念图),
+            "builtin.concept_diagram" => Some(Concept::概念图),
             "omw.01767949.v" => Some(Concept::感动),
             "omw.00849294.n" => Some(Concept::肛交),
             "builtin.highly_saturated_and_vivid" => Some(Concept::高饱和鲜艳),
@@ -8882,7 +8882,7 @@ impl Concept {
             "builtin.personal_tax" => Some(Concept::个税),
             "builtin.months" => Some(Concept::个月),
             "builtin.world_cuisine" => Some(Concept::各地美食),
-            "builtin.h_3069fbf8" => Some(Concept::跟拍),
+            "builtin.follow_up" => Some(Concept::跟拍),
             "builtin.engineering_technology" => Some(Concept::工程技术),
             "builtin.engineering_quantity" => Some(Concept::工程量),
             "builtin.tools_utilities" => Some(Concept::工具应用),
@@ -8895,7 +8895,7 @@ impl Concept {
             "builtin.public_exposure" => Some(Concept::公共空间暴露),
             "omw.00053394.r" => Some(Concept::公开),
             "hownet.000000050721.n" => Some(Concept::公开课),
-            "builtin.t_d4f7151e" => Some(Concept::攻略),
+            "hownet.000000149346.v" => Some(Concept::攻略),
             "omw.00637115.v" => Some(Concept::构建),
             "builtin.poor_composition" => Some(Concept::构图不良),
             "builtin.aunt_and_nephew_erotica" => Some(Concept::姑侄情色),
@@ -8918,7 +8918,7 @@ impl Concept {
             "builtin.domestic_drama" => Some(Concept::国产剧),
             "builtin.chinese_style_ink_wash" => Some(Concept::国风水墨),
             "builtin.poster_promo" => Some(Concept::海报宣发),
-            "builtin.h_25d39aee" => Some(Concept::海外仓),
+            "builtin.overseas_warehouse" => Some(Concept::海外仓),
             "omw.06623614.n" => Some(Concept::函件),
             "builtin.winter_and_summer_vacation" => Some(Concept::寒暑假),
             "omw.06929171.n" => Some(Concept::韩语),
@@ -8927,13 +8927,13 @@ impl Concept {
             "builtin.translation_team" => Some(Concept::汉化组),
             "builtin.aerial_photography" => Some(Concept::航空航拍),
             "hownet.000000241072.n" => Some(Concept::航拍),
-            "builtin.h_c01fea8e" => Some(Concept::耗材),
+            "builtin.consumables" => Some(Concept::耗材),
             "builtin.compliance" => Some(Concept::合规),
             "omw.02702656.a" => Some(Concept::合同),
             "builtin.contracts_bills" => Some(Concept::合同票据),
             "builtin.contracts_bills_breakdown" => Some(Concept::合同票据细分),
             "omw.06952572.n" => Some(Concept::荷兰语),
-            "builtin.h_e0666e25" => Some(Concept::盒照),
+            "builtin.passport_photo" => Some(Concept::盒照),
             "omw.02666952.a" => Some(Concept::黑白),
             "omw.00389231.s" => Some(Concept::黑色),
             "hownet.000000169382.v" => Some(Concept::横屏),
@@ -8951,12 +8951,12 @@ impl Concept {
             "omw.06084469.n" => Some(Concept::化学),
             "builtin.frame" => Some(Concept::画幅),
             "builtin.tilted_image" => Some(Concept::画面倾斜),
-            "builtin.h_77ccdb7b" => Some(Concept::画质),
+            "builtin.image_quality" => Some(Concept::画质),
             "builtin.image_quality_level" => Some(Concept::画质等级),
             "omw.00889098.s" => Some(Concept::怀旧),
             "omw.01367651.s" => Some(Concept::欢乐),
             "builtin.environmental_architecture" => Some(Concept::环境建筑),
-            "builtin.h_bd82f02d" => Some(Concept::环境音),
+            "builtin.ambient" => Some(Concept::环境音),
             "omw.13366912.n" => Some(Concept::缓存),
             "builtin.wife_swap_lust" => Some(Concept::换妻情欲),
             "omw.00385756.s" => Some(Concept::黄色),
@@ -8973,7 +8973,7 @@ impl Concept {
             "hownet.000000099986.n" => Some(Concept::婚纱照),
             "builtin.extramarital_lust" => Some(Concept::婚外情欲),
             "builtin.extramarital_lust_breakdown" => Some(Concept::婚外情欲细分),
-            "builtin.h_f4379dff" => Some(Concept::混音),
+            "builtin.mix" => Some(Concept::混音),
             "builtin.machine_translation" => Some(Concept::机翻),
             "omw.00415696.s" => Some(Concept::机密),
             "builtin.mechanical_organic" => Some(Concept::机械有机),
@@ -9006,14 +9006,14 @@ impl Concept {
             "hownet.000000211878.n" => Some(Concept::监控录像),
             "builtin.checklist" => Some(Concept::检查单),
             "omw.06468403.n" => Some(Concept::简历),
-            "builtin.h_78fdc98c" => Some(Concept::简历库),
+            "builtin.resume_library" => Some(Concept::简历库),
             "omw.00898804.n" => Some(Concept::建模),
             "builtin.architectural_photography" => Some(Concept::建筑摄影),
             "hownet.000000256546.n" => Some(Concept::讲义),
             "builtin.delivery_library" => Some(Concept::交付库),
             "builtin.interactive_manuscript" => Some(Concept::交互稿),
             "builtin.symphonic_music" => Some(Concept::交响),
-            "builtin.h_727ede02" => Some(Concept::角色歌),
+            "builtin.character_song" => Some(Concept::角色歌),
             "omw.06756111.n" => Some(Concept::脚本),
             "omw.02251743.v" => Some(Concept::缴费),
             "hownet.000000150407.n" => Some(Concept::教案),
@@ -9026,13 +9026,13 @@ impl Concept {
             "builtin.arcade" => Some(Concept::街机),
             "builtin.street_photography_candid_shots" => Some(Concept::街拍抓拍),
             "omw.06551339.n" => Some(Concept::结婚证),
-            "builtin.h_d2679617" => Some(Concept::结算单),
-            "builtin.h_9c286d06" => Some(Concept::结营),
+            "builtin.statement" => Some(Concept::结算单),
+            "builtin.camp_closure" => Some(Concept::结营),
             "hownet.000000135085.v" => Some(Concept::截图),
             "builtin.screenshot_categories" => Some(Concept::截图细分),
             "builtin.sister_and_brother_erotica" => Some(Concept::姐弟情色),
             "builtin.puzzle_mystery" => Some(Concept::解谜),
-            "builtin.h_a3fba508" => Some(Concept::解协议),
+            "builtin.solution_agreement" => Some(Concept::解协议),
             "omw.01527420.a" => Some(Concept::金属),
             "builtin.metallic_texture" => Some(Concept::金属质感),
             "omw.06602935.n" => Some(Concept::紧张),
@@ -9042,7 +9042,7 @@ impl Concept {
             "omw.01095966.n" => Some(Concept::经营),
             "omw.00080357.s" => Some(Concept::惊悚),
             "builtin.lite_version" => Some(Concept::精简优化版),
-            "builtin.h_a5f7ad7e" => Some(Concept::精修),
+            "builtin.refined" => Some(Concept::精修),
             "omw.04728604.n" => Some(Concept::精选),
             "builtin.shot_size" => Some(Concept::景别),
             "builtin.cops_and_robbers" => Some(Concept::警匪),
@@ -9071,7 +9071,7 @@ impl Concept {
             "builtin.sci_fi_erotica" => Some(Concept::科幻情色),
             "hownet.000000219743.n" => Some(Concept::科普),
             "hownet.000000258948.n" => Some(Concept::课表),
-            "builtin.h_50fc9c68" => Some(Concept::课件),
+            "builtin.courseware" => Some(Concept::课件),
             "builtin.stewardess_erotica" => Some(Concept::空姐情色),
             "omw.00759694.n" => Some(Concept::恐怖主义),
             "omw.00854876.n" => Some(Concept::口交),
@@ -9082,9 +9082,9 @@ impl Concept {
             "builtin.shortcut" => Some(Concept::快捷方式),
             "builtin.peeping_wardrobe_malfunction" => Some(Concept::窥视暴露),
             "builtin.peep_wardrobe_malfunction_segmentation" => Some(Concept::窥视暴露细分),
-            "hownet.000000140393.n" => Some(Concept::拉丁),
+            "omw.03080351.a" => Some(Concept::拉丁),
             "builtin.blues_music" => Some(Concept::蓝调),
-            "builtin.h_0cde1d04" => Some(Concept::蓝光),
+            "builtin.blu_ray" => Some(Concept::蓝光),
             "omw.00370869.s" => Some(Concept::蓝色),
             "builtin.cool_colors" => Some(Concept::冷色调),
             "hownet.000000205359.v" => Some(Concept::理财),
@@ -9094,20 +9094,20 @@ impl Concept {
             "omw.02471690.v" => Some(Concept::立案),
             "omw.00279075.v" => Some(Concept::连载),
             "builtin.serializing" => Some(Concept::连载中),
-            "builtin.h_ddcc4fe6" => Some(Concept::联调),
+            "builtin.joint_investigation" => Some(Concept::联调),
             "omw.01775535.v" => Some(Concept::恋爱),
             "builtin.fetish_sexual_kink" => Some(Concept::恋物性癖),
             "omw.00914182.n" => Some(Concept::量产),
-            "builtin.h_1236941e" => Some(Concept::量房),
+            "builtin.measuring_the_room" => Some(Concept::量房),
             "omw.01038666.v" => Some(Concept::聊天),
             "builtin.chat_screenshot" => Some(Concept::聊天截图),
             "builtin.neighborhood_erotica" => Some(Concept::邻里情色),
             "builtin.temporary_files" => Some(Concept::临时文件),
-            "builtin.h_f57fb7de" => Some(Concept::灵感图),
+            "builtin.inspiration_map" => Some(Concept::灵感图),
             "builtin.smooth_360p" => Some(Concept::流畅360P),
             "hownet.000000183011.n" => Some(Concept::流程),
             "omw.00337313.r" => Some(Concept::流行),
-            "builtin.h_1d451c27" => Some(Concept::流转单),
+            "builtin.transfer_order" => Some(Concept::流转单),
             "builtin.record_screen" => Some(Concept::录屏),
             "builtin.screen_recording_library" => Some(Concept::录屏库),
             "omw.00050037.n" => Some(Concept::录取),
@@ -9131,7 +9131,7 @@ impl Concept {
             "builtin.beautiful_breasts_and_legs" => Some(Concept::美乳美腿),
             "omw.05751707.n" => Some(Concept::美食),
             "hownet.000000282388.n" => Some(Concept::门诊),
-            "builtin.h_32096010" => Some(Concept::萌照),
+            "builtin.cute_photo" => Some(Concept::萌照),
             "builtin.drug_facilitated_sexual_assault" => Some(Concept::迷奸下药),
             "builtin.dense_typography" => Some(Concept::密集排版),
             "hownet.000000106278.n" => Some(Concept::密钥),
@@ -9144,9 +9144,9 @@ impl Concept {
             "builtin.simulation_roll" => Some(Concept::模拟卷),
             "builtin.model_car_model_erotica" => Some(Concept::模特车模情色),
             "omw.02979662.n" => Some(Concept::模型),
-            "builtin.h_9ea6b481" => Some(Concept::模组),
+            "builtin.module" => Some(Concept::模组),
             "hownet.000000296971.n" => Some(Concept::魔幻),
-            "builtin.h_6439bcf7" => Some(Concept::母带),
+            "builtin.mastering" => Some(Concept::母带),
             "builtin.mother_and_child_erotica" => Some(Concept::母子情色),
             "builtin.male_teacher_erotica" => Some(Concept::男老师情色),
             "builtin.male_boss_erotica" => Some(Concept::男上司情色),
@@ -9167,23 +9167,23 @@ impl Concept {
             "builtin.female_classmate_erotica" => Some(Concept::女同学情色),
             "builtin.maid_erotica" => Some(Concept::女佣情色),
             "hownet.000000158935.n" => Some(Concept::暖色调),
-            "builtin.h_f8f62810" => Some(Concept::欧美剧),
+            "builtin.european_and_american_dramas" => Some(Concept::欧美剧),
             "builtin.western_erotica" => Some(Concept::欧美情色),
             "omw.03560161.n" => Some(Concept::偶像),
-            "builtin.t_38cd5baa" => Some(Concept::排期),
+            "builtin.scheduling" => Some(Concept::排期),
             "builtin.troubleshooting" => Some(Concept::排障),
             "hownet.000000212181.v" => Some(Concept::盘点),
-            "builtin.h_d3ba69c2" => Some(Concept::盘点表),
-            "builtin.h_e777ec10" => Some(Concept::跑分),
+            "builtin.inventory_table" => Some(Concept::盘点表),
+            "builtin.running_points" => Some(Concept::跑分),
             "omw.00602805.v" => Some(Concept::培训),
-            "builtin.h_30836bb1" => Some(Concept::配方卡),
+            "builtin.recipe_card" => Some(Concept::配方卡),
             "hownet.000000274980.v" => Some(Concept::配色),
-            "builtin.h_1aba780d" => Some(Concept::配图),
+            "builtin.with_picture" => Some(Concept::配图),
             "omw.01143409.n" => Some(Concept::配置),
             "builtin.configuration_file" => Some(Concept::配置文件),
             "builtin.punk" => Some(Concept::朋克),
             "builtin.pixar_rendering" => Some(Concept::皮克斯渲染),
-            "builtin.h_ab5fa842" => Some(Concept::片库),
+            "builtin.film_library" => Some(Concept::片库),
             "omw.03067912.n" => Some(Concept::拼贴),
             "hownet.000000115512.v" => Some(Concept::平视),
             "hownet.000000257141.v" => Some(Concept::评审),
@@ -9201,7 +9201,7 @@ impl Concept {
             "omw.02230615.v" => Some(Concept::轻松),
             "builtin.slightly_overexposed" => Some(Concept::轻微过曝),
             "builtin.slightly_underexposed" => Some(Concept::轻微欠曝),
-            "builtin.h_60c63bf5" => Some(Concept::轻小说),
+            "builtin.light_novel" => Some(Concept::轻小说),
             "hownet.000000191951.n" => Some(Concept::清单),
             "builtin.mistress_erotica" => Some(Concept::情妇小三情色),
             "builtin.erotic_encounters" => Some(Concept::情色奇遇),
@@ -9270,11 +9270,11 @@ impl Concept {
             "builtin.girls_comics" => Some(Concept::少女漫),
             "builtin.device_import" => Some(Concept::设备导入),
             "hownet.000000256879.v" => Some(Concept::设定),
-            "builtin.h_056455e2" => Some(Concept::设定集),
+            "builtin.set_of_settings" => Some(Concept::设定集),
             "builtin.design_draft" => Some(Concept::设计稿),
             "builtin.design_assets" => Some(Concept::设计素材),
             "omw.00240938.n" => Some(Concept::设置),
-            "builtin.h_70211b88" => Some(Concept::社保表),
+            "builtin.social_security_form" => Some(Concept::社保表),
             "hownet.000000217510.n" => Some(Concept::社保卡),
             "builtin.screenshot_of_a_social_media_post" => Some(Concept::社交动态截图),
             "omw.00122661.n" => Some(Concept::射击),
@@ -9349,15 +9349,15 @@ impl Concept {
             "builtin.thinking_questions" => Some(Concept::思维题),
             "builtin.4_koma_manga" => Some(Concept::四格漫),
             "omw.06635509.n" => Some(Concept::素材),
-            "builtin.h_89e90648" => Some(Concept::素材库),
+            "builtin.material_library" => Some(Concept::素材库),
             "builtin.algorithmic_abstraction" => Some(Concept::算法抽象),
             "builtin.tower_defense" => Some(Concept::塔防),
             "hownet.000000140863.v" => Some(Concept::拓展),
             "builtin.ledger" => Some(Concept::台账),
             "omw.09734294.n" => Some(Concept::泰语),
             "builtin.visit_the_store" => Some(Concept::探店),
-            "builtin.h_c792b54d" => Some(Concept::汤羹),
-            "builtin.h_2ad1a072" => Some(Concept::特别篇),
+            "builtin.soup_soup" => Some(Concept::汤羹),
+            "builtin.special_article" => Some(Concept::特别篇),
             "builtin.special_offer" => Some(Concept::特典),
             "builtin.special_xp" => Some(Concept::特殊XP),
             "omw.03049695.n" => Some(Concept::特写),
@@ -9369,9 +9369,9 @@ impl Concept {
             "omw.05756888.n" => Some(Concept::体育),
             "omw.08645033.n" => Some(Concept::田园),
             "builtin.webtoon" => Some(Concept::条漫),
-            "builtin.h_17980a62" => Some(Concept::贴片),
-            "builtin.h_622da046" => Some(Concept::贴图),
-            "builtin.h_4152c4a0" => Some(Concept::贴纸),
+            "builtin.patch" => Some(Concept::贴片),
+            "builtin.texture" => Some(Concept::贴图),
+            "builtin.sticker" => Some(Concept::贴纸),
             "builtin.communication_reception" => Some(Concept::通讯接收),
             "omw.09936215.n" => Some(Concept::同人),
             "builtin.doujinshi" => Some(Concept::同人本),
@@ -9398,7 +9398,7 @@ impl Concept {
             "hownet.000000085221.v" => Some(Concept::团建),
             "omw.01430716.s" => Some(Concept::推理),
             "builtin.defocused" => Some(Concept::脱焦),
-            "builtin.h_b3f596ae" => Some(Concept::网课),
+            "builtin.online_class" => Some(Concept::网课),
             "builtin.online_gambling" => Some(Concept::网络赌博),
             "builtin.online_lust" => Some(Concept::网络情欲),
             "builtin.network_communication_tools" => Some(Concept::网络通信工具),
@@ -9448,7 +9448,7 @@ impl Concept {
             "omw.07015510.n" => Some(Concept::喜剧),
             "builtin.screenshot_of_the_system_error_message" => Some(Concept::系统报错截图),
             "builtin.system_image" => Some(Concept::系统镜像),
-            "builtin.h_65b9b0f0" => Some(Concept::系统流),
+            "builtin.system_flow" => Some(Concept::系统流),
             "builtin.system_ecology" => Some(Concept::系统生态),
             "builtin.system_maintenance" => Some(Concept::系统维护),
             "builtin.system_files" => Some(Concept::系统文件),
@@ -9458,12 +9458,12 @@ impl Concept {
             "builtin.summer_shade" => Some(Concept::夏季绿荫),
             "builtin.xianxia" => Some(Concept::仙侠),
             "omw.01637583.s" => Some(Concept::现场),
-            "builtin.h_009c4d85" => Some(Concept::线稿),
+            "builtin.line_draft" => Some(Concept::线稿),
             "omw.02050452.a" => Some(Concept::乡村),
             "builtin.countryside_erotica" => Some(Concept::乡间情色),
             "omw.06591815.n" => Some(Concept::相册),
             "builtin.pixel_art" => Some(Concept::像素艺术),
-            "builtin.h_ce691e74" => Some(Concept::消费贷),
+            "builtin.consumer_loan" => Some(Concept::消费贷),
             "omw.03833065.n" => Some(Concept::小说),
             "builtin.wife_s_younger_sister_erotica" => Some(Concept::小姨子情色),
             "builtin.renderings" => Some(Concept::效果图),
@@ -9487,13 +9487,13 @@ impl Concept {
             "omw.14440137.n" => Some(Concept::羞耻),
             "builtin.out_of_focus" => Some(Concept::虚焦),
             "omw.03580615.n" => Some(Concept::虚拟空间),
-            "builtin.h_228bcf71" => Some(Concept::续保),
+            "builtin.renewal" => Some(Concept::续保),
             "builtin.promotional_video" => Some(Concept::宣传片),
             "builtin.promotional_picture" => Some(Concept::宣传图),
             "builtin.publicity_map" => Some(Concept::宣发图),
             "hownet.000000130740.v" => Some(Concept::悬疑),
-            "builtin.h_fd17d86d" => Some(Concept::选课),
-            "builtin.h_3f93dbe6" => Some(Concept::选校),
+            "builtin.course_selection" => Some(Concept::选课),
+            "builtin.school_selection" => Some(Concept::选校),
             "omw.01804753.v" => Some(Concept::渲染),
             "builtin.underclassmen_erotica" => Some(Concept::学弟学妹情色),
             "builtin.subject_area" => Some(Concept::学科领域),
@@ -9516,7 +9516,7 @@ impl Concept {
             "builtin.facial_swallowing" => Some(Concept::颜射吞精),
             "hownet.000000195814.n" => Some(Concept::演示文稿),
             "hownet.000000295329.v" => Some(Concept::验收),
-            "builtin.h_42a57eef" => Some(Concept::验收单),
+            "builtin.acceptance_form" => Some(Concept::验收单),
             "omw.00877083.v" => Some(Concept::仰视),
             "hownet.000000052128.v" => Some(Concept::养成),
             "hownet.000000052148.v" => Some(Concept::养生),
@@ -9537,7 +9537,7 @@ impl Concept {
             "builtin.serialization_completed" => Some(Concept::已完结),
             "builtin.art_design" => Some(Concept::艺术设计),
             "builtin.roll_up_banner" => Some(Concept::易拉宝),
-            "builtin.h_a7dd9446" => Some(Concept::疫苗本),
+            "builtin.vaccine_book" => Some(Concept::疫苗本),
             "omw.06964247.n" => Some(Concept::意大利语),
             "builtin.accident_insurance" => Some(Concept::意外险),
             "omw.00543233.n" => Some(Concept::音乐),
@@ -9545,7 +9545,7 @@ impl Concept {
             "omw.05056386.n" => Some(Concept::音频),
             "builtin.audio_extensions" => Some(Concept::音频扩展名),
             "builtin.audio_segmentation" => Some(Concept::音频细分),
-            "builtin.h_b89b44a5" => Some(Concept::音视频),
+            "builtin.audio_and_video" => Some(Concept::音视频),
             "omw.05917869.n" => Some(Concept::音效),
             "builtin.bank_receipt" => Some(Concept::银行回单),
             "omw.13376426.n" => Some(Concept::银行卡),
@@ -9563,7 +9563,6 @@ impl Concept {
             "omw.06613686.n" => Some(Concept::影片),
             "hownet.000000125483.n" => Some(Concept::影视),
             "builtin.screenshots_from_movies_and_tv_shows" => Some(Concept::影视视频截图),
-            "builtin.audio_and_video" => Some(Concept::影音),
             "builtin.video_creation" => Some(Concept::影音创作),
             "builtin.hardware_acceleration_3d_graphics" => Some(Concept::硬件加速与3D图形),
             "hownet.000000207102.n" => Some(Concept::用品),
@@ -9587,8 +9586,8 @@ impl Concept {
             "builtin.voice_memo" => Some(Concept::语音备忘),
             "omw.13375891.n" => Some(Concept::预付款),
             "omw.07225450.n" => Some(Concept::预警),
-            "builtin.h_63ee53a9" => Some(Concept::预算表),
-            "builtin.h_4e489c38" => Some(Concept::预约单),
+            "builtin.budget_table" => Some(Concept::预算表),
+            "builtin.reservation_form" => Some(Concept::预约单),
             "omw.07485626.n" => Some(Concept::欲望),
             "omw.01687586.s" => Some(Concept::原创),
             "builtin.original_painting" => Some(Concept::原画),
@@ -9601,13 +9600,13 @@ impl Concept {
             "builtin.source_code_extensions" => Some(Concept::源代码扩展名),
             "builtin.source_code_segmentation" => Some(Concept::源代码细分),
             "hownet.000000194535.n" => Some(Concept::源文件),
-            "builtin.h_01e19ce1" => Some(Concept::约稿),
+            "builtin.appointment" => Some(Concept::约稿),
             "hownet.000000160151.a" => Some(Concept::月度),
             "builtin.father_in_law_mother_in_law_erotica" => Some(Concept::岳父岳母情色),
             "omw.00625119.v" => Some(Concept::阅读),
             "omw.06937229.n" => Some(Concept::越南语),
             "builtin.cloud_sync" => Some(Concept::云同步),
-            "builtin.h_d873350a" => Some(Concept::运单),
+            "builtin.waybill" => Some(Concept::运单),
             "builtin.motion_jitter" => Some(Concept::运动抖动),
             "builtin.operating_platform" => Some(Concept::运行平台),
             "builtin.runtime_framework" => Some(Concept::运行时框架),
@@ -9650,11 +9649,11 @@ impl Concept {
             "builtin.neutral_black_white_and_gray" => Some(Concept::中性黑白灰),
             "builtin.screenshot_of_the_terminal_console" => Some(Concept::终端控制台截图),
             "builtin.extreme_grotesque" => Some(Concept::重度猎奇),
-            "builtin.h_f56d491d" => Some(Concept::重绘),
-            "builtin.h_e215572b" => Some(Concept::重疾险),
+            "builtin.redraw" => Some(Concept::重绘),
+            "builtin.critical_illness" => Some(Concept::重疾险),
             "builtin.hardcore_perversion" => Some(Concept::重口变态),
             "builtin.hardcore_grotesque" => Some(Concept::重口猎奇),
-            "builtin.h_df527d63" => Some(Concept::逐字稿),
+            "builtin.verbatim" => Some(Concept::逐字稿),
             "builtin.housewife_lust" => Some(Concept::主妇情欲),
             "builtin.main_color" => Some(Concept::主色调),
             "hownet.000000033151.n" => Some(Concept::主食),
@@ -9664,7 +9663,7 @@ impl Concept {
             "builtin.main_picture" => Some(Concept::主图),
             "omw.06507041.n" => Some(Concept::注册表),
             "builtin.capture_packets" => Some(Concept::抓包),
-            "builtin.h_4c091120" => Some(Concept::追更),
+            "builtin.chasing_more" => Some(Concept::追更),
             "builtin.full_screen_desktop_screenshot" => Some(Concept::桌面全屏截图),
             "builtin.proof_of_assets" => Some(Concept::资产证明),
             "hownet.000000262320.n" => Some(Concept::资质),
@@ -9683,7 +9682,7 @@ impl Concept {
             "omw.00245112.s" => Some(Concept::棕色),
             "builtin.wardrobe_malfunction" => Some(Concept::走光露底),
             "hownet.000000263362.v" => Some(Concept::走私贩私),
-            "builtin.h_d4bc6f4a" => Some(Concept::组件库),
+            "builtin.component_library" => Some(Concept::组件库),
             "builtin.guilt" => Some(Concept::罪恶感),
             "builtin.portfolio" => Some(Concept::作品集),
             "builtin.source_of_work" => Some(Concept::作品来源),
@@ -9915,7 +9914,6 @@ impl Concept {
             "builtin.origin" => Some(Concept::Origin),
             "builtin.otf" => Some(Concept::otf),
             "builtin.ova" => Some(Concept::ova),
-            "builtin.patch" => Some(Concept::patch),
             "builtin.pc" => Some(Concept::PC),
             "builtin.pcap" => Some(Concept::pcap),
             "builtin.pcapng" => Some(Concept::pcapng),
@@ -10063,79 +10061,6 @@ impl Concept {
             "builtin.yml" => Some(Concept::yml),
             "builtin.zig" => Some(Concept::zig),
             "builtin.zip" => Some(Concept::zip),
-            "builtin.outings" => Some(Concept::出行),
-            "builtin.continuity_notes" => Some(Concept::场记),
-            "builtin.scheduling" => Some(Concept::排期),
-            "builtin.walkthrough" => Some(Concept::攻略),
-            "builtin.concept_diagram" => Some(Concept::概念图),
-            "builtin.module" => Some(Concept::模组),
-            "builtin.european_and_american_dramas" => Some(Concept::欧美剧),
-            "builtin.step_diagram" => Some(Concept::步骤图),
-            "builtin.mastering" => Some(Concept::母带),
-            "builtin.soup_soup" => Some(Concept::汤羹),
-            "builtin.legal_affairs" => Some(Concept::法务),
-            "builtin.transfer_order" => Some(Concept::流转单),
-            "builtin.overseas_warehouse" => Some(Concept::海外仓),
-            "builtin.consumer_loan" => Some(Concept::消费贷),
-            "builtin.mix" => Some(Concept::混音),
-            "builtin.inspiration_map" => Some(Concept::灵感图),
-            "builtin.film_library" => Some(Concept::片库),
-            "builtin.special_article" => Some(Concept::特别篇),
-            "builtin.ambient" => Some(Concept::环境音),
-            "builtin.image_quality" => Some(Concept::画质),
-            "builtin.fan_opera" => Some(Concept::番剧),
-            "builtin.vaccine_book" => Some(Concept::疫苗本),
-            "builtin.passport_photo" => Some(Concept::盒照),
-            "builtin.inventory_table" => Some(Concept::盘点表),
-            "builtin.social_security_form" => Some(Concept::社保表),
-            "builtin.brush" => Some(Concept::笔刷),
-            "builtin.written_test_questions" => Some(Concept::笔试题),
-            "builtin.reply" => Some(Concept::答辩状),
-            "builtin.planning_library" => Some(Concept::策划库),
-            "builtin.resume_library" => Some(Concept::简历库),
-            "builtin.refined" => Some(Concept::精修),
-            "builtin.system_flow" => Some(Concept::系统流),
-            "builtin.material_library" => Some(Concept::素材库),
-            "builtin.appointment" => Some(Concept::约稿),
-            "builtin.line_draft" => Some(Concept::线稿),
-            "builtin.component_library" => Some(Concept::组件库),
-            "builtin.statement" => Some(Concept::结算单),
-            "builtin.camp_closure" => Some(Concept::结营),
-            "builtin.renewal" => Some(Concept::续保),
-            "builtin.online_class" => Some(Concept::网课),
-            "builtin.consumables" => Some(Concept::耗材),
-            "builtin.joint_investigation" => Some(Concept::联调),
-            "builtin.back_tone" => Some(Concept::背调),
-            "builtin.cute_photo" => Some(Concept::萌照),
-            "builtin.blu_ray" => Some(Concept::蓝光),
-            "builtin.ruling" => Some(Concept::裁定书),
-            "builtin.character_song" => Some(Concept::角色歌),
-            "builtin.solution_agreement" => Some(Concept::解协议),
-            "builtin.set_of_settings" => Some(Concept::设定集),
-            "builtin.courseware" => Some(Concept::课件),
-            "builtin.texture" => Some(Concept::贴图),
-            "builtin.sticker" => Some(Concept::贴纸),
-            "builtin.ultra_wide" => Some(Concept::超宽),
-            "builtin.running_points" => Some(Concept::跑分),
-            "builtin.follow_up" => Some(Concept::跟拍),
-            "builtin.vehicle_and_vessel_tax" => Some(Concept::车船税),
-            "builtin.light_novel" => Some(Concept::轻小说),
-            "builtin.waybill" => Some(Concept::运单),
-            "builtin.chasing_more" => Some(Concept::追更),
-            "builtin.school_selection" => Some(Concept::选校),
-            "builtin.course_selection" => Some(Concept::选课),
-            "builtin.verbatim" => Some(Concept::逐字稿),
-            "builtin.with_picture" => Some(Concept::配图),
-            "builtin.recipe_card" => Some(Concept::配方卡),
-            "builtin.critical_illness" => Some(Concept::重疾险),
-            "builtin.redraw" => Some(Concept::重绘),
-            "builtin.measuring_the_room" => Some(Concept::量房),
-            "builtin.wrong_question" => Some(Concept::错题),
-            "builtin.wrong_question_book" => Some(Concept::错题本),
-            "builtin.budget_table" => Some(Concept::预算表),
-            "builtin.reservation_form" => Some(Concept::预约单),
-            "builtin.acceptance_form" => Some(Concept::验收单),
-            "builtin.background" => Some(Concept::背景),
             "hownet.000000043397.n" => Some(Concept::作者),
             "hownet.000000059717.n" => Some(Concept::剧情),
             "hownet.000000059718.n" => Some(Concept::剧情),
@@ -10201,6 +10126,23 @@ impl Concept {
             "hownet.000000246499.n" => Some(Concept::营业执照),
             "hownet.000000246500.n" => Some(Concept::营业执照),
             "hownet.000000270144.n" => Some(Concept::违禁物品),
+            "builtin.adventure_game" => Some(Concept::冒险),
+            "builtin.biology" => Some(Concept::生物),
+            "builtin.chemistry" => Some(Concept::化学),
+            "builtin.confidential" => Some(Concept::机密),
+            "builtin.education" => Some(Concept::教育),
+            "builtin.family" => Some(Concept::家庭),
+            "builtin.heavy_metal_music" => Some(Concept::金属),
+            "builtin.mathematics" => Some(Concept::数学),
+            "builtin.move" => Some(Concept::感动),
+            "builtin.music" => Some(Concept::音乐),
+            "builtin.physical_education" => Some(Concept::体育),
+            "builtin.physics" => Some(Concept::物理),
+            "builtin.public" => Some(Concept::公开),
+            "builtin.reasoning" => Some(Concept::推理),
+            "builtin.romance_dating_sim" => Some(Concept::恋爱),
+            "builtin.shooter_game" => Some(Concept::射击),
+            "builtin.translate" => Some(Concept::翻译),
             "omw.00078558.r" => Some(Concept::公开),
             "omw.00308370.n" => Some(Concept::旅行),
             "omw.00309906.n" => Some(Concept::旅行),
@@ -10286,6 +10228,7 @@ impl Concept {
             "omw.06673142.n" => Some(Concept::机密),
             "omw.06737394.n" => Some(Concept::合同),
             "omw.06780069.n" => Some(Concept::漫画),
+            "omw.06851742.n" => Some(Concept::商标),
             "omw.06999436.n" => Some(Concept::图片),
             "omw.07019172.n" => Some(Concept::音乐),
             "omw.07020895.n" => Some(Concept::音乐),
@@ -10332,10 +10275,33 @@ impl Concept {
             "omw.15123996.n" => Some(Concept::历史),
             "omw.13878634.n" => Some(Concept::正方形),
             "omw.14428404.n" => Some(Concept::安全等级),
-            "builtin.biology" => Some(Concept::生物),
-            "builtin.family" => Some(Concept::家庭),
-            "builtin.heavy_metal_music" => Some(Concept::金属),
-            "builtin.music" => Some(Concept::音乐),
+            "omw.00298497.n" => Some(Concept::旅行),
+            "omw.00341243.n" => Some(Concept::动作),
+            "omw.00913705.n" => Some(Concept::经济学),
+            "omw.00914632.n" => Some(Concept::经济学),
+            "omw.03827107.n" => Some(Concept::计算机科学),
+            "omw.04991389.n" => Some(Concept::音乐),
+            "omw.06278338.n" => Some(Concept::视频),
+            "omw.06340707.n" => Some(Concept::德语),
+            "omw.06368814.n" => Some(Concept::科幻),
+            "omw.06369829.n" => Some(Concept::小说),
+            "omw.06425404.n" => Some(Concept::身份证),
+            "omw.06816106.n" => Some(Concept::音乐),
+            "omw.06825996.n" => Some(Concept::字体),
+            "omw.06826589.n" => Some(Concept::字体),
+            "omw.07054336.n" => Some(Concept::音乐),
+            "omw.07060976.n" => Some(Concept::爵士),
+            "omw.07065149.n" => Some(Concept::摇滚),
+            "omw.07277915.n" => Some(Concept::音乐),
+            "omw.07278510.n" => Some(Concept::音乐),
+            "omw.07301543.n" => Some(Concept::事故),
+            "omw.07353075.n" => Some(Concept::事故),
+            "omw.07459066.n" => Some(Concept::赛车),
+            "omw.07628328.n" => Some(Concept::面点),
+            "omw.08005260.n" => Some(Concept::数学),
+            "omw.08266849.n" => Some(Concept::表格),
+            "omw.10155222.n" => Some(Concept::恐怖主义),
+            "omw.15097209.n" => Some(Concept::物料),
             "dim.1" => Some(Concept::文件类型),
             "dim.1.3D Model" => Some(Concept::模型),
             "dim.1.3D 모델" => Some(Concept::模型),
@@ -22648,12 +22614,12 @@ impl Concept {
             "dim.28.Assurance vie" => Some(Concept::寿险),
             "dim.28.Asuntos jurídicos" => Some(Concept::法务),
             "dim.28.Audience du tribunal" => Some(Concept::开庭),
-            "dim.28.Audio and video" => Some(Concept::影音),
-            "dim.28.Audio et vidéo" => Some(Concept::影音),
-            "dim.28.Audio und Video" => Some(Concept::影音),
-            "dim.28.Audio y video" => Some(Concept::影音),
-            "dim.28.Audiovisual Media" => Some(Concept::影音),
-            "dim.28.Audiovisuelle Medien" => Some(Concept::影音),
+            "dim.28.Audio and video" => Some(Concept::音视频),
+            "dim.28.Audio et vidéo" => Some(Concept::音视频),
+            "dim.28.Audio und Video" => Some(Concept::音视频),
+            "dim.28.Audio y video" => Some(Concept::音视频),
+            "dim.28.Audiovisual Media" => Some(Concept::音视频),
+            "dim.28.Audiovisuelle Medien" => Some(Concept::音视频),
             "dim.28.Audit version" => Some(Concept::审核版),
             "dim.28.Audit-Version" => Some(Concept::审核版),
             "dim.28.Aufkleber" => Some(Concept::贴纸),
@@ -23396,7 +23362,7 @@ impl Concept {
             "dim.28.Maîtrise" => Some(Concept::母带),
             "dim.28.Measuring the room" => Some(Concept::量房),
             "dim.28.Medical insurance" => Some(Concept::医疗险),
-            "dim.28.Medios audiovisuales" => Some(Concept::影音),
+            "dim.28.Medios audiovisuales" => Some(Concept::音视频),
             "dim.28.Medição da sala" => Some(Concept::量房),
             "dim.28.Mehr jagen" => Some(Concept::追更),
             "dim.28.Mehrere Bildschirme" => Some(Concept::多屏),
@@ -23443,8 +23409,8 @@ impl Concept {
             "dim.28.Motivationsschreiben" => Some(Concept::投稿信),
             "dim.28.Muestreo" => Some(Concept::采样),
             "dim.28.Multiple screens" => Some(Concept::多屏),
-            "dim.28.Média audiovisual" => Some(Concept::影音),
-            "dim.28.Médias audiovisuels" => Some(Concept::影音),
+            "dim.28.Média audiovisual" => Some(Concept::音视频),
+            "dim.28.Médias audiovisuels" => Some(Concept::音视频),
             "dim.28.Mélanger" => Some(Concept::混音),
             "dim.28.Módulo" => Some(Concept::模组),
             "dim.28.Nachuntersuchung" => Some(Concept::复诊),
@@ -23530,13 +23496,13 @@ impl Concept {
             "dim.28.Para ser organizado" => Some(Concept::待整理),
             "dim.28.Para ser visto" => Some(Concept::待看),
             "dim.28.Paramètres des macros" => Some(Concept::宏设置),
-            "dim.28.Parche" => Some(Concept::patch),
+            "dim.28.Parche" => Some(Concept::贴片),
             "dim.28.Partager des comptes" => Some(Concept::分账),
             "dim.28.Pasivos" => Some(Concept::负债),
             "dim.28.Passbild" => Some(Concept::盒照),
             "dim.28.Passif" => Some(Concept::负债),
             "dim.28.Passport photo" => Some(Concept::盒照),
-            "dim.28.Patch" => Some(Concept::patch),
+            "dim.28.Patch" => Some(Concept::贴片),
             "dim.28.Payment" => Some(Concept::缴费),
             "dim.28.Payroll" => Some(Concept::工资表),
             "dim.28.Pegatina" => Some(Concept::贴纸),
@@ -23552,14 +23518,12 @@ impl Concept {
             "dim.28.Personal tax" => Some(Concept::个税),
             "dim.28.Persönliche Steuer" => Some(Concept::个税),
             "dim.28.Photo album" => Some(Concept::相册),
-            "dim.28.Photo d'identité" => Some(Concept::盒照),
             "dim.28.Photo de scène" => Some(Concept::场景照),
             "dim.28.Photo promotionnelle" => Some(Concept::宣传图),
             "dim.28.Photographie aérienne" => Some(Concept::航拍),
             "dim.28.Photos de comparaison" => Some(Concept::对比照),
             "dim.28.Photos du produit fini" => Some(Concept::成品照),
             "dim.28.Physical examination" => Some(Concept::体检),
-            "dim.28.Pinsel" => Some(Concept::笔刷),
             "dim.28.Pintura original" => Some(Concept::原画),
             "dim.28.Pista dividida" => Some(Concept::分轨),
             "dim.28.Piste divisée" => Some(Concept::分轨),
@@ -24053,7 +24017,7 @@ impl Concept {
             "dim.28.bind" => Some(Concept::绑定),
             "dim.28.Álbum de fotografias" => Some(Concept::相册),
             "dim.28.Álbum de fotos" => Some(Concept::相册),
-            "dim.28.Áudio e vídeo" => Some(Concept::影音),
+            "dim.28.Áudio e vídeo" => Some(Concept::音视频),
             "dim.28.Ébauche de ligne" => Some(Concept::线稿),
             "dim.28.Éducation précoce" => Some(Concept::早教),
             "dim.28.Être organisé" => Some(Concept::待整理),
@@ -24062,14 +24026,14 @@ impl Concept {
             "dim.28.Übersee-Lager" => Some(Concept::海外仓),
             "dim.28.Überwachung" => Some(Concept::监控),
             "dim.28.échantillonnage" => Some(Concept::采样),
-            "dim.28.écusson" => Some(Concept::patch),
+            "dim.28.écusson" => Some(Concept::贴片),
             "dim.28.étude" => Some(Concept::学习),
             "dim.28.évaluation" => Some(Concept::考核),
             "dim.28.überarbeiteter Entwurf" => Some(Concept::修改稿),
             "dim.28.Авторизовать" => Some(Concept::授权),
             "dim.28.Аналоговая громкость" => Some(Concept::模拟卷),
-            "dim.28.Аудио и видео" => Some(Concept::影音),
-            "dim.28.Аудиовизуальные файлы" => Some(Concept::影音),
+            "dim.28.Аудио и видео" => Some(Concept::音视频),
+            "dim.28.Аудиовизуальные файлы" => Some(Concept::音视频),
             "dim.28.Аудиторская версия" => Some(Concept::审核版),
             "dim.28.Аэрофотосъемка" => Some(Concept::航拍),
             "dim.28.Библиотека записи экрана" => Some(Concept::录屏库),
@@ -24344,7 +24308,7 @@ impl Concept {
             "dim.28.пересмотренный проект" => Some(Concept::修改稿),
             "dim.28.письмо" => Some(Concept::函件),
             "dim.28.планы уроков" => Some(Concept::教案),
-            "dim.28.пластырь" => Some(Concept::patch),
+            "dim.28.пластырь" => Some(Concept::贴片),
             "dim.28.платить" => Some(Concept::缴费),
             "dim.28.подсказать слово" => Some(Concept::提示词),
             "dim.28.поликлиника" => Some(Concept::门诊),
@@ -24447,7 +24411,7 @@ impl Concept {
             "dim.28.التخليص الجمركي" => Some(Concept::报关),
             "dim.28.التدريس والبحث" => Some(Concept::教研),
             "dim.28.التدقيق" => Some(Concept::打样),
-            "dim.28.التصحيح" => Some(Concept::patch),
+            "dim.28.التصحيح" => Some(Concept::贴片),
             "dim.28.التصوير الجوي" => Some(Concept::航拍),
             "dim.28.التعليم المبكر" => Some(Concept::早教),
             "dim.28.التعيين" => Some(Concept::约稿),
@@ -24476,7 +24440,7 @@ impl Concept {
             "dim.28.الرد" => Some(Concept::答辩状),
             "dim.28.الرعاية الصحية" => Some(Concept::养生),
             "dim.28.الشؤون القانونية" => Some(Concept::法务),
-            "dim.28.الصوت والفيديو" => Some(Concept::影音),
+            "dim.28.الصوت والفيديو" => Some(Concept::音视频),
             "dim.28.الصورة الترويجية" => Some(Concept::宣传图),
             "dim.28.الصورة الرئيسية" => Some(Concept::主图),
             "dim.28.الصورة المرجعية" => Some(Concept::参考图),
@@ -24706,7 +24670,7 @@ impl Concept {
             "dim.28.ورقة اختبار" => Some(Concept::试卷),
             "dim.28.ورقة البيانات" => Some(Concept::数据表),
             "dim.28.ورقة دائرية" => Some(Concept::传阅单),
-            "dim.28.وسائط سمعية بصرية" => Some(Concept::影音),
+            "dim.28.وسائط سمعية بصرية" => Some(Concept::音视频),
             "dim.28.يأذن" => Some(Concept::授权),
             "dim.28.يبني" => Some(Concept::构建),
             "dim.28.يثبت" => Some(Concept::设置),
@@ -24744,7 +24708,7 @@ impl Concept {
             "dim.28.オリジナルディスク" => Some(Concept::原盘),
             "dim.28.オンラインに接続する" => Some(Concept::上线),
             "dim.28.オンラインクラス" => Some(Concept::网课),
-            "dim.28.オーディオとビデオ" => Some(Concept::影音),
+            "dim.28.オーディオとビデオ" => Some(Concept::音视频),
             "dim.28.オープンクラス" => Some(Concept::公开课),
             "dim.28.カバー" => Some(Concept::封面),
             "dim.28.カバーレター" => Some(Concept::投稿信),
@@ -24789,7 +24753,7 @@ impl Concept {
             "dim.28.バックトーン" => Some(Concept::背调),
             "dim.28.バージョン" => Some(Concept::版本),
             "dim.28.パケットをキャプチャする" => Some(Concept::抓包),
-            "dim.28.パッチ" => Some(Concept::patch),
+            "dim.28.パッチ" => Some(Concept::贴片),
             "dim.28.パフォーマンス" => Some(Concept::性能),
             "dim.28.ビジネスチャンス" => Some(Concept::商机),
             "dim.28.ビジョン" => Some(Concept::视觉),
@@ -25030,7 +24994,7 @@ impl Concept {
             "dim.28.录屏库" => Some(Concept::录屏库),
             "dim.28.影库" => Some(Concept::影库),
             "dim.28.影片" => Some(Concept::影片),
-            "dim.28.影音" => Some(Concept::影音),
+            "dim.28.影音" => Some(Concept::音视频),
             "dim.28.待整理" => Some(Concept::待整理),
             "dim.28.待看" => Some(Concept::待看),
             "dim.28.待行动" => Some(Concept::待行动),
@@ -25107,7 +25071,7 @@ impl Concept {
             "dim.28.早期警戒" => Some(Concept::预警),
             "dim.28.易拉宝" => Some(Concept::易拉宝),
             "dim.28.映像を使って" => Some(Concept::配图),
-            "dim.28.映像音声" => Some(Concept::影音),
+            "dim.28.映像音声" => Some(Concept::音视频),
             "dim.28.時間割" => Some(Concept::课表),
             "dim.28.月" => Some(Concept::个月),
             "dim.28.月度" => Some(Concept::月度),
@@ -25288,7 +25252,7 @@ impl Concept {
             "dim.28.账簿" => Some(Concept::账簿),
             "dim.28.质检" => Some(Concept::质检),
             "dim.28.贴图" => Some(Concept::贴图),
-            "dim.28.贴片" => Some(Concept::patch),
+            "dim.28.贴片" => Some(Concept::贴片),
             "dim.28.贴纸" => Some(Concept::贴纸),
             "dim.28.贷款" => Some(Concept::贷款),
             "dim.28.资质" => Some(Concept::资质),
@@ -25342,7 +25306,7 @@ impl Concept {
             "dim.28.阅读" => Some(Concept::阅读),
             "dim.28.防衛" => Some(Concept::答辩),
             "dim.28.面点" => Some(Concept::面点),
-            "dim.28.音视频" => Some(Concept::影音),
+            "dim.28.音视频" => Some(Concept::音视频),
             "dim.28.预付款" => Some(Concept::预付款),
             "dim.28.预算表" => Some(Concept::预算表),
             "dim.28.预约单" => Some(Concept::预约单),
@@ -25536,12 +25500,12 @@ impl Concept {
             "dim.28.열쇠" => Some(Concept::密钥),
             "dim.28.영감 지도" => Some(Concept::灵感图),
             "dim.28.영상 녹화" => Some(Concept::录像),
-            "dim.28.영상 음성" => Some(Concept::影音),
+            "dim.28.영상 음성" => Some(Concept::音视频),
             "dim.28.영화" => Some(Concept::影片),
             "dim.28.영화 도서관" => Some(Concept::片库),
             "dim.28.예산 표" => Some(Concept::预算表),
             "dim.28.예약 양식" => Some(Concept::预约单),
-            "dim.28.오디오 및 비디오" => Some(Concept::影音),
+            "dim.28.오디오 및 비디오" => Some(Concept::音视频),
             "dim.28.오류 신고" => Some(Concept::报错),
             "dim.28.온라인 수업" => Some(Concept::网课),
             "dim.28.온라인에 접속하세요" => Some(Concept::上线),
@@ -25642,7 +25606,7 @@ impl Concept {
             "dim.28.팀 빌딩" => Some(Concept::团建),
             "dim.28.판결" => Some(Concept::裁定书),
             "dim.28.판매 후" => Some(Concept::售后),
-            "dim.28.패치" => Some(Concept::patch),
+            "dim.28.패치" => Some(Concept::贴片),
             "dim.28.패킷 캡처" => Some(Concept::抓包),
             "dim.28.팬 오페라" => Some(Concept::番剧),
             "dim.28.펌웨어 라이브러리" => Some(Concept::固件库),
@@ -25770,12 +25734,12 @@ impl Concept {
             "dim.28/Assurance vie" => Some(Concept::寿险),
             "dim.28/Asuntos jurídicos" => Some(Concept::法务),
             "dim.28/Audience du tribunal" => Some(Concept::开庭),
-            "dim.28/Audio and video" => Some(Concept::影音),
-            "dim.28/Audio et vidéo" => Some(Concept::影音),
-            "dim.28/Audio und Video" => Some(Concept::影音),
-            "dim.28/Audio y video" => Some(Concept::影音),
-            "dim.28/Audiovisual Media" => Some(Concept::影音),
-            "dim.28/Audiovisuelle Medien" => Some(Concept::影音),
+            "dim.28/Audio and video" => Some(Concept::音视频),
+            "dim.28/Audio et vidéo" => Some(Concept::音视频),
+            "dim.28/Audio und Video" => Some(Concept::音视频),
+            "dim.28/Audio y video" => Some(Concept::音视频),
+            "dim.28/Audiovisual Media" => Some(Concept::音视频),
+            "dim.28/Audiovisuelle Medien" => Some(Concept::音视频),
             "dim.28/Audit version" => Some(Concept::审核版),
             "dim.28/Audit-Version" => Some(Concept::审核版),
             "dim.28/Aufkleber" => Some(Concept::贴纸),
@@ -26518,7 +26482,7 @@ impl Concept {
             "dim.28/Maîtrise" => Some(Concept::母带),
             "dim.28/Measuring the room" => Some(Concept::量房),
             "dim.28/Medical insurance" => Some(Concept::医疗险),
-            "dim.28/Medios audiovisuales" => Some(Concept::影音),
+            "dim.28/Medios audiovisuales" => Some(Concept::音视频),
             "dim.28/Medição da sala" => Some(Concept::量房),
             "dim.28/Mehr jagen" => Some(Concept::追更),
             "dim.28/Mehrere Bildschirme" => Some(Concept::多屏),
@@ -26565,8 +26529,8 @@ impl Concept {
             "dim.28/Motivationsschreiben" => Some(Concept::投稿信),
             "dim.28/Muestreo" => Some(Concept::采样),
             "dim.28/Multiple screens" => Some(Concept::多屏),
-            "dim.28/Média audiovisual" => Some(Concept::影音),
-            "dim.28/Médias audiovisuels" => Some(Concept::影音),
+            "dim.28/Média audiovisual" => Some(Concept::音视频),
+            "dim.28/Médias audiovisuels" => Some(Concept::音视频),
             "dim.28/Mélanger" => Some(Concept::混音),
             "dim.28/Módulo" => Some(Concept::模组),
             "dim.28/Nachuntersuchung" => Some(Concept::复诊),
@@ -26652,13 +26616,13 @@ impl Concept {
             "dim.28/Para ser organizado" => Some(Concept::待整理),
             "dim.28/Para ser visto" => Some(Concept::待看),
             "dim.28/Paramètres des macros" => Some(Concept::宏设置),
-            "dim.28/Parche" => Some(Concept::patch),
+            "dim.28/Parche" => Some(Concept::贴片),
             "dim.28/Partager des comptes" => Some(Concept::分账),
             "dim.28/Pasivos" => Some(Concept::负债),
             "dim.28/Passbild" => Some(Concept::盒照),
             "dim.28/Passif" => Some(Concept::负债),
             "dim.28/Passport photo" => Some(Concept::盒照),
-            "dim.28/Patch" => Some(Concept::patch),
+            "dim.28/Patch" => Some(Concept::贴片),
             "dim.28/Payment" => Some(Concept::缴费),
             "dim.28/Payroll" => Some(Concept::工资表),
             "dim.28/Pegatina" => Some(Concept::贴纸),
@@ -26674,14 +26638,12 @@ impl Concept {
             "dim.28/Personal tax" => Some(Concept::个税),
             "dim.28/Persönliche Steuer" => Some(Concept::个税),
             "dim.28/Photo album" => Some(Concept::相册),
-            "dim.28/Photo d'identité" => Some(Concept::盒照),
             "dim.28/Photo de scène" => Some(Concept::场景照),
             "dim.28/Photo promotionnelle" => Some(Concept::宣传图),
             "dim.28/Photographie aérienne" => Some(Concept::航拍),
             "dim.28/Photos de comparaison" => Some(Concept::对比照),
             "dim.28/Photos du produit fini" => Some(Concept::成品照),
             "dim.28/Physical examination" => Some(Concept::体检),
-            "dim.28/Pinsel" => Some(Concept::笔刷),
             "dim.28/Pintura original" => Some(Concept::原画),
             "dim.28/Pista dividida" => Some(Concept::分轨),
             "dim.28/Piste divisée" => Some(Concept::分轨),
@@ -27175,7 +27137,7 @@ impl Concept {
             "dim.28/bind" => Some(Concept::绑定),
             "dim.28/Álbum de fotografias" => Some(Concept::相册),
             "dim.28/Álbum de fotos" => Some(Concept::相册),
-            "dim.28/Áudio e vídeo" => Some(Concept::影音),
+            "dim.28/Áudio e vídeo" => Some(Concept::音视频),
             "dim.28/Ébauche de ligne" => Some(Concept::线稿),
             "dim.28/Éducation précoce" => Some(Concept::早教),
             "dim.28/Être organisé" => Some(Concept::待整理),
@@ -27184,14 +27146,14 @@ impl Concept {
             "dim.28/Übersee-Lager" => Some(Concept::海外仓),
             "dim.28/Überwachung" => Some(Concept::监控),
             "dim.28/échantillonnage" => Some(Concept::采样),
-            "dim.28/écusson" => Some(Concept::patch),
+            "dim.28/écusson" => Some(Concept::贴片),
             "dim.28/étude" => Some(Concept::学习),
             "dim.28/évaluation" => Some(Concept::考核),
             "dim.28/überarbeiteter Entwurf" => Some(Concept::修改稿),
             "dim.28/Авторизовать" => Some(Concept::授权),
             "dim.28/Аналоговая громкость" => Some(Concept::模拟卷),
-            "dim.28/Аудио и видео" => Some(Concept::影音),
-            "dim.28/Аудиовизуальные файлы" => Some(Concept::影音),
+            "dim.28/Аудио и видео" => Some(Concept::音视频),
+            "dim.28/Аудиовизуальные файлы" => Some(Concept::音视频),
             "dim.28/Аудиторская версия" => Some(Concept::审核版),
             "dim.28/Аэрофотосъемка" => Some(Concept::航拍),
             "dim.28/Библиотека записи экрана" => Some(Concept::录屏库),
@@ -27466,7 +27428,7 @@ impl Concept {
             "dim.28/пересмотренный проект" => Some(Concept::修改稿),
             "dim.28/письмо" => Some(Concept::函件),
             "dim.28/планы уроков" => Some(Concept::教案),
-            "dim.28/пластырь" => Some(Concept::patch),
+            "dim.28/пластырь" => Some(Concept::贴片),
             "dim.28/платить" => Some(Concept::缴费),
             "dim.28/подсказать слово" => Some(Concept::提示词),
             "dim.28/поликлиника" => Some(Concept::门诊),
@@ -27569,7 +27531,7 @@ impl Concept {
             "dim.28/التخليص الجمركي" => Some(Concept::报关),
             "dim.28/التدريس والبحث" => Some(Concept::教研),
             "dim.28/التدقيق" => Some(Concept::打样),
-            "dim.28/التصحيح" => Some(Concept::patch),
+            "dim.28/التصحيح" => Some(Concept::贴片),
             "dim.28/التصوير الجوي" => Some(Concept::航拍),
             "dim.28/التعليم المبكر" => Some(Concept::早教),
             "dim.28/التعيين" => Some(Concept::约稿),
@@ -27598,7 +27560,7 @@ impl Concept {
             "dim.28/الرد" => Some(Concept::答辩状),
             "dim.28/الرعاية الصحية" => Some(Concept::养生),
             "dim.28/الشؤون القانونية" => Some(Concept::法务),
-            "dim.28/الصوت والفيديو" => Some(Concept::影音),
+            "dim.28/الصوت والفيديو" => Some(Concept::音视频),
             "dim.28/الصورة الترويجية" => Some(Concept::宣传图),
             "dim.28/الصورة الرئيسية" => Some(Concept::主图),
             "dim.28/الصورة المرجعية" => Some(Concept::参考图),
@@ -27828,7 +27790,7 @@ impl Concept {
             "dim.28/ورقة اختبار" => Some(Concept::试卷),
             "dim.28/ورقة البيانات" => Some(Concept::数据表),
             "dim.28/ورقة دائرية" => Some(Concept::传阅单),
-            "dim.28/وسائط سمعية بصرية" => Some(Concept::影音),
+            "dim.28/وسائط سمعية بصرية" => Some(Concept::音视频),
             "dim.28/يأذن" => Some(Concept::授权),
             "dim.28/يبني" => Some(Concept::构建),
             "dim.28/يثبت" => Some(Concept::设置),
@@ -27866,7 +27828,7 @@ impl Concept {
             "dim.28/オリジナルディスク" => Some(Concept::原盘),
             "dim.28/オンラインに接続する" => Some(Concept::上线),
             "dim.28/オンラインクラス" => Some(Concept::网课),
-            "dim.28/オーディオとビデオ" => Some(Concept::影音),
+            "dim.28/オーディオとビデオ" => Some(Concept::音视频),
             "dim.28/オープンクラス" => Some(Concept::公开课),
             "dim.28/カバー" => Some(Concept::封面),
             "dim.28/カバーレター" => Some(Concept::投稿信),
@@ -27911,7 +27873,7 @@ impl Concept {
             "dim.28/バックトーン" => Some(Concept::背调),
             "dim.28/バージョン" => Some(Concept::版本),
             "dim.28/パケットをキャプチャする" => Some(Concept::抓包),
-            "dim.28/パッチ" => Some(Concept::patch),
+            "dim.28/パッチ" => Some(Concept::贴片),
             "dim.28/パフォーマンス" => Some(Concept::性能),
             "dim.28/ビジネスチャンス" => Some(Concept::商机),
             "dim.28/ビジョン" => Some(Concept::视觉),
@@ -28152,7 +28114,7 @@ impl Concept {
             "dim.28/录屏库" => Some(Concept::录屏库),
             "dim.28/影库" => Some(Concept::影库),
             "dim.28/影片" => Some(Concept::影片),
-            "dim.28/影音" => Some(Concept::影音),
+            "dim.28/影音" => Some(Concept::音视频),
             "dim.28/待整理" => Some(Concept::待整理),
             "dim.28/待看" => Some(Concept::待看),
             "dim.28/待行动" => Some(Concept::待行动),
@@ -28229,7 +28191,7 @@ impl Concept {
             "dim.28/早期警戒" => Some(Concept::预警),
             "dim.28/易拉宝" => Some(Concept::易拉宝),
             "dim.28/映像を使って" => Some(Concept::配图),
-            "dim.28/映像音声" => Some(Concept::影音),
+            "dim.28/映像音声" => Some(Concept::音视频),
             "dim.28/時間割" => Some(Concept::课表),
             "dim.28/月" => Some(Concept::个月),
             "dim.28/月度" => Some(Concept::月度),
@@ -28410,7 +28372,7 @@ impl Concept {
             "dim.28/账簿" => Some(Concept::账簿),
             "dim.28/质检" => Some(Concept::质检),
             "dim.28/贴图" => Some(Concept::贴图),
-            "dim.28/贴片" => Some(Concept::patch),
+            "dim.28/贴片" => Some(Concept::贴片),
             "dim.28/贴纸" => Some(Concept::贴纸),
             "dim.28/贷款" => Some(Concept::贷款),
             "dim.28/资质" => Some(Concept::资质),
@@ -28464,7 +28426,7 @@ impl Concept {
             "dim.28/阅读" => Some(Concept::阅读),
             "dim.28/防衛" => Some(Concept::答辩),
             "dim.28/面点" => Some(Concept::面点),
-            "dim.28/音视频" => Some(Concept::影音),
+            "dim.28/音视频" => Some(Concept::音视频),
             "dim.28/预付款" => Some(Concept::预付款),
             "dim.28/预算表" => Some(Concept::预算表),
             "dim.28/预约单" => Some(Concept::预约单),
@@ -28658,12 +28620,12 @@ impl Concept {
             "dim.28/열쇠" => Some(Concept::密钥),
             "dim.28/영감 지도" => Some(Concept::灵感图),
             "dim.28/영상 녹화" => Some(Concept::录像),
-            "dim.28/영상 음성" => Some(Concept::影音),
+            "dim.28/영상 음성" => Some(Concept::音视频),
             "dim.28/영화" => Some(Concept::影片),
             "dim.28/영화 도서관" => Some(Concept::片库),
             "dim.28/예산 표" => Some(Concept::预算表),
             "dim.28/예약 양식" => Some(Concept::预约单),
-            "dim.28/오디오 및 비디오" => Some(Concept::影音),
+            "dim.28/오디오 및 비디오" => Some(Concept::音视频),
             "dim.28/오류 신고" => Some(Concept::报错),
             "dim.28/온라인 수업" => Some(Concept::网课),
             "dim.28/온라인에 접속하세요" => Some(Concept::上线),
@@ -28764,7 +28726,7 @@ impl Concept {
             "dim.28/팀 빌딩" => Some(Concept::团建),
             "dim.28/판결" => Some(Concept::裁定书),
             "dim.28/판매 후" => Some(Concept::售后),
-            "dim.28/패치" => Some(Concept::patch),
+            "dim.28/패치" => Some(Concept::贴片),
             "dim.28/패킷 캡처" => Some(Concept::抓包),
             "dim.28/팬 오페라" => Some(Concept::番剧),
             "dim.28/펌웨어 라이브러리" => Some(Concept::固件库),
