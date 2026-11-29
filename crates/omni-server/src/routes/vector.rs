@@ -66,6 +66,10 @@ pub struct VectorSearchRequest {
     /// 缺省或空数组一律 400 `encoder_filter_required`，禁止解释为「不过滤」。
     #[serde(default)]
     pub encoder_filter: Option<Vec<u8>>,
+    /// 可选工作区作用域过滤：传入后仅在该 workspace_id 所属文件（含 :cN / :tcN 切片）内执行 Top-K 检索，
+    /// 彻底阻断其他工作区的海量向量（如长视频切片）占满全局 Top-K 导致当前工作区召回归零。
+    #[serde(default, alias = "workspace_id")]
+    pub workspace_id: Option<i64>,
 }
 
 fn default_top_k() -> usize {
@@ -355,6 +359,64 @@ pub async fn vector_upsert_handler(
     }
 }
 
+/// 只读查询指定工作区在主库 `workspace_files` 中的全部基础文件指纹集合。
+/// 若主库路径缺失或 SQLite 查询失败，显式告警并返回 500，严禁静默降级为跨工作区检索。
+fn load_workspace_fingerprints(
+    master_db_path: Option<&std::path::Path>,
+    workspace_id: i64,
+) -> Result<std::collections::HashSet<String>, (StatusCode, &'static str)> {
+    let Some(db_path) = master_db_path else {
+        tracing::warn!(
+            "[VectorSearch] 传入 workspaceId={} 但 master_db_path 未配置，拒绝降级为跨工作区检索",
+            workspace_id
+        );
+        return Err((StatusCode::INTERNAL_SERVER_ERROR, "workspace_scope_db_unconfigured"));
+    };
+    let conn = rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| {
+        tracing::warn!(
+            "[VectorSearch] 打开主库读取工作区 {} 指纹范围失败 ({:?}): {}",
+            workspace_id,
+            db_path,
+            e
+        );
+        (StatusCode::INTERNAL_SERVER_ERROR, "workspace_scope_query_failed")
+    })?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(2000));
+    let mut stmt = conn
+        .prepare("SELECT DISTINCT file_fingerprint FROM workspace_files WHERE workspace_id = ?1 AND file_fingerprint IS NOT NULL")
+        .map_err(|e| {
+            tracing::warn!(
+                "[VectorSearch] 预编译工作区 {} 指纹范围查询失败: {}",
+                workspace_id,
+                e
+            );
+            (StatusCode::INTERNAL_SERVER_ERROR, "workspace_scope_query_failed")
+        })?;
+    let rows = stmt
+        .query_map([workspace_id], |row| row.get::<_, String>(0))
+        .map_err(|e| {
+            tracing::warn!(
+                "[VectorSearch] 执行工作区 {} 指纹范围查询失败: {}",
+                workspace_id,
+                e
+            );
+            (StatusCode::INTERNAL_SERVER_ERROR, "workspace_scope_query_failed")
+        })?;
+    let mut fps = std::collections::HashSet::new();
+    for r in rows {
+        if let Ok(fp) = r {
+            if !fp.is_empty() {
+                fps.insert(fp);
+            }
+        }
+    }
+    Ok(fps)
+}
+
 /// 极速 Top-K ANN 相似度检索: POST /api/v1/vector/search
 pub async fn vector_search_handler(
     State(state): State<AppState>,
@@ -369,21 +431,40 @@ pub async fn vector_search_handler(
         Err((status, error)) => return Err(search_rejection(status, error)),
     };
 
+    let workspace_id = req.workspace_id;
+    let master_db_path = if workspace_id.is_some() {
+        state.master_db_path.lock().ok().and_then(|opt| opt.clone())
+    } else {
+        None
+    };
+
     let start = Instant::now();
     let result = tokio::task::spawn_blocking(move || {
-        vector_engine.search(
+        let scope_fps = if let Some(ws_id) = workspace_id {
+            Some(load_workspace_fingerprints(master_db_path.as_deref(), ws_id)?)
+        } else {
+            None
+        };
+        if let Some(ref fps) = scope_fps {
+            if fps.is_empty() {
+                return Ok(Ok(Vec::new()));
+            }
+        }
+        Ok(vector_engine.search_with_scope(
             &req.vector,
             req.top_k,
             req.threshold,
             Some(encoder_filter.as_slice()),
-        )
+            scope_fps.as_ref(),
+        ))
     })
     .await;
 
     let duration_us = start.elapsed().as_micros();
 
     match result {
-        Ok(Ok(matches)) => {
+        Ok(Err((status, err_code))) => Err(search_rejection(status, err_code)),
+        Ok(Ok(Ok(matches))) => {
             let items: Vec<VectorMatchItem> = matches
                 .into_iter()
                 .enumerate()
@@ -403,7 +484,7 @@ pub async fn vector_search_handler(
                 error: None,
             }))
         }
-        Ok(Err(err)) => {
+        Ok(Ok(Err(err))) => {
             let (status, err_code) = map_omni_error_response(&err);
             Err((
                 status,
@@ -1388,5 +1469,31 @@ mod tests {
             "错误描述必须显式反映模型不可用: {msg}"
         );
         assert!(err.1.vectors.is_empty(), "503 响应严禁携带任何零填充向量");
+    }
+
+    #[test]
+    fn load_workspace_fingerprints_isolates_workspaces_and_fails_closed_without_db() {
+        // 1. master_db_path 缺失时必须显式返回 500，严禁静默穿透为跨工作区检索
+        let err = load_workspace_fingerprints(None, 2)
+            .expect_err("缺少主库路径时必须拒绝降级");
+        assert_eq!(err.0, StatusCode::INTERNAL_SERVER_ERROR);
+
+        // 2. 临时 SQLite 主库：仅返回目标 workspace_id 的指纹集合
+        let tmp = tempfile::NamedTempFile::new().expect("创建临时 SQLite 失败");
+        let conn = rusqlite::Connection::open(tmp.path()).expect("打开临时 SQLite 失败");
+        conn.execute_batch(
+            "CREATE TABLE workspace_files (workspace_id INTEGER, file_fingerprint TEXT);
+             INSERT INTO workspace_files VALUES (1, 'av_fp_1'), (1, 'av_fp_2'), (2, 'art_fp_1'), (2, 'art_fp_1');",
+        )
+        .expect("灌入测试数据失败");
+        drop(conn);
+
+        let ws2 = load_workspace_fingerprints(Some(tmp.path()), 2).expect("查询 ws2 失败");
+        assert_eq!(ws2.len(), 1);
+        assert!(ws2.contains("art_fp_1"));
+        assert!(!ws2.contains("av_fp_1"));
+
+        let ws99 = load_workspace_fingerprints(Some(tmp.path()), 99).expect("查询空工作区失败");
+        assert!(ws99.is_empty());
     }
 }

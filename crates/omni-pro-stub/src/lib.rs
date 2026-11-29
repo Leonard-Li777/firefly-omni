@@ -2364,6 +2364,16 @@ pub mod vector_engine {
         ) -> anyhow::Result<Vec<VectorMatchResult>> {
             Ok(Vec::new())
         }
+        pub fn search_with_scope(
+            &self,
+            _query: &[f32],
+            _top_k: usize,
+            _threshold: Option<f32>,
+            _encoder_filter: Option<&[u8]>,
+            _allowed_fingerprints: Option<&std::collections::HashSet<String>>,
+        ) -> anyhow::Result<Vec<VectorMatchResult>> {
+            Ok(Vec::new())
+        }
         pub fn get_vector(
             &self,
             _fingerprint: &str,
