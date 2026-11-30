@@ -12,7 +12,28 @@ no-default-features = false
 unmaintained = "workspace"
 yanked = "warn"
 # 已知可控豁免清单（新增豁免必须注明具体原因与收敛计划）
-ignore = []
+ignore = [
+  # quick-xml 0.36/0.37 由 czkawka_core -> little_exif 0.6.23 锁死主版本，仅用于本地只读解析；待上游升级后移除
+  "RUSTSEC-2026-0194",
+  "RUSTSEC-2026-0195",
+  # ruzstd 0.8.3 由 czkawka_core 12.0.2 锁死版本；待 czkawka_core 升级后移除
+  "RUSTSEC-2026-0344",
+  # zip 2.4/8.6 由 anydoc / calamine / czkawka_core 锁死主版本，omni 仅只读解析归档条目不执行 untrusted extract；待上游升级 zip v9 后移除
+  "RUSTSEC-2026-0367",
+  "RUSTSEC-2026-0368",
+  "RUSTSEC-2026-0369",
+  "RUSTSEC-2026-0429",
+  "RUSTSEC-2026-0545",
+  "RUSTSEC-2026-0546",
+  "RUSTSEC-2026-0547",
+  "RUSTSEC-2026-0548",
+  # cfb 0.14.0 由 anydoc 0.1.9 / czkawka_core -> infer 0.22.0 锁死版本；待上游升级后移除
+  "RUSTSEC-2026-0436",
+  # libsqlite3-sys 0.28.0 由 rusqlite 0.31.0 锁死，仅访问本地受控索引库；待 rusqlite 升级至 0.34+ 后移除
+  "RUSTSEC-2026-0459",
+  # chrono 标记为 unmaintained（非安全漏洞），待后续统一迁移至 jiff 后移除
+  "RUSTSEC-2026-0543",
+]
 
 [sources]
 # 禁止未知第三方注册源与未知 Git 源
