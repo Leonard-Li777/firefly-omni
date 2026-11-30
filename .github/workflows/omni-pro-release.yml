@@ -392,6 +392,8 @@ jobs:
             --target ${{ matrix.target }}
         env:
           PKG_CONFIG_ALLOW_CROSS: 1
+          FFP_MASTER_KEY_HEX: ${{ secrets.FFP_MASTER_KEY_HEX }}
+          FFP_KEY_EPOCH: ${{ secrets.FFP_KEY_EPOCH }}
 
       - name: UPX 压缩前裸二进制构建暴露审计 (路径脱敏/调试段/密钥)
         shell: bash
