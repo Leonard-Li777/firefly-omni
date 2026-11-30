@@ -239,8 +239,12 @@ function auditBinaryBuffer(buf, options = {}) {
 
   for (const needle of pathNeedles) {
     if (!needle) continue
-    if (latin1.includes(needle)) {
-      errors.push(`二进制内残留未脱敏宿主路径前缀: ${needle}`)
+    const idx = latin1.indexOf(needle)
+    if (idx >= 0) {
+      const snippet = latin1
+        .slice(idx, Math.min(latin1.length, idx + 120))
+        .replace(/[^\x20-\x7e].*$/s, '')
+      errors.push(`二进制内残留未脱敏宿主路径前缀: ${needle} (样本: ${snippet})`)
     }
   }
 

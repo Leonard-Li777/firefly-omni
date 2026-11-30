@@ -67,7 +67,8 @@ function buildEncodedRustflags(workspace, env = process.env) {
   const mappings = [
     { from: workspace, to: '/firefly-omni' },
     { from: cargoHome, to: '/cargo' },
-    { from: rustupHome, to: '/rustup' }
+    { from: rustupHome, to: '/rustup' },
+    { from: homeDir, to: '/home' }
   ]
 
   const flags = [...existingEncoded]
@@ -77,24 +78,43 @@ function buildEncodedRustflags(workspace, env = process.env) {
     }
   }
 
+  // 为 C/C++ 依赖 (mupdf-sys, numkong, usearch, libsqlite3-sys 等) 同步注入 -ffile-prefix-map，
+  // 防止 GCC/Clang 在 __FILE__ / 断言字符串中残留宿主路径前缀
+  const cPrefixFlags =
+    process.platform !== 'win32'
+      ? mappings.flatMap(({ from, to }) =>
+          expandPathVariants(from).map(variant => `-ffile-prefix-map=${variant}=${to}`)
+        )
+      : []
+
   return {
     encoded: flags.join('\x1f'),
-    flags
+    flags,
+    cPrefixFlags
   }
 }
 
 function main() {
   const { workspace, githubEnv } = parseArgs(process.argv.slice(2))
-  const { encoded, flags } = buildEncodedRustflags(workspace)
+  const { encoded, flags, cPrefixFlags } = buildEncodedRustflags(workspace)
 
   if (githubEnv) {
     // 使用多行 EOF 语法安全写入含 \x1f 控制符的环境变量
     const delimiter = `FF_RUSTFLAGS_EOF_${Date.now()}`
-    const payload = `CARGO_ENCODED_RUSTFLAGS<<${delimiter}\n${encoded}\n${delimiter}\n`
+    let payload = `CARGO_ENCODED_RUSTFLAGS<<${delimiter}\n${encoded}\n${delimiter}\n`
+    if (cPrefixFlags.length > 0) {
+      const cExtra = cPrefixFlags.join(' ')
+      const mergedCflags = [process.env.CFLAGS || '', cExtra].filter(Boolean).join(' ')
+      const mergedCxxflags = [process.env.CXXFLAGS || '', cExtra].filter(Boolean).join(' ')
+      payload += `CFLAGS=${mergedCflags}\n`
+      payload += `CXXFLAGS=${mergedCxxflags}\n`
+    }
     fs.appendFileSync(githubEnv, payload, 'utf-8')
-    console.log(`✅ [setup-remap-rustflags] 已向 GITHUB_ENV 写入 ${flags.length} 条脱敏参数`)
+    console.log(
+      `✅ [setup-remap-rustflags] 已向 GITHUB_ENV 写入 ${flags.length} 条 Rust 脱敏参数 + ${cPrefixFlags.length} 条 C/C++ 脱敏参数`
+    )
   } else {
-    console.log(JSON.stringify({ flags }, null, 2))
+    console.log(JSON.stringify({ flags, cPrefixFlags }, null, 2))
   }
 }
 
