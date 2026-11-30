@@ -235,10 +235,19 @@ jobs:
           ACTUAL=$(git -C omni-pro rev-parse HEAD)
           [ "$ACTUAL" = "$EXPECTED_SHA" ] || { echo "::error::omni-pro HEAD 漂移: $ACTUAL != $EXPECTED_SHA"; exit 1; }
 
-      - name: 移除本地镜像源与 sccache 覆盖（CI 环境直连 crates.io）
+      - name: 移除本地镜像源与 sccache 覆盖并设置中性 CARGO_HOME（避免第三方 crate env!(CARGO_MANIFEST_DIR) 泄露宿主用户目录）
         shell: bash
         run: |
           rm -f .cargo/config.toml
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            mkdir -p "D:/ff-cargo/bin"
+            echo "CARGO_HOME=D:\ff-cargo" >> "$GITHUB_ENV"
+            echo "D:\ff-cargo\bin" >> "$GITHUB_PATH"
+          else
+            mkdir -p "/tmp/ff-cargo/bin"
+            echo "CARGO_HOME=/tmp/ff-cargo" >> "$GITHUB_ENV"
+            echo "/tmp/ff-cargo/bin" >> "$GITHUB_PATH"
+          fi
 
       - name: 安装 Rust 工具链
         uses: dtolnay/rust-toolchain@1.94.1
