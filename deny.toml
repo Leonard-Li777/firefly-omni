@@ -7,8 +7,7 @@ all-features = false
 no-default-features = false
 
 [advisories]
-# 对 RustSec Advisory Database 中已知安全漏洞一律 Fail-Closed 阻断
-vulnerability = "deny"
+# cargo-deny v2 默认对 RustSec Advisory Database 中已知安全漏洞一律 Fail-Closed 阻断（vulnerability 键已在 PR #611 移除）
 # 未维护/撤回 crate 默认告警提示，避免非安全问题阻塞发布
 unmaintained = "workspace"
 yanked = "warn"
