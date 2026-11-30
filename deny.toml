@@ -1,0 +1,23 @@
+# Firefly Omni cargo-deny 安全策略配置
+# 统一检查命令: cargo deny check advisories sources
+# 文档规范: docs/specs/ci-security-audit-and-anti-re-integration-spec.md
+
+[graph]
+all-features = false
+no-default-features = false
+
+[advisories]
+# 对 RustSec Advisory Database 中已知安全漏洞一律 Fail-Closed 阻断
+vulnerability = "deny"
+# 未维护/撤回 crate 默认告警提示，避免非安全问题阻塞发布
+unmaintained = "workspace"
+yanked = "warn"
+# 已知可控豁免清单（新增豁免必须注明具体原因与收敛计划）
+ignore = []
+
+[sources]
+# 禁止未知第三方注册源与未知 Git 源
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
