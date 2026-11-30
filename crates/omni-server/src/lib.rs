@@ -3081,11 +3081,26 @@ async fn perceive_file_handler(
             // 步骤 A3: 文字提取 (仅当 has_text == Some(true) 且视觉流水线未失败时才调用 OCR 识别)
             // Issue 0046 §1：纯图片的 OCR 结果独占 `ocr` 字段，`markdown_content` 严格保持空字符串，
             // 避免把 OCR 文本伪装成「正文」污染排版结构（复合文档方允许原位嵌合 OCR）。
+            // 重新分析且启用「复用数据」时（skip_content_extraction == Some(true)），跳过 OCR 萃取并复用已有 OCR 文本，
+            // 同时完整保留视觉/NSFW/事实/融合标签提取。
             let markdown_content = String::new();
             let mut ocr_ms = None;
             let mut text_ms = None;
-            let mut ocr_text: Option<String> = None;
-            if cfg.enable_image_ocr && vision_err.is_none() && vision_res.has_text == Some(true) {
+            let skip_content_extraction = req.skip_content_extraction == Some(true);
+            let mut ocr_text: Option<String> = if skip_content_extraction {
+                req.pre_extracted_ocr
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            } else {
+                None
+            };
+            if !skip_content_extraction
+                && cfg.enable_image_ocr
+                && vision_err.is_none()
+                && vision_res.has_text == Some(true)
+            {
                 let t_ocr = std::time::Instant::now();
                 let p_buf = p.to_path_buf();
                 let ocr_size = cfg.ocr_model_size.clone();
@@ -3215,20 +3230,43 @@ async fn perceive_file_handler(
         (ads_res, (metadata, markdown_content, phash, is_corrupted, vision_res, ocr_text, Vec::new(), None, None, AudioProbeCoverage::default()))
     } else {
         let f_non_img = async {
+            let skip_content_extraction = req.skip_content_extraction == Some(true);
             let t_extract = std::time::Instant::now();
-            let mut ext_res = match OmniExtractor::extract(&file_path, &cfg).await {
-                Ok(res) => res,
-                Err(err) => {
-                    tracing::warn!("[OmniServer] 感知基础提取失败: file={}, err={}", file_path, err);
-                    OmniExtractionResult {
-                        file_path: file_path.clone(),
-                        mime_type: mime_type.clone(),
-                        file_size,
-                        markdown_content: String::new(),
-                        metadata: serde_json::json!({}),
-                        phash: None,
-                        is_corrupted: true,
-                        benchmark: None,
+            let mut ext_res = if skip_content_extraction
+                && !is_video
+                && !is_audio
+                && req.pre_extracted_content.is_some()
+            {
+                tracing::debug!(
+                    "[OmniServer] 复用已有正文，跳过文件内容萃取: file={}, reused_len={}",
+                    file_path,
+                    req.pre_extracted_content.as_ref().map(|s| s.len()).unwrap_or(0)
+                );
+                OmniExtractionResult {
+                    file_path: file_path.clone(),
+                    mime_type: mime_type.clone(),
+                    file_size,
+                    markdown_content: req.pre_extracted_content.clone().unwrap_or_default(),
+                    metadata: serde_json::json!({}),
+                    phash: None,
+                    is_corrupted: false,
+                    benchmark: None,
+                }
+            } else {
+                match OmniExtractor::extract(&file_path, &cfg).await {
+                    Ok(res) => res,
+                    Err(err) => {
+                        tracing::warn!("[OmniServer] 感知基础提取失败: file={}, err={}", file_path, err);
+                        OmniExtractionResult {
+                            file_path: file_path.clone(),
+                            mime_type: mime_type.clone(),
+                            file_size,
+                            markdown_content: String::new(),
+                            metadata: serde_json::json!({}),
+                            phash: None,
+                            is_corrupted: true,
+                            benchmark: None,
+                        }
                     }
                 }
             };
@@ -3476,10 +3514,25 @@ async fn perceive_file_handler(
             } else {
                 req.audio_analysis_duration.unwrap_or(cfg.audio_analysis_duration)
             };
-            let should_transcribe = is_audio_or_video
+            let should_transcribe = !skip_content_extraction
+                && is_audio_or_video
                 && is_not_pure_midi
                 && req.enable_asr.unwrap_or(true)
                 && requested_asr_duration > 0;
+            if skip_content_extraction && is_audio_or_video {
+                if let Some(reused_asr) = req
+                    .pre_extracted_asr
+                    .as_deref()
+                    .filter(|s| omni_core::is_meaningful_asr_text(s))
+                {
+                    if let serde_json::Value::Object(ref mut map) = ext_res.metadata {
+                        map.insert(
+                            "asr".to_string(),
+                            serde_json::Value::String(reused_asr.to_string()),
+                        );
+                    }
+                }
+            }
 
             let mut audio_cov = AudioProbeCoverage {
                 has_audio_stream: if is_audio {

@@ -384,6 +384,19 @@ pub struct OmniPerceptionRequest {
     /// 上游透传的感知请求总超时预算（秒，由 Desktop `effectiveCpuCapMs / 1000.0` 透传，供视频三态看门狗单源闭合）
     #[serde(default)]
     pub perceive_timeout_sec: Option<f64>,
+    /// 重新分析复用开关：为 true 时仅跳过文件内容萃取（文档解析、图片 OCR、音视频 ASR），
+    /// 复用上游传入的已有正文/OCR/ASR 文本，但仍完整执行 Stage 2 视觉/NSFW/事实/融合标签提取。
+    #[serde(default)]
+    pub skip_content_extraction: Option<bool>,
+    /// 当 `skip_content_extraction == Some(true)` 时复用的已有文档/文本正文
+    #[serde(default)]
+    pub pre_extracted_content: Option<String>,
+    /// 当 `skip_content_extraction == Some(true)` 时复用的已有图片 OCR 文本
+    #[serde(default)]
+    pub pre_extracted_ocr: Option<String>,
+    /// 当 `skip_content_extraction == Some(true)` 时复用的已有音视频 ASR 转录文本
+    #[serde(default)]
+    pub pre_extracted_asr: Option<String>,
 }
 
 /// 逐请求覆盖值的统一载体。`omni-server` 三类请求体各自映射为此结构后套用同一套校验，
