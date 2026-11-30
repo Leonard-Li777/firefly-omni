@@ -235,6 +235,11 @@ jobs:
           ACTUAL=$(git -C omni-pro rev-parse HEAD)
           [ "$ACTUAL" = "$EXPECTED_SHA" ] || { echo "::error::omni-pro HEAD 漂移: $ACTUAL != $EXPECTED_SHA"; exit 1; }
 
+      - name: 移除本地镜像源与 sccache 覆盖（CI 环境直连 crates.io）
+        shell: bash
+        run: |
+          rm -f .cargo/config.toml
+
       - name: 安装 Rust 工具链
         uses: dtolnay/rust-toolchain@stable
         with:
