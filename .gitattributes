@@ -1,0 +1,55 @@
+# ============================================================
+# 统一行尾策略：仓库内与磁盘均保持 LF
+# ============================================================
+# 根因：全局 core.autocrlf=true 会把检出写成 CRLF，而 AOT 生成器 / 构建脚本（Node fs）
+# 写出的是 LF。同一文件在两种行尾间反复切换时，git 会把「仅行尾不同」判成已修改，
+# 出现 diff 为空但 status 显示 M 的假脏状态，也会污染 `cargo fmt --check` 判据。
+# `* text=auto eol=lf` 优先级高于 autocrlf；text=auto 对含 NUL 的文件仍自动判为二进制，
+# 不会误转换内嵌二进制数据的源文件（如 crates/omni-extract/src/lib.rs）。
+* text=auto eol=lf
+
+*.rs     text eol=lf
+
+# 例外：该源文件内嵌二进制测试数据（含 NUL），强制按字节锁定，禁止按文本处理
+crates/omni-extract/src/lib.rs -text
+
+# ---- 二进制文件例外：禁止任何换行符转换 ----
+*.png    -text
+*.jpg    -text
+*.jpeg   -text
+*.gif    -text
+*.webp   -text
+*.ico    -text
+*.icns   -text
+*.bmp    -text
+*.svg    text eol=lf
+*.wav    -text
+*.mp3    -text
+*.mp4    -text
+*.webm   -text
+*.ttf    -text
+*.ttc    -text
+*.otf    -text
+*.woff   -text
+*.woff2  -text
+*.bin    -text
+*.dat    -text
+*.zip    -text
+*.7z     -text
+*.tar    -text
+*.gz     -text
+*.db     -text
+*.sqlite -text
+*.pdf    -text
+*.onnx   -text
+*.gguf   -text
+*.safetensors -text
+*.pyc    -text
+*.exe    -text
+*.dll    -text
+*.so     -text
+*.dylib  -text
+*.wasm   -text
+
+# 测试夹具按原始字节锁定（黄金真值校验）
+crates/omni-server/tests/fixtures/** -text
