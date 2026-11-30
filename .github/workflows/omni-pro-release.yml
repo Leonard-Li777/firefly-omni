@@ -241,7 +241,7 @@ jobs:
           rm -f .cargo/config.toml
 
       - name: 安装 Rust 工具链
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.94.1
         with:
           targets: ${{ matrix.target }}
 
@@ -249,7 +249,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: '.'
-          key: ${{ matrix.target }}-pro
+          key: ${{ matrix.target }}-pro-1.94.1
 
       - name: 安装 Linux aarch64 交叉编译工具链
         if: matrix.target == 'aarch64-unknown-linux-gnu' && runner.os == 'Linux'
@@ -393,7 +393,7 @@ jobs:
         env:
           PKG_CONFIG_ALLOW_CROSS: 1
           FFP_MASTER_KEY_HEX: ${{ secrets.FFP_MASTER_KEY_HEX }}
-          FFP_KEY_EPOCH: ${{ secrets.FFP_KEY_EPOCH }}
+          FFP_KEY_EPOCH: '1'
 
       - name: UPX 压缩前裸二进制构建暴露审计 (路径脱敏/调试段/密钥)
         shell: bash
