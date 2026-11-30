@@ -11,6 +11,8 @@ on:
       - 'scripts/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'deny.toml'
+      - '.gitleaksignore'
       - '.github/workflows/omni-ce-ci.yml'
   pull_request:
     branches:
@@ -22,6 +24,8 @@ on:
       - 'scripts/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'deny.toml'
+      - '.gitleaksignore'
       - '.github/workflows/omni-ce-ci.yml'
   workflow_dispatch:
 
@@ -64,3 +68,55 @@ jobs:
         shell: bash
         run: |
           cargo test -p omni-pro-stub
+
+  security-audit:
+    name: 安全审计门禁 (Gitleaks + cargo-deny)
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 缓存 Gitleaks 二进制 (v8.24.0)
+        id: cache-gitleaks
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/gitleaks-v8.24.0
+          key: gitleaks-linux-x64-v8.24.0
+
+      - name: 安装并执行 Gitleaks 密钥防泄露扫描
+        shell: bash
+        run: |
+          GITLEAKS_DIR="$HOME/.cache/gitleaks-v8.24.0"
+          mkdir -p "$GITLEAKS_DIR"
+          if [ ! -x "$GITLEAKS_DIR/gitleaks" ]; then
+            curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v8.24.0/gitleaks_8.24.0_linux_x64.tar.gz" -o /tmp/gitleaks.tar.gz
+            tar -xzf /tmp/gitleaks.tar.gz -C "$GITLEAKS_DIR" gitleaks
+            chmod +x "$GITLEAKS_DIR/gitleaks"
+          fi
+          "$GITLEAKS_DIR/gitleaks" detect --no-git --source . --redact --verbose
+
+      - name: 配置为开源版 (CE) 并屏蔽本地镜像源覆盖
+        shell: bash
+        run: |
+          node scripts/configure-edition.js --ce
+          # CI 使用 crates.io 官方索引，移除本地开发用 rsproxy-sparse / sccache 覆盖
+          rm -f .cargo/config.toml
+
+      - name: 安装 Rust 工具链并刷新 CE 锁视图
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: 刷新 CE 工作区元数据视图
+        shell: bash
+        run: |
+          cargo metadata --format-version 1 > /dev/null
+
+      - name: 执行 cargo-deny 依赖漏洞与来源审计
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories sources
+          arguments: ''
+
+      - name: 执行裸二进制暴露审计脚本自检
+        shell: bash
+        run: |
+          node scripts/audit-release-binary.js --self-test

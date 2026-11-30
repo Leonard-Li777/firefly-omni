@@ -6,7 +6,11 @@ on:
       - release
     paths:
       - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'deny.toml'
       - 'crates/**'
+      - 'scripts/**'
+      - 'omni-pro'
   # 手动触发，构建并发布 Pro 版到统一资源中心
   workflow_dispatch:
     inputs:
@@ -24,8 +28,73 @@ permissions:
   contents: write
 
 jobs:
+  security-gate:
+    name: 前置安全门禁 (Gitleaks + cargo-deny)
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出 Omni 主仓（不自动递归子模块）
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+
+      - name: 解析 omni-pro gitlink SHA（git ls-tree 四重断言）
+        id: resolve_omni_pro
+        shell: bash
+        run: |
+          ENTRY=$(git ls-tree HEAD omni-pro)
+          [ -n "$ENTRY" ] || { echo "::error::未找到 omni-pro gitlink"; exit 1; }
+          MODE=$(echo "$ENTRY" | awk '{print $1}')
+          TYPE=$(echo "$ENTRY" | awk '{print $2}')
+          SHA=$(echo "$ENTRY" | awk '{print $3}')
+          [ "$MODE" = "160000" ] && [ "$TYPE" = "commit" ] && [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "::error::omni-pro gitlink 四重断言失败: $ENTRY"; exit 1;
+          }
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+
+      - name: 精确检出私有子模块 omni-pro 并二次校验 HEAD
+        uses: actions/checkout@v4
+        with:
+          repository: Leonard-Li777/firefly-omni-pro
+          path: omni-pro
+          ref: ${{ steps.resolve_omni_pro.outputs.sha }}
+          token: ${{ secrets.PRO_SUBMODULE_TOKEN }}
+
+      - name: 缓存 Gitleaks 二进制 (v8.24.0)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/gitleaks-v8.24.0
+          key: gitleaks-linux-x64-v8.24.0
+
+      - name: 执行 Gitleaks 密钥防泄露扫描（覆盖 omni + omni-pro）
+        shell: bash
+        run: |
+          GITLEAKS_DIR="$HOME/.cache/gitleaks-v8.24.0"
+          mkdir -p "$GITLEAKS_DIR"
+          if [ ! -x "$GITLEAKS_DIR/gitleaks" ]; then
+            curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v8.24.0/gitleaks_8.24.0_linux_x64.tar.gz" -o /tmp/gitleaks.tar.gz
+            tar -xzf /tmp/gitleaks.tar.gz -C "$GITLEAKS_DIR" gitleaks
+            chmod +x "$GITLEAKS_DIR/gitleaks"
+          fi
+          "$GITLEAKS_DIR/gitleaks" detect --no-git --source . --redact --verbose
+
+      - name: 移除本地镜像源覆盖并执行 cargo-deny 审计
+        shell: bash
+        run: |
+          rm -f .cargo/config.toml
+
+      - name: 执行 cargo-deny 依赖漏洞与来源审计
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories sources
+
+      - name: 执行裸二进制暴露审计脚本自检
+        shell: bash
+        run: |
+          node scripts/audit-release-binary.js --self-test
+
   bump-version:
     name: 自动自增版本并打 Tag
+    needs: [security-gate]
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.bump.outputs.version }}
@@ -88,7 +157,7 @@ jobs:
 
   build:
     name: 构建 ${{ matrix.os }} / ${{ matrix.target }}
-    needs: [bump-version]
+    needs: [security-gate, bump-version]
     strategy:
       fail-fast: false
       matrix:
@@ -303,6 +372,11 @@ jobs:
             exit 1
           fi
 
+      - name: 注入跨平台路径脱敏 CARGO_ENCODED_RUSTFLAGS
+        shell: bash
+        run: |
+          node scripts/setup-remap-rustflags.js --workspace "${{ github.workspace }}" --github-env "$GITHUB_ENV"
+
       - name: 构建 firefly-omni 二进制 (Pro)
         shell: bash
         run: |
@@ -313,6 +387,13 @@ jobs:
             --target ${{ matrix.target }}
         env:
           PKG_CONFIG_ALLOW_CROSS: 1
+
+      - name: UPX 压缩前裸二进制构建暴露审计 (路径脱敏/调试段/密钥)
+        shell: bash
+        run: |
+          BIN_PATH="target/${{ matrix.target }}/release/firefly-omni"
+          [ "${{ runner.os }}" = "Windows" ] && BIN_PATH="${BIN_PATH}.exe"
+          node scripts/audit-release-binary.js --bin "$BIN_PATH" --workspace "${{ github.workspace }}"
 
       - name: 安装 UPX 压缩工具
         shell: bash
