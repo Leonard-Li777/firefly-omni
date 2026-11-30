@@ -286,18 +286,24 @@ jobs:
             echo "LD_LIBRARY_PATH=$LLVM_LIB_DIR:$LD_LIBRARY_PATH" >> $GITHUB_ENV
             echo "🔍 Linux LIBCLANG_PATH 已配置: $LLVM_LIB_DIR"
           fi
-          # Ubuntu 22.04 arm64 自带 GCC 11 在编译 numkong NEON dotprod 内联函数时触发 target specific option mismatch，
-          # 改用已安装的 clang/clang++ 编译 C/C++ 依赖（仍链接系统 glibc 2.35）；同时禁用 Clang 14 不完整的 SVE/SVE2 目标，保留完整 NEON/NEONHALF/NEONSDOT/NEONFHM
+          # Ubuntu 22.04 arm64 自带 GCC 11 / Clang 14 对 ARMv8.2+ / SVE target pragma 支持不完整，
+          # 仅保留基准 ARMv8-A NEON (NK_TARGET_NEON=1)，禁用可选的 ARMv8.2+/SVE/SVE2 扩展以确保 100% 稳定编译并兼容所有 ARM64 Linux CPU
           if [ "${{ matrix.target }}" = "aarch64-unknown-linux-gnu" ] && [ "$(uname -m)" = "aarch64" ]; then
             echo "CC_aarch64_unknown_linux_gnu=clang" >> $GITHUB_ENV
             echo "CXX_aarch64_unknown_linux_gnu=clang++" >> $GITHUB_ENV
+            echo "NK_TARGET_NEON=1" >> $GITHUB_ENV
+            echo "NK_TARGET_NEONHALF=0" >> $GITHUB_ENV
+            echo "NK_TARGET_NEONSDOT=0" >> $GITHUB_ENV
+            echo "NK_TARGET_NEONBFDOT=0" >> $GITHUB_ENV
+            echo "NK_TARGET_NEONFHM=0" >> $GITHUB_ENV
+            echo "NK_TARGET_NEONFP8=0" >> $GITHUB_ENV
             echo "NK_TARGET_SVE=0" >> $GITHUB_ENV
             echo "NK_TARGET_SVEHALF=0" >> $GITHUB_ENV
             echo "NK_TARGET_SVEBFDOT=0" >> $GITHUB_ENV
             echo "NK_TARGET_SVESDOT=0" >> $GITHUB_ENV
             echo "NK_TARGET_SVE2=0" >> $GITHUB_ENV
             echo "NK_TARGET_SVE2P1=0" >> $GITHUB_ENV
-            echo "🔍 Linux arm64 C/C++ 编译器已切换为 clang/clang++（禁用 SVE/SVE2，保留 NEON 全系列加速）"
+            echo "🔍 Linux arm64 C/C++ 编译器已切换为 clang/clang++（锁定基准 ARMv8-A NEON）"
           fi
 
       - name: 配置 macOS 构建环境与 libclang
