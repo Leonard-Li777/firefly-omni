@@ -286,6 +286,13 @@ jobs:
             echo "LD_LIBRARY_PATH=$LLVM_LIB_DIR:$LD_LIBRARY_PATH" >> $GITHUB_ENV
             echo "🔍 Linux LIBCLANG_PATH 已配置: $LLVM_LIB_DIR"
           fi
+          # Ubuntu 22.04 arm64 自带 GCC 11 在编译 numkong NEON dotprod 内联函数时触发 target specific option mismatch，
+          # 改用已安装的 clang/clang++ 编译 C/C++ 依赖（仍链接系统 glibc 2.35）
+          if [ "${{ matrix.target }}" = "aarch64-unknown-linux-gnu" ] && [ "$(uname -m)" = "aarch64" ]; then
+            echo "CC_aarch64_unknown_linux_gnu=clang" >> $GITHUB_ENV
+            echo "CXX_aarch64_unknown_linux_gnu=clang++" >> $GITHUB_ENV
+            echo "🔍 Linux arm64 C/C++ 编译器已切换为 clang/clang++"
+          fi
 
       - name: 配置 macOS 构建环境与 libclang
         if: runner.os == 'macOS'
