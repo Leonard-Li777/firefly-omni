@@ -41,8 +41,22 @@ const { spawnSync } = require('child_process')
 const { Readable } = require('stream')
 
 const OMNI_ROOT = path.resolve(__dirname, '..')
-const DEFAULT_REPO = 'Leonard-Li777/firefly-omni'
-const DEFAULT_TAG = 'ci-resources'
+const DEFAULT_REPO = 'Leonard-Li777/firefly-resources-private'
+const DEFAULT_TAG = 'bundled'
+const ALLOWED_REDIRECT_HOSTS = ['.githubusercontent.com', '.blob.core.windows.net']
+
+function assertSafeRedirectUrl(locationUrl) {
+  const parsed = new URL(locationUrl)
+  if (parsed.protocol !== 'https:') {
+    throw new Error(`ERR_REDIRECT_NON_HTTPS: 拒绝非 HTTPS 302 跳转: ${locationUrl}`)
+  }
+  const host = parsed.hostname.toLowerCase()
+  const ok = ALLOWED_REDIRECT_HOSTS.some(suffix => host.endsWith(suffix))
+  if (!ok) {
+    throw new Error(`ERR_REDIRECT_HOST_FORBIDDEN: 302 跳转主机不在白名单中: ${host}`)
+  }
+  return parsed.toString()
+}
 /** 构建期缓存根：presetResources/libmupdf（其下按平台后缀分目录） */
 const MUPDF_CACHE_ROOT = path.join(OMNI_ROOT, 'build', 'presetResources', 'libmupdf')
 
@@ -72,9 +86,7 @@ function hasStaticLib(dir) {
   if (!fs.existsSync(dir)) return false
   try {
     const entries = fs.readdirSync(dir)
-    return entries.some(
-      f => /\.(a|lib)$/.test(f) || f === 'include'
-    )
+    return entries.some(f => /\.(a|lib)$/.test(f) || f === 'include')
   } catch (e) {
     return false
   }
@@ -132,13 +144,18 @@ function extractArchive(archive, destDir) {
     // 备用 7z 解压 tar.gz
     const res7z = spawnSync('7z', ['x', archive, `-so`], { stdio: ['pipe', 'pipe', 'pipe'] })
     if (res7z.status === 0 && res7z.stdout) {
-      const resTar = spawnSync('tar', ['-xf', '-', '-C', destDir], { input: res7z.stdout, stdio: ['pipe', 'pipe', 'pipe'] })
+      const resTar = spawnSync('tar', ['-xf', '-', '-C', destDir], {
+        input: res7z.stdout,
+        stdio: ['pipe', 'pipe', 'pipe']
+      })
       if (resTar.status === 0) {
         log(`解压成功 (tar.gz, 7z+tar): ${path.basename(archive)}`)
         return
       }
     }
-    throw new Error(`tar 解压失败: ${archive}（${(res.stderr || res.stdout || '').toString().trim()}）`)
+    throw new Error(
+      `tar 解压失败: ${archive}（${(res.stderr || res.stdout || '').toString().trim()}）`
+    )
   }
   if (isZip) {
     if (process.platform === 'win32') {
@@ -198,7 +215,9 @@ function extractArchive(archive, destDir) {
         return
       }
 
-      const errMsg = (res.stderr || res.stdout || (res.error ? res.error.message : '') || '').toString().trim()
+      const errMsg = (res.stderr || res.stdout || (res.error ? res.error.message : '') || '')
+        .toString()
+        .trim()
       throw new Error(`zip 解压失败: ${archive}（${errMsg}）`)
     }
 
@@ -218,7 +237,9 @@ function extractArchive(archive, destDir) {
       log(`解压成功 (zip, tar): ${path.basename(archive)}`)
       return
     }
-    const errMsg = (res.stderr || res.stdout || (res.error ? res.error.message : '') || '').toString().trim()
+    const errMsg = (res.stderr || res.stdout || (res.error ? res.error.message : '') || '')
+      .toString()
+      .trim()
     throw new Error(`zip 解压失败: ${archive}（${errMsg}）`)
   }
   throw new Error(`不支持的压缩包格式: ${archive}`)
@@ -299,10 +320,25 @@ async function downloadToFile(url, destPath, repo, tag, asset) {
   const destDir = path.dirname(destPath)
   // 1. 优先尝试 gh CLI（CI 中原生认证与重定向处理）
   try {
-    const gh = spawnSync('gh', ['release', 'download', tag, '--pattern', asset, '--repo', repo, '--dir', destDir, '--clobber'], {
-      stdio: 'inherit',
-      env: process.env
-    })
+    const gh = spawnSync(
+      'gh',
+      [
+        'release',
+        'download',
+        tag,
+        '--pattern',
+        asset,
+        '--repo',
+        repo,
+        '--dir',
+        destDir,
+        '--clobber'
+      ],
+      {
+        stdio: 'inherit',
+        env: process.env
+      }
+    )
     if (gh.status === 0 && fs.existsSync(destPath)) {
       return
     }
@@ -381,7 +417,10 @@ async function main() {
   }
 
   const url = `https://github.com/${repo}/releases/download/${tag}/${asset}`
-  const tmpRoot = path.join(os.tmpdir(), `libmupdf-${crypto.createHash('md5').update(asset).digest('hex').slice(0, 12)}`)
+  const tmpRoot = path.join(
+    os.tmpdir(),
+    `libmupdf-${crypto.createHash('md5').update(asset).digest('hex').slice(0, 12)}`
+  )
   const archivePath = path.join(tmpRoot, asset)
   const extractRoot = path.join(tmpRoot, 'extracted')
 
