@@ -59,8 +59,13 @@ jobs:
       - name: 检出开源代码
         uses: actions/checkout@v4
 
+      - name: 移除本地镜像源与 sccache 覆盖（CI 环境直连 crates.io）
+        shell: bash
+        run: |
+          rm -f .cargo/config.toml
+
       - name: 安装 Rust 工具链
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.94.1
         with:
           targets: ${{ matrix.target }}
 
@@ -68,7 +73,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: '.'
-          key: ${{ matrix.target }}-opensource
+          key: ${{ matrix.target }}-opensource-1.94.1
 
       - name: 安装 Linux aarch64 交叉编译工具链
         if: matrix.target == 'aarch64-unknown-linux-gnu' && runner.os == 'Linux'
@@ -217,6 +222,9 @@ jobs:
       - name: 构建开源二进制
         shell: bash
         run: cargo build --release --target ${{ matrix.target }}
+        env:
+          FFP_MASTER_KEY_HEX: ${{ secrets.FFP_MASTER_KEY_HEX }}
+          FFP_KEY_EPOCH: '1'
 
       - name: 安装 UPX 压缩工具
         shell: bash
