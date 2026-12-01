@@ -1,3 +1,13 @@
+// [已退役封堵 — Ticket 01 / Spec v2.8]
+// geo-data 已迁入独立外部私有仓 firefly-resources-private (containerTag: "bundled")，
+// 严禁再向公开仓 firefly-omni@geo-data 或 firefly-resources 直传。
+if (require.main === module) {
+  console.error(
+    '❌ ERR_PRIVATE_DIRECT_UPLOAD_RETIRED: apps/omni/scripts/upload-ci-static-resources.js 已退役，请改用 ../firefly-resources-private (bundled) 发布 geo 资产。'
+  )
+  process.exit(1)
+}
+
 const fs = require('fs')
 const path = require('path')
 const https = require('https')
@@ -15,7 +25,8 @@ try {
   isNetworkError = proxyUtils.isNetworkError
   createProxyAgent = proxyUtils.createProxyAgent
 } catch (e) {
-  detectProxy = () => process.env.HTTP_PROXY || process.env.HTTPS_PROXY || process.env.ALL_PROXY || null
+  detectProxy = () =>
+    process.env.HTTP_PROXY || process.env.HTTPS_PROXY || process.env.ALL_PROXY || null
   createAxiosProxyConfig = (proxyUrl, headers = {}) => {
     const config = { headers }
     if (proxyUrl) {
@@ -134,7 +145,8 @@ function askQuestion(query) {
 }
 
 async function selectTargets() {
-  const isCI = process.env.CI === 'true' || process.argv.includes('--all') || process.argv.includes('-y')
+  const isCI =
+    process.env.CI === 'true' || process.argv.includes('--all') || process.argv.includes('-y')
   if (isCI) {
     log('🤖 检测到 CI 或 --all 参数，自动上传全部资源')
     return TARGETS
@@ -197,7 +209,14 @@ function zipDirectory(source, outPath) {
   })
 }
 
-async function uploadAsset(uploadUrl, filePath, name, token, contentType = 'application/zip', maxRetries = 3) {
+async function uploadAsset(
+  uploadUrl,
+  filePath,
+  name,
+  token,
+  contentType = 'application/zip',
+  maxRetries = 3
+) {
   const cleanUploadUrl = uploadUrl.replace(/\{(\?name,label)?\}/, '')
   const targetUrl = `${cleanUploadUrl}?name=${encodeURIComponent(name)}`
   const fileSize = fs.statSync(filePath).size
@@ -315,7 +334,9 @@ async function getOrCreateRelease(tag, target) {
         {
           tag_name: tag,
           name: target.releaseName || `Omni CI Preset Resources (${tag})`,
-          body: target.releaseBody || 'Omni 核心引擎跨平台预设二进制工具包 (ExifTool, FFmpeg, FFprobe)。',
+          body:
+            target.releaseBody ||
+            'Omni 核心引擎跨平台预设二进制工具包 (ExifTool, FFmpeg, FFprobe)。',
           draft: false,
           prerelease: false
         },
