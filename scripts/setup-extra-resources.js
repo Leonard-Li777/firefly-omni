@@ -58,22 +58,26 @@ function resolveLocalGeoArchives(omniRoot) {
  * @returns {Promise<boolean>}
  */
 async function consumeGeoFromFireflyResources() {
-  const resourcesRoot = path.resolve(__dirname, '../..', 'firefly-resources')
+  const resourcesRoot = process.env.FIREFLY_PRIVATE_RESOURCES_DIR
+    ? path.resolve(process.env.FIREFLY_PRIVATE_RESOURCES_DIR)
+    : path.resolve(__dirname, '../../../..', 'firefly-resources-private')
   const indexLibPath = path.join(resourcesRoot, 'lib', 'index.js')
   if (!fs.existsSync(indexLibPath)) {
-    console.warn(`⚠️ [omni-setup] 未找到同级 firefly-resources 模块，跳过在线拉取 geo: ${resourcesRoot}`)
+    console.warn(
+      `⚠️ [omni-setup] 未找到独立私有仓 firefly-resources-private，跳过在线拉取 geo: ${resourcesRoot}`
+    )
     return false
   }
   const indexLib = require(indexLibPath)
   const { authHeaders } = require(path.join(resourcesRoot, 'lib', 'auth.js'))
-  const { downloadFile } = require(path.join(resourcesRoot, 'lib', 'fetch.js'))
 
   const indexPath = path.join(resourcesRoot, 'index.json')
   const index = indexLib.readIndexFile(indexPath)
-  const ver = indexLib.resolveLatestVersion(index, 'geo')
-  const asset = ver && index.resources?.geo?.versions?.[ver]?.default
+  const geoEntry = index.resources?.geo
+  const ver = geoEntry?.latest
+  const asset = ver && geoEntry?.versions?.[ver]?.default
   if (!asset) {
-    console.warn('⚠️ [omni-setup] firefly-resources/index.json 中未声明 geo 默认资产')
+    console.warn('⚠️ [omni-setup] firefly-resources-private/index.json 中未声明 geo 默认资产')
     return false
   }
 
@@ -82,11 +86,17 @@ async function consumeGeoFromFireflyResources() {
   const destPath = path.join(destDir, asset.name)
   if (fs.existsSync(destPath)) return true
 
-  console.log(`⬇️ [omni-setup] 从 firefly-resources 拉取 geo@${ver} (${asset.name}) ...`)
+  console.log(
+    `⬇️ [omni-setup] 从私有仓 firefly-resources-private (bundled) 拉取 geo@${ver} (${asset.name}) ...`
+  )
   try {
-    const repo = 'Leonard-Li777/firefly-resources'
-    const apiRes = await fetch(`https://api.github.com/repos/${repo}/releases/tags/resources`, {
-      headers: authHeaders({ 'user-agent': 'omni-geo-setup', accept: 'application/vnd.github+json' })
+    const repo = 'Leonard-Li777/firefly-resources-private'
+    const tag = geoEntry.containerTag || 'bundled'
+    const apiRes = await fetch(`https://api.github.com/repos/${repo}/releases/tags/${tag}`, {
+      headers: authHeaders({
+        'user-agent': 'omni-geo-setup',
+        accept: 'application/vnd.github+json'
+      })
     })
     if (!apiRes.ok) {
       throw new Error(`release 查询失败: ${apiRes.status}`)
@@ -94,14 +104,28 @@ async function consumeGeoFromFireflyResources() {
     const rel = await apiRes.json()
     const hit = (rel.assets || []).find(a => a.name === asset.name)
     if (!hit) {
-      throw new Error(`release 中不存在资产 ${asset.name}`)
+      throw new Error(`release (${tag}) 中不存在资产 ${asset.name}`)
     }
-    await downloadFile(
-      hit.url,
-      destPath,
-      authHeaders({ 'user-agent': 'omni-geo-setup', accept: 'application/octet-stream' }),
-      asset.sha256
-    )
+    // 两步鉴权：Step 1 带 Authorization 获取 302 Location；Step 2 仅放行白名单主机并物理剥离 Authorization
+    const step1 = await fetch(hit.url, {
+      redirect: 'manual',
+      headers: authHeaders({ 'user-agent': 'omni-geo-setup', accept: 'application/octet-stream' })
+    })
+    if (step1.status !== 302 && step1.status !== 301) {
+      throw new Error(`私有资产两步鉴权 Step 1 预期 302，实得 ${step1.status}`)
+    }
+    const loc = step1.headers.get('location')
+    const parsedLoc = new URL(loc)
+    const host = parsedLoc.hostname.toLowerCase()
+    if (
+      parsedLoc.protocol !== 'https:' ||
+      (!host.endsWith('.githubusercontent.com') && !host.endsWith('.blob.core.windows.net'))
+    ) {
+      throw new Error(`ERR_REDIRECT_HOST_FORBIDDEN: ${loc}`)
+    }
+    const step2 = await fetch(loc, { headers: { 'user-agent': 'omni-geo-setup' } })
+    if (!step2.ok) throw new Error(`Step 2 下载失败: ${step2.status}`)
+    fs.writeFileSync(destPath, Buffer.from(await step2.arrayBuffer()))
     return true
   } catch (err) {
     console.warn(`⚠️ [omni-setup] 拉取 geo 失败（服务将以不可用状态软降级）: ${err.message}`)
