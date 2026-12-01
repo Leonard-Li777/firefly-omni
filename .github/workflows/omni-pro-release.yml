@@ -419,9 +419,10 @@ jobs:
       - name: 构建 firefly-omni 二进制 (Pro)
         shell: bash
         run: |
-          if [ ! -d "target/sherpa-onnx-prebuilt" ] || [ -z "$(ls -A target/sherpa-onnx-prebuilt 2>/dev/null)" ]; then
-            echo "🔄 target/sherpa-onnx-prebuilt 未命中缓存，清理 sherpa-onnx-sys 指纹以触发重新拉取..."
-            rm -rf target/${{ matrix.target }}/release/build/sherpa-onnx-sys-* target/${{ matrix.target }}/release/.fingerprint/sherpa-onnx-sys-*
+          if ! find target/sherpa-onnx-prebuilt -type f -name "*sherpa-onnx-c-api*" 2>/dev/null | grep -q .; then
+            echo "🔄 未检测到 sherpa-onnx 预编译库文件，执行 cargo clean -p sherpa-onnx-sys 触发重新拉取..."
+            cargo clean -p sherpa-onnx-sys --target ${{ matrix.target }} --release || true
+            rm -rf target/sherpa-onnx-prebuilt
           fi
           cargo build \
             --manifest-path Cargo.toml \
