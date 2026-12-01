@@ -260,6 +260,12 @@ jobs:
           workspaces: '.'
           key: ${{ matrix.target }}-pro-1.94.1
 
+      - name: 缓存 sherpa-onnx 预编译库（防止 rust-cache 恢复指纹但遗漏 target/sherpa-onnx-prebuilt）
+        uses: actions/cache@v4
+        with:
+          path: target/sherpa-onnx-prebuilt
+          key: sherpa-onnx-prebuilt-v1.13.8-${{ matrix.target }}
+
       - name: 安装 Linux aarch64 交叉编译工具链
         if: matrix.target == 'aarch64-unknown-linux-gnu' && runner.os == 'Linux'
         run: |
@@ -413,6 +419,10 @@ jobs:
       - name: 构建 firefly-omni 二进制 (Pro)
         shell: bash
         run: |
+          if [ ! -d "target/sherpa-onnx-prebuilt" ] || [ -z "$(ls -A target/sherpa-onnx-prebuilt 2>/dev/null)" ]; then
+            echo "🔄 target/sherpa-onnx-prebuilt 未命中缓存，清理 sherpa-onnx-sys 指纹以触发重新拉取..."
+            rm -rf target/${{ matrix.target }}/release/build/sherpa-onnx-sys-* target/${{ matrix.target }}/release/.fingerprint/sherpa-onnx-sys-*
+          fi
           cargo build \
             --manifest-path Cargo.toml \
             --bin firefly-omni \
