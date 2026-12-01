@@ -23,13 +23,37 @@ pub fn decrypt_ffpc_payload(
     decrypt_ffpc_bytes(&file_bytes, expected_id_hash, expected_slot, expected_version)
 }
 
-/// 核心内存字节解密实现（支持单测与流式复用）
+/// 核心内存字节解密实现（支持单测与流式复用；自动识别 v2 与 v1 容器格式）
 pub fn decrypt_ffpc_bytes(
     file_bytes: &[u8],
     expected_id_hash: &str,
     expected_slot: &str,
     expected_version: &str,
 ) -> Result<DecryptedPayload, FfpError> {
+    // 0. v2 容器快速分发：bytes[0..4] == "FFPC" 且 bytes[4] == 2
+    if file_bytes.len() >= 6 && &file_bytes[0..4] == b"FFPC" && file_bytes[4] == 2 {
+        let header = crate::header::parse_v2_header(file_bytes)?;
+        if header.key_epoch != LOCAL_KEY_EPOCH {
+            return Err(FfpError::KeyEpochMismatch(header.key_epoch, LOCAL_KEY_EPOCH));
+        }
+        let h = &header.resource_id_hash;
+        let actual_id_prefix = format!("{:02x}{:02x}{:02x}{:02x}", h[0], h[1], h[2], h[3]);
+        if actual_id_prefix != expected_id_hash || header.slot != expected_slot {
+            return Err(FfpError::AadMismatch {
+                expected_id_hash: expected_id_hash.to_string(),
+                expected_slot: expected_slot.to_string(),
+                expected_version: expected_version.to_string(),
+                actual_id_hash: actual_id_prefix,
+                actual_slot: header.slot.to_string(),
+                actual_version: "v2".to_string(),
+            });
+        }
+        let master_key = derive_app_key();
+        let plaintext = decrypt_v2_stream(file_bytes, &master_key)?;
+        let onnx_len = plaintext.len();
+        return Ok(DecryptedPayload::new(plaintext, onnx_len, 0));
+    }
+
     // 1. 解析定长头部与长度
     let (header, ct_start) = FfpcHeader::parse_prefix(file_bytes)?;
 
