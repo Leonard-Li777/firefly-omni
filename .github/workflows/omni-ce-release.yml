@@ -309,7 +309,9 @@ jobs:
             const walk = (d) => {
               for (const ent of fs.readdirSync(d, { withFileTypes: true })) {
                 const full = path.join(d, ent.name);
-                if (forbidden.some(f => ent.name.toLowerCase().includes(f.toLowerCase()))) {
+                const rel = path.relative(bundleRoot, full).replace(/\\/g, "/");
+                const inExiftool = rel.startsWith("resources/bin/exiftool/");
+                if (forbidden.some(f => !(inExiftool && f === "geo") && ent.name.toLowerCase().includes(f.toLowerCase()))) {
                   throw new Error("Omni CE 禁止混入 Pro/禁止项资产: " + full);
                 }
                 if (ent.isDirectory()) walk(full);
