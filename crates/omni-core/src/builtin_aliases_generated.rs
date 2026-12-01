@@ -2,7 +2,7 @@
 // Omni 受控标签别名表 (Builtin Aliases Generated)
 // 由 scripts/taxonomy/generate-controlled-concepts.ts 自动生成，请勿手动编辑！
 // 单一事实源: file-dimension-source.ts + curated-model-aliases.json
-// 条目总数: 4092 对
+// 条目总数: 4088 对
 // =====================================================================
 
 pub const BUILTIN_ALIASES: &[(&str, &str)] = &[
@@ -170,7 +170,7 @@ pub const BUILTIN_ALIASES: &[(&str, &str)] = &[
     ("Baby Shower", "Baby Shower"),
     ("Back End", "Back End"),
     ("Back tone", "Back tone"),
-    ("background", "background"),
+    ("Background", "Background"),
     ("Bake mobile phone", "Bake mobile phone"),
     ("Ball Pit", "Ball Pit"),
     ("Balloon Arch", "Balloon Arch"),
@@ -221,7 +221,6 @@ pub const BUILTIN_ALIASES: &[(&str, &str)] = &[
     ("Bioluminescence", "Bioluminescence"),
     ("Biomechanical", "Biomechanical"),
     ("Biomorphic Form", "Biomorphic Form"),
-    ("biosafety level", "Security level"),
     ("Bird Pond", "Bird Pond"),
     ("Birthday Candles", "Birthday Candles"),
     ("Black", "Black"),
@@ -435,7 +434,6 @@ pub const BUILTIN_ALIASES: &[(&str, &str)] = &[
     ("Configuration file", "Configuration file"),
     ("Consumables", "Consumables"),
     ("Consumer loan", "Consumer loan"),
-    ("content", "Theme"),
     ("Content Rating", "Content Rating"),
     ("Content Tags", "Content Tags"),
     ("content_tags", "Content Tags"),
@@ -990,7 +988,7 @@ pub const BUILTIN_ALIASES: &[(&str, &str)] = &[
     ("ID photo", "ID photo"),
     ("Idle people", "Idle people"),
     ("Idol", "Idol"),
-    ("illumination", "illumination"),
+    ("Illumination", "Illumination"),
     ("Illustrate", "Illustrate"),
     ("illustration", "Illustration"),
     ("Illustration", "Illustration"),
@@ -1142,7 +1140,6 @@ pub const BUILTIN_ALIASES: &[(&str, &str)] = &[
     ("Life", "Life"),
     ("Life insurance", "Life insurance"),
     ("Lift Chair", "Lift Chair"),
-    ("light", "Perspective"),
     ("Light Mosaic", "Light Mosaic"),
     ("Light novel", "Light novel"),
     ("Light switch", "Light switch"),
@@ -1432,7 +1429,6 @@ pub const BUILTIN_ALIASES: &[(&str, &str)] = &[
     ("Overgrown with grass", "Overgrown with grass"),
     ("Overseas warehouse", "Overseas warehouse"),
     ("Overthrow the government", "Overthrow the government"),
-    ("page", "Layout"),
     ("Page Manga", "Page Manga"),
     ("paid dating and prostitution", "Paid Dating and Prostitution"),
     ("Paid Dating and Prostitution", "Paid Dating and Prostitution"),
@@ -2458,7 +2454,7 @@ pub const BUILTIN_ALIASES: &[(&str, &str)] = &[
     ("兄妹情色", "Brother and sister erotica"),
     ("充气艇", "Inflatable boat"),
     ("光滑面", "Smooth surface"),
-    ("光照", "illumination"),
+    ("光照", "Illumination"),
     ("光盘镜像", "Disc Image"),
     ("光追渲染", "Ray Tracing"),
     ("入口大厅", "Entrance Lobby"),
@@ -3719,7 +3715,7 @@ pub const BUILTIN_ALIASES: &[(&str, &str)] = &[
     ("肛交", "Anal sex"),
     ("肢解碎尸", "Dismemberment and Dismantling of a Corpse"),
     ("背德感", "Sense of Immorality"),
-    ("背景", "background"),
+    ("背景", "Background"),
     ("背调", "Back tone"),
     ("胡萝卜蛋糕", "Carrot Cake"),
     ("胶片相机", "Film Camera"),
