@@ -926,9 +926,32 @@ pub mod vision {
         "none"
     }
 
+    pub struct CircuitBreaker;
+    impl CircuitBreaker {
+        pub fn is_disabled(&self) -> bool {
+            false
+        }
+        pub fn trip(&self, _reason: String) {}
+        pub fn mark_ready(&self) {}
+    }
+
+    pub struct EmbeddingGemmaEngine;
+    impl EmbeddingGemmaEngine {
+        pub fn circuit_breaker(&self) -> &CircuitBreaker {
+            static CB: CircuitBreaker = CircuitBreaker;
+            &CB
+        }
+    }
+
     pub struct OmniVisionEngine;
 
     impl OmniVisionEngine {
+        pub fn gemma_engine() -> &'static EmbeddingGemmaEngine {
+            static ENGINE: EmbeddingGemmaEngine = EmbeddingGemmaEngine;
+            &ENGINE
+        }
+
+        pub fn unload_nsfw_model() {}
         /// CE 版确定性文件类型探测（魔数头 + 扩展名策略，`source = "magic_header"`，严禁伪造神经网络高分）
         pub fn detect_file_type<P: AsRef<Path>>(path: P) -> omni_core::FileTypeDetection {
             omni_core::detect_file_type_deterministic(path.as_ref())
@@ -1940,6 +1963,7 @@ pub mod text {
         pub fused_tags: Vec<omni_core::TagChainItem>,
         pub candidate_hypotheses: Vec<omni_core::CandidateHypothesisItem>,
         pub perf_breakdown: Option<FusionPerfBreakdown>,
+        pub anchor_vector: Option<Vec<f32>>,
     }
 
     pub struct OmniMultimodalFusionEngine;
@@ -1958,6 +1982,7 @@ pub mod text {
                 fused_tags: ctx.visual_tags.clone(),
                 candidate_hypotheses: Vec::new(),
                 perf_breakdown: None,
+                anchor_vector: None,
             }
         }
 
@@ -1968,6 +1993,17 @@ pub mod text {
 
     pub struct OmniTextEngine;
     impl OmniTextEngine {
+        pub fn analyze_with_embedder(
+            text: &str,
+            file_name: &str,
+            mtime: Option<DateTime<Utc>>,
+            hownet: Option<&super::hownet::OmniHowNetService>,
+            _embedder: &dyn TextEmbedder,
+            _embedding_fallback_dim: usize,
+        ) -> TextAnalysisResult {
+            Self::analyze(text, file_name, mtime, hownet)
+        }
+
         pub fn analyze(
             _text: &str,
             _file_name: &str,
@@ -2029,6 +2065,17 @@ pub mod text {
     pub struct FastTextNsfwClassifier;
 
     impl FastTextNsfwClassifier {
+        pub fn asset_health() -> (
+            omni_core::runtime_asset::AssetHealth,
+            omni_core::runtime_asset::AssetHealth,
+        ) {
+            use omni_core::runtime_asset::AssetHealth;
+            (
+                AssetHealth::from_error("Community Edition"),
+                AssetHealth::from_error("Community Edition"),
+            )
+        }
+
         pub fn classify(_text: &str, _lang_opt: Option<&str>) -> (Vec<String>, Vec<String>, Option<String>) {
             (vec!["全年龄".to_string()], Vec::new(), Some("safe".to_string()))
         }
@@ -2275,6 +2322,8 @@ pub mod vector_engine {
     use serde::{Deserialize, Serialize};
     use std::path::Path;
 
+    pub use omni_core::encoder_id;
+
     /// 向量维度契约：适配 384 维 bekko-a8m 与 512 维 EmbeddingGemma 模型
     pub const VECTOR_DIM_384: usize = 384;
     pub const VECTOR_DIM_DENSE: usize = VECTOR_DIM_384;
@@ -2331,6 +2380,9 @@ pub mod vector_engine {
     pub struct VectorEngine;
 
     impl VectorEngine {
+        pub fn dir(&self) -> &Path {
+            Path::new("")
+        }
         pub fn open<P: AsRef<Path>>(_dir: P) -> anyhow::Result<Self> {
             Ok(Self)
         }
@@ -2801,26 +2853,68 @@ mod tests {
 
 pub mod audio {
     use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
-    #[derive(Debug, Clone)]
+    #[derive(Clone, Debug, Default)]
+    pub struct CancellationToken {
+        is_cancelled: Arc<AtomicBool>,
+    }
+
+    impl CancellationToken {
+        pub fn new() -> Self {
+            Self {
+                is_cancelled: Arc::new(AtomicBool::new(false)),
+            }
+        }
+        pub fn cancel(&self) {
+            self.is_cancelled.store(true, Ordering::SeqCst);
+        }
+        pub fn is_cancelled(&self) -> bool {
+            self.is_cancelled.load(Ordering::Relaxed)
+        }
+        pub fn flag(&self) -> Arc<AtomicBool> {
+            self.is_cancelled.clone()
+        }
+    }
+
+    #[derive(Clone, Default)]
+    pub struct SingleSessionCoordinator;
+
+    impl SingleSessionCoordinator {
+        pub fn new() -> Self {
+            Self
+        }
+        pub async fn is_active(&self) -> bool {
+            false
+        }
+        pub async fn clear_if_current(&self, _id: &str) {}
+    }
+
+    #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
     pub struct SenseVoiceResult {
-        pub clean_text: String,
-        pub language_code: Option<String>,
-        pub emotion_tag: Option<String>,
-        pub event_tag: Option<String>,
+        pub text: String,
+        pub lang: Option<String>,
+        pub emotion: Option<String>,
+        pub audio_events: Vec<String>,
     }
 
     pub fn normalize_ced_audio_event(_raw_event: &str) -> String {
         String::new()
     }
 
-    pub fn decode_audio_to_16k_mono<P: AsRef<Path>>(_path: P) -> Result<Vec<f32>, String> {
-        Err("Audio decoding is not available in Community Edition".to_string())
+    pub fn decode_audio_to_16k_mono<P: AsRef<Path>>(
+        _path: P,
+        _duration_seconds: Option<u32>,
+    ) -> Option<Vec<f32>> {
+        None
     }
 
-    pub fn decode_audio_to_16k_mono_bandpass<P: AsRef<Path>>(_path: P, _low_cutoff: f32, _high_cutoff: f32) -> Result<Vec<f32>, String> {
-        Err("Audio bandpass decoding is not available in Community Edition".to_string())
+    pub fn decode_audio_to_16k_mono_bandpass<P: AsRef<Path>>(
+        _path: P,
+        _duration_seconds: Option<u32>,
+    ) -> Option<Vec<f32>> {
+        None
     }
 
     pub struct SherpaManager;
@@ -2842,6 +2936,13 @@ pub mod audio {
         }
         pub fn transcribe(&self, _samples: &[f32], _sample_rate: i32) -> Option<String> {
             None
+        }
+        pub fn process_audio_pipeline_full(
+            &self,
+            _samples: &[f32],
+            _sample_rate: i32,
+        ) -> (Option<SenseVoiceResult>, Vec<String>) {
+            (None, Vec::new())
         }
         pub fn tag_audio(&self, _samples: &[f32], _sample_rate: i32, _top_k: usize) -> Vec<String> {
             Vec::new()
@@ -2874,9 +2975,8 @@ pub mod audio {
     #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
     pub struct SynthResult {
         pub wav_bytes: Vec<u8>,
-        pub sample_rate: u32,
-        pub duration_ms: u64,
-        pub rtf: f32,
+        pub hit_cap: bool,
+        pub steps: usize,
     }
 
     pub fn scale_wav_speed(_wav_bytes: &[u8], _speed: f32) -> Result<Vec<u8>, String> {
@@ -2906,6 +3006,27 @@ pub mod audio {
         }
         pub fn semaphore(&self) -> Arc<tokio::sync::Semaphore> {
             Arc::new(tokio::sync::Semaphore::new(1))
+        }
+        pub async fn total_voices(&self) -> usize {
+            0
+        }
+        pub async fn list_voice_ids(&self) -> Vec<String> {
+            Vec::new()
+        }
+        pub async fn get_voice(&self, _id: &str) -> Option<VoicePromptData> {
+            None
+        }
+        pub async fn register_voice(
+            &self,
+            _id: String,
+            _display_name: Option<String>,
+            _gender: Option<String>,
+            _lang: Option<String>,
+            _sid: Option<i32>,
+            _frames: usize,
+            _codes: Vec<Vec<i16>>,
+        ) -> Result<(), String> {
+            Err("个性化声音克隆与朗读 is not available in Community Edition".to_string())
         }
         pub fn synthesize(&self, _text: &str, _voice: &VoicePromptData, _speed: f32) -> Result<SynthResult, String> {
             Err("个性化声音克隆与朗读 is not available in Community Edition".to_string())
@@ -2977,7 +3098,22 @@ pub mod audio {
         pub async fn get_voice(&self, _id: &str) -> Option<M5VoiceData> {
             None
         }
+        pub fn coordinator(&self) -> Arc<SingleSessionCoordinator> {
+            Arc::new(SingleSessionCoordinator::new())
+        }
         pub fn synthesize(&self, _text: &str, _voice: &M5VoiceData, _speed: f32) -> Result<SynthResult, String> {
+            Err("极速语音合成与朗读 is not available in Community Edition".to_string())
+        }
+        pub fn synthesize_stream_blocking(
+            &self,
+            _session_id: &str,
+            _text: &str,
+            _voice: &M5VoiceData,
+            _speed: f32,
+            _resume_char_start: usize,
+            _cancel_token: CancellationToken,
+            _sender: tokio::sync::mpsc::Sender<Result<Vec<u8>, String>>,
+        ) -> Result<(), String> {
             Err("极速语音合成与朗读 is not available in Community Edition".to_string())
         }
         pub fn synthesize_with_cancel(&self, _text: &str, _voice: &M5VoiceData, _speed: f32, _cancel_signal: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) -> Result<SynthResult, String> {
