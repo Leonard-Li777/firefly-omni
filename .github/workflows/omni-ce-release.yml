@@ -177,7 +177,8 @@ jobs:
           echo "📥 下载 ${ASSET_NAME}..."
           node scripts/download-libmupdf.js --asset "${ASSET_NAME}"
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PRO_RESOURCES_READ: ${{ secrets.PRO_RESOURCES_READ || secrets.PRO_SUBMODULE_TOKEN || secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.PRO_RESOURCES_READ || secrets.PRO_SUBMODULE_TOKEN || secrets.GITHUB_TOKEN }}
 
       - name: 配置 MuPDF 编译环境变量（单源解析）
         shell: bash
