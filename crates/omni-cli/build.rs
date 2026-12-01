@@ -129,4 +129,12 @@ fn main() {
         }
         println!("cargo:rerun-if-env-changed=MUPDF_LIB");
     }
+
+    // 注入同目录动态库搜索路径（确保 Linux/macOS 无需外部 LD_LIBRARY_PATH/DYLD_LIBRARY_PATH 即可加载同级 sherpa-onnx 与 onnxruntime 共享库）
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os == "linux" {
+        println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN");
+    } else if target_os == "macos" {
+        println!("cargo:rustc-link-arg=-Wl,-rpath,@loader_path");
+    }
 }

@@ -465,28 +465,72 @@ jobs:
           fi
 
       # 构件边界契约（ADR-0073 / multi-product-resource-placement-and-assembly-spec）：
-      # omni-pro-release 仅产出 Pro 裸二进制构件并推送至 firefly-resources['firefly-omni'] 供 Desktop 内嵌，
-      # 严禁在此混入 semantic / taxonomy / geo / models 重资源目录树，防止 Desktop 解压二次嵌套膨胀。
-      - name: 打包产物（Pro 裸二进制构件）
+      # omni-pro-release 产出 Pro 二进制及同级必需动态库（sherpa-onnx-c-api + onnxruntime 运行时 A），
+      # 严禁混入 semantic / taxonomy / geo / models 重资源目录树，防止 Desktop 解压二次嵌套膨胀。
+      - name: 打包产物（Pro 二进制 + 同级 sherpa-onnx/onnxruntime 共享库）
         shell: bash
         run: |
           BIN_NAME="firefly-omni"
           TARGET_DIR="target/${{ matrix.target }}/release"
           ARTIFACT_NAME="firefly-omni-${{ matrix.artifact_suffix }}"
 
+          rm -rf dist
           mkdir -p dist
+
+          # 定位 sherpa-onnx 预编译共享库目录（target/sherpa-onnx-prebuilt/<platform>/lib）
+          SHERPA_LIB_DIR=$(find target/sherpa-onnx-prebuilt -type d -name "lib" 2>/dev/null | head -n 1)
+          if [ -z "$SHERPA_LIB_DIR" ] || [ ! -d "$SHERPA_LIB_DIR" ]; then
+            echo "::error::未找到 target/sherpa-onnx-prebuilt/*/lib 目录，无法随包附带 sherpa-onnx/onnxruntime 共享库！"
+            exit 1
+          fi
+          echo "📦 定位到 sherpa-onnx 共享库目录: $SHERPA_LIB_DIR"
 
           if [ "${{ runner.os }}" = "Windows" ]; then
             BIN_NAME="${BIN_NAME}.exe"
             cp "${TARGET_DIR}/${BIN_NAME}" "dist/${BIN_NAME}"
-            cd dist
-            7z a "${ARTIFACT_NAME}.zip" "${BIN_NAME}"
-            echo "ARTIFACT_PATH=dist/${ARTIFACT_NAME}.zip" >> $GITHUB_ENV
+            # Windows T6/AC-1 双运行时四件套门禁要求：运行时 A 仅精确附带 onnxruntime.dll 与 sherpa-onnx-c-api.dll，严禁混入多余 onnxruntime*.dll
+            for dll in onnxruntime.dll sherpa-onnx-c-api.dll; do
+              if [ ! -f "${SHERPA_LIB_DIR}/${dll}" ]; then
+                echo "::error::缺失 Windows 必需共享库: ${SHERPA_LIB_DIR}/${dll}"
+                exit 1
+              fi
+              cp "${SHERPA_LIB_DIR}/${dll}" "dist/${dll}"
+            done
+          elif [ "${{ runner.os }}" = "macOS" ]; then
+            cp "${TARGET_DIR}/${BIN_NAME}" "dist/${BIN_NAME}"
+            chmod +x "dist/${BIN_NAME}"
+            cp -a "${SHERPA_LIB_DIR}"/libsherpa-onnx-c-api*.dylib "dist/"
+            cp -a "${SHERPA_LIB_DIR}"/libonnxruntime*.dylib "dist/"
           else
             cp "${TARGET_DIR}/${BIN_NAME}" "dist/${BIN_NAME}"
             chmod +x "dist/${BIN_NAME}"
-            cd dist
-            tar czf "${ARTIFACT_NAME}.tar.gz" "${BIN_NAME}"
+            cp -a "${SHERPA_LIB_DIR}"/libsherpa-onnx-c-api.so* "dist/"
+            cp -a "${SHERPA_LIB_DIR}"/libonnxruntime.so* "dist/"
+          fi
+
+          echo "📋 dist 目录清单："
+          ls -la dist
+
+          # 原生平台执行 1 秒自检（验证同级动态库可加载且 serve CLI 契约包含 --db-path / --pack-path / --vectors-path）
+          if [ "${{ matrix.target }}" != "x86_64-apple-darwin" ] || [ "$(uname -m)" = "x86_64" ]; then
+            echo "🔍 执行同级共享库加载与 serve CLI 契约自检..."
+            HELP_OUT=$("./dist/${BIN_NAME}" serve --help)
+            for flag in --db-path --pack-path --vectors-path; do
+              if ! echo "$HELP_OUT" | grep -q -- "$flag"; then
+                echo "::error::firefly-omni serve --help 缺少必需参数: $flag"
+                exit 1
+              fi
+            done
+            echo "✅ firefly-omni 独立启动与 serve CLI 契约自检通过"
+          fi
+
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            (cd dist && 7z a "../${ARTIFACT_NAME}.zip" *)
+            mv "${ARTIFACT_NAME}.zip" "dist/${ARTIFACT_NAME}.zip"
+            echo "ARTIFACT_PATH=dist/${ARTIFACT_NAME}.zip" >> $GITHUB_ENV
+          else
+            (cd dist && tar czf "../${ARTIFACT_NAME}.tar.gz" *)
+            mv "${ARTIFACT_NAME}.tar.gz" "dist/${ARTIFACT_NAME}.tar.gz"
             echo "ARTIFACT_PATH=dist/${ARTIFACT_NAME}.tar.gz" >> $GITHUB_ENV
           fi
 
