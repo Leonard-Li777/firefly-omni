@@ -279,6 +279,9 @@ jobs:
             aarch64-unknown-linux-gnu) ASM_PLAT="linux"; ASM_ARCH="arm64" ;;
           esac
 
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            export PATH="/c/Windows/System32:/c/Windows/System32/WindowsPowerShell/v1.0:${PATH}"
+          fi
           node "${ASSEMBLER_DIR}/assemble-product.js" \
             --product omni-ce \
             --mode release-locked \
