@@ -346,13 +346,51 @@ async function downloadToFile(url, destPath, repo, tag, asset) {
     // gh 缺失时继续尝试 fetch
   }
 
-  // 2. 原生 fetch 兜底
-  const headers = {}
-  const token = process.env.GITHUB_TOKEN || process.env.GH_TOKEN
-  if (token) {
-    headers.Authorization = `token ${token}`
+  // 2. 原生 fetch 兜底（严格两步 302 剥离 Authorization + 校验重定向白名单，兼容私有仓 Release Asset API）
+  const token = process.env.PRO_RESOURCES_READ || process.env.GITHUB_TOKEN || process.env.GH_TOKEN
+  const apiHeaders = {
+    Accept: 'application/vnd.github+json',
+    'User-Agent': 'firefly-omni-libmupdf-downloader'
   }
-  const res = await fetch(url, { headers, redirect: 'follow' })
+  if (token) {
+    apiHeaders.Authorization = `Bearer ${token}`
+  }
+
+  let downloadEndpoint = url
+  if (url.includes('/releases/download/')) {
+    const relMetaRes = await fetch(`https://api.github.com/repos/${REPO}/releases/tags/${TAG}`, {
+      headers: apiHeaders,
+      redirect: 'manual'
+    })
+    if (!relMetaRes.ok) {
+      throw new Error(`HTTP ${relMetaRes.status}: failed to resolve private release ${REPO}@${TAG}`)
+    }
+    const relMeta = await relMetaRes.json()
+    const matched = (relMeta.assets || []).find(a => a.name === assetName)
+    if (!matched || !matched.url) {
+      throw new Error(`Asset ${assetName} not found in ${REPO}@${TAG}`)
+    }
+    downloadEndpoint = matched.url
+  }
+
+  const step1Headers = {
+    Accept: 'application/octet-stream',
+    'User-Agent': 'firefly-omni-libmupdf-downloader'
+  }
+  if (token) {
+    step1Headers.Authorization = `Bearer ${token}`
+  }
+  let res = await fetch(downloadEndpoint, { headers: step1Headers, redirect: 'manual' })
+  if (res.status >= 300 && res.status < 400) {
+    const loc = res.headers.get('location')
+    if (!loc) throw new Error(`HTTP ${res.status}: missing redirect Location header`)
+    assertSafeRedirectUrl(loc)
+    // 第二跳直连对象存储：严禁携带 Authorization
+    res = await fetch(loc, {
+      headers: { 'User-Agent': 'firefly-omni-libmupdf-downloader' },
+      redirect: 'manual'
+    })
+  }
   if (!res.ok) {
     throw new Error(`HTTP ${res.status}: ${res.statusText}`)
   }

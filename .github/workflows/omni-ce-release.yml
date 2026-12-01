@@ -253,7 +253,8 @@ jobs:
       - name: 打包产物（ProductResourceAssembler 声明式装配 + 契约/体量门禁）
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.PRO_RESOURCES_READ || github.token }}
+          PRO_RESOURCES_READ: ${{ secrets.PRO_RESOURCES_READ }}
         run: |
           if [ "${{ runner.os }}" = "Windows" ]; then
             BIN_NAME="firefly-omni.exe"
@@ -265,11 +266,11 @@ jobs:
           cp "${TARGET_DIR}/${BIN_NAME}" "dist/bundle/${BIN_NAME}"
           chmod +x "dist/bundle/${BIN_NAME}"
 
-          # 定位 ProductResourceAssembler（monorepo 内直用 ../firefly-resources；独立仓 CI 浅克隆临时副本）
-          ASSEMBLER_DIR="../firefly-resources"
+          # 定位私有仓 ProductResourceAssembler（本地直用 ../../firefly-resources-private；独立仓 CI 浅克隆私有仓 release 分支）
+          ASSEMBLER_DIR="${FIREFLY_PRIVATE_RESOURCES_DIR:-../../firefly-resources-private}"
           if [ ! -f "${ASSEMBLER_DIR}/assemble-product.js" ]; then
-            git clone --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/Leonard-Li777/firefly-resources.git" _firefly_resources
-            ASSEMBLER_DIR="_firefly_resources"
+            git clone --depth 1 --branch release "https://x-access-token:${PRO_RESOURCES_READ:-${GH_TOKEN}}@github.com/Leonard-Li777/firefly-resources-private.git" _firefly_resources_private
+            ASSEMBLER_DIR="_firefly_resources_private"
           fi
           case "${{ matrix.target }}" in
             x86_64-pc-windows-msvc)   ASM_PLAT="win32"; ASM_ARCH="x64" ;;
