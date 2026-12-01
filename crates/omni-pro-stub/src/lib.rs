@@ -2744,8 +2744,9 @@ pub mod omw_query {
 
 pub use semantic_loader::SemanticPackLoader;
 pub use vector_engine::{
-    VectorDeleteRequest, VectorEngine, VectorMatch, VectorMatchResult, VectorSearchRequest,
-    VectorUpsertItem, VectorUpsertRequest, VECTOR_DIM, VECTOR_DIM_512, VECTOR_DIM_384,
+    encoder_id, VectorDeleteRequest, VectorEngine, VectorMatch, VectorMatchResult,
+    VectorSearchRequest, VectorUpsertItem, VectorUpsertRequest, VECTOR_DIM, VECTOR_DIM_384,
+    VECTOR_DIM_512, VECTOR_DIM_DENSE,
 };
 pub use omw_db::OmwDb;
 pub use omw_query::{
@@ -2882,12 +2883,27 @@ pub mod audio {
         }
     }
 
+    pub type SessionId = String;
+
+    pub struct SessionHandle {
+        pub id: SessionId,
+        pub cancel: CancellationToken,
+        pub created_at: std::time::Instant,
+    }
+
     #[derive(Clone, Default)]
     pub struct SingleSessionCoordinator;
 
     impl SingleSessionCoordinator {
         pub fn new() -> Self {
             Self
+        }
+        pub async fn acquire_or_preempt(&self, new_id: SessionId) -> Arc<SessionHandle> {
+            Arc::new(SessionHandle {
+                id: new_id,
+                cancel: CancellationToken::new(),
+                created_at: std::time::Instant::now(),
+            })
         }
         pub async fn is_active(&self) -> bool {
             false
