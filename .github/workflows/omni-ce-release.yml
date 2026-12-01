@@ -221,7 +221,7 @@ jobs:
 
       - name: 构建开源二进制
         shell: bash
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --bin firefly-omni --target ${{ matrix.target }}
         env:
           FFP_MASTER_KEY_HEX: ${{ secrets.FFP_MASTER_KEY_HEX }}
           FFP_KEY_EPOCH: '1'

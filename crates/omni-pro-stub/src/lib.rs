@@ -1042,7 +1042,9 @@ pub mod vision {
                     ..Default::default()
                 };
             }
-            if omni_core::tag_admissibility::is_g1_rejected(tag_clean) {
+            if omni_core::tag_admissibility::try_config().is_ok()
+                && omni_core::tag_admissibility::is_g1_rejected(tag_clean)
+            {
                 return omni_core::TagChainItem {
                     code: String::new(),
                     name: String::new(),
