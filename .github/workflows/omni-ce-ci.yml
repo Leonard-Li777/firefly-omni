@@ -64,6 +64,47 @@ jobs:
         run: |
           node scripts/configure-edition.js --ce
 
+      - name: 下载 libmupdf 预编译静态库
+        shell: bash
+        run: |
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            ASSET_NAME="libmupdf-windows-x86_64.zip"
+          else
+            ASSET_NAME="libmupdf-linux-x86_64.tar.gz"
+          fi
+          echo "📥 下载 ${ASSET_NAME}..."
+          node scripts/download-libmupdf.js --asset "${ASSET_NAME}"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 配置 MuPDF 编译环境变量（单源解析）
+        shell: bash
+        run: |
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            ASSET_NAME="libmupdf-windows-x86_64.zip"
+            SUFFIX="windows-x86_64"
+          else
+            ASSET_NAME="libmupdf-linux-x86_64.tar.gz"
+            SUFFIX="linux-x86_64"
+          fi
+          MUPDF_DIR=$(node scripts/download-libmupdf.js --resolve-dir "${ASSET_NAME}" --arch-suffix "${SUFFIX}")
+          if [ -f "$MUPDF_DIR/include/mupdf/fitz.h" ] || [ -f "$MUPDF_DIR/mupdf/fitz.h" ]; then
+            if [ "${{ runner.os }}" = "Windows" ]; then
+              ABS_LIB="$(cd "$MUPDF_DIR" && pwd -W 2>/dev/null || pwd -P)"
+            else
+              ABS_LIB="$(cd "$MUPDF_DIR" && pwd -P)"
+            fi
+            echo "MUPDF_LIB=$ABS_LIB" >> $GITHUB_ENV
+            echo "MUPDF_DIR=$ABS_LIB" >> $GITHUB_ENV
+            echo "MUPDF_LIB_DIR=$ABS_LIB" >> $GITHUB_ENV
+            echo "MUPDF_INCLUDE_DIR=$ABS_LIB/include" >> $GITHUB_ENV
+            echo "MUPDF_STATIC=1" >> $GITHUB_ENV
+            echo "🔍 MUPDF_LIB 已配置（单源）: $ABS_LIB"
+          else
+            echo "::error::未找到规范单源 MuPDF 头文件与静态库: $MUPDF_DIR"
+            exit 1
+          fi
+
       - name: 执行 CE 模式编译检查 (cargo check)
         shell: bash
         run: |
