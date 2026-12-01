@@ -2069,10 +2069,14 @@ pub mod text {
             omni_core::runtime_asset::AssetHealth,
             omni_core::runtime_asset::AssetHealth,
         ) {
-            use omni_core::runtime_asset::AssetHealth;
+            use omni_core::runtime_asset::{AssetError, AssetHealth, AssetKind};
             (
-                AssetHealth::from_error("Community Edition"),
-                AssetHealth::from_error("Community Edition"),
+                AssetHealth::from_error(&AssetError::NotProvisioned {
+                    kind: AssetKind::NsfwConfig,
+                }),
+                AssetHealth::from_error(&AssetError::NotProvisioned {
+                    kind: AssetKind::NsfwRules,
+                }),
             )
         }
 
