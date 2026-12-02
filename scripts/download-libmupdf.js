@@ -336,7 +336,11 @@ async function downloadToFile(url, destPath, repo, tag, asset) {
       ],
       {
         stdio: 'inherit',
-        env: process.env
+        env: {
+          ...process.env,
+          GH_TOKEN:
+            process.env.PRO_RESOURCES_READ || process.env.GH_TOKEN || process.env.GITHUB_TOKEN || ''
+        }
       }
     )
     if (gh.status === 0 && fs.existsSync(destPath)) {
@@ -358,17 +362,17 @@ async function downloadToFile(url, destPath, repo, tag, asset) {
 
   let downloadEndpoint = url
   if (url.includes('/releases/download/')) {
-    const relMetaRes = await fetch(`https://api.github.com/repos/${REPO}/releases/tags/${TAG}`, {
+    const relMetaRes = await fetch(`https://api.github.com/repos/${repo}/releases/tags/${tag}`, {
       headers: apiHeaders,
       redirect: 'manual'
     })
     if (!relMetaRes.ok) {
-      throw new Error(`HTTP ${relMetaRes.status}: failed to resolve private release ${REPO}@${TAG}`)
+      throw new Error(`HTTP ${relMetaRes.status}: failed to resolve private release ${repo}@${tag}`)
     }
     const relMeta = await relMetaRes.json()
-    const matched = (relMeta.assets || []).find(a => a.name === assetName)
+    const matched = (relMeta.assets || []).find(a => a.name === asset)
     if (!matched || !matched.url) {
-      throw new Error(`Asset ${assetName} not found in ${REPO}@${TAG}`)
+      throw new Error(`Asset ${asset} not found in ${repo}@${tag}`)
     }
     downloadEndpoint = matched.url
   }
