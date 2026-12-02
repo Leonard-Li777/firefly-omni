@@ -343,7 +343,7 @@ jobs:
               tar czf "../${{ matrix.artifact_name }}" .
             fi
           )
-          rm -rf dist/bundle _firefly_resources
+          rm -rf dist/bundle _firefly_resources _firefly_resources_private
           echo "ARTIFACT_PATH=dist/${{ matrix.artifact_name }}" >> $GITHUB_ENV
           ls -lh dist
 
