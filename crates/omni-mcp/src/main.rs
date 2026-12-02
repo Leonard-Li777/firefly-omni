@@ -25,8 +25,17 @@ struct JsonRpcResponse {
     error: Option<Value>,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    // 严格在 Tokio 多线程运行时启动前单线程注入静态 ffmpeg/ffprobe 目录至 PATH
+    omni_core::prepend_media_tools_to_path_single_threaded();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async_main())
+}
+
+async fn async_main() -> Result<()> {
     let stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
     let mut reader = BufReader::new(stdin);

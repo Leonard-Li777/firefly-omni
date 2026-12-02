@@ -94,13 +94,24 @@ fn handle_fast_diagnostic_command(cli: &Cli) -> Option<i32> {
     }
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     // 零 I/O / 零日志 / 零 DB / 零 ORT 极速诊断拦截
     if let Some(exit_code) = handle_fast_diagnostic_command(&cli) {
         std::process::exit(exit_code);
     }
+
+    // 严格在 Tokio 多线程运行时启动前单线程注入静态 ffmpeg/ffprobe 目录至 PATH，
+    // 彻底消除运行期多线程调用 std::env::set_var 的数据竞争 UB。
+    omni_core::prepend_media_tools_to_path_single_threaded();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async_main(cli))
+}
+
+async fn async_main(cli: Cli) -> anyhow::Result<()> {
 
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,anydoc=error,lopdf=error,czkawka_core=off,little_exif=off,symphonia=off,symphonia_bundle_mp3=off,symphonia_core=off,symphonia_bundle_flac=off,symphonia_format_isomp4=off,symphonia_format_riff=off"));

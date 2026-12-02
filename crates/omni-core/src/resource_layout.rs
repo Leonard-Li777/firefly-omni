@@ -109,6 +109,44 @@ pub fn resolve_ffprobe_with_layout(layout: Option<&ResourceLayout>) -> Option<Pa
     resolve_media_tool_with_layout("ffprobe", layout)
 }
 
+/// 只读探测当前静态 ffmpeg / ffprobe 所在目录（供启动期单线程 PATH 兜底注入使用）
+pub fn resolve_media_tool_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let global_layout = global_resource_layout();
+    for tool in ["ffmpeg", "ffprobe"] {
+        if let Some(bin) = resolve_media_tool_with_layout(tool, global_layout.as_ref()) {
+            if let Some(parent) = bin.parent().map(|p| p.to_path_buf()) {
+                if !dirs.contains(&parent) {
+                    dirs.push(parent);
+                }
+            }
+        }
+    }
+    dirs
+}
+
+/// 仅限二进制 `main()` 启动多线程运行时（Tokio/Rayon）之前的严格单线程阶段调用：
+/// 将静态 ffmpeg/ffprobe 目录前置至 PATH（防 czkawka_core 找不到裸名工具），
+/// 业务运行期严禁再次调用 `std::env::set_var`。
+pub fn prepend_media_tools_to_path_single_threaded() {
+    let added = resolve_media_tool_dirs();
+    if added.is_empty() {
+        return;
+    }
+    let mut combined = added;
+    if let Some(current_path) = std::env::var_os("PATH") {
+        for p in std::env::split_paths(&current_path) {
+            if !p.as_os_str().is_empty() && !combined.contains(&p) {
+                combined.push(p);
+            }
+        }
+    }
+    if let Ok(new_path) = std::env::join_paths(combined) {
+        // 本函数契约限定仅在进程 main() 拉起任何工作线程前执行
+        std::env::set_var("PATH", new_path);
+    }
+}
+
 pub const BOOTSTRAP_SCHEMA_VERSION: u32 = 1;
 pub const CONTRACT_SCHEMA_VERSION: u32 = 1;
 
