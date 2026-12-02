@@ -316,6 +316,65 @@ function deployLocalFallback(suffixes) {
  * @param {string} asset 资产名
  * @returns {Promise<void>}
  */
+function resolveExpectedMupdfSha256(asset) {
+  const fromEnv = (process.env.LIBMUPDF_EXPECTED_SHA256 || '').trim().toLowerCase()
+  if (fromEnv) return fromEnv
+  const legacyPlatformMap = {
+    'libmupdf-windows-x86_64.zip': 'win32-x64',
+    'libmupdf-macos-universal.tar.gz': 'darwin-universal',
+    'libmupdf-linux-x86_64.tar.gz': 'linux-x64',
+    'libmupdf-linux-aarch64.tar.gz': 'linux-arm64'
+  }
+  const fallbackPlat = legacyPlatformMap[asset] || ''
+  const privCandidates = [
+    process.env.FIREFLY_PRIVATE_RESOURCES_DIR,
+    path.resolve(__dirname, '../../../.firefly-resources-private'),
+    path.resolve(__dirname, '../../../../firefly-resources-private'),
+    path.resolve(process.cwd(), '_firefly_resources_private')
+  ].filter(Boolean)
+  for (const dir of privCandidates) {
+    const idxPath = path.join(dir, 'index.json')
+    if (!fs.existsSync(idxPath)) continue
+    try {
+      const idx = JSON.parse(fs.readFileSync(idxPath, 'utf8'))
+      const res = idx?.resources?.libmupdf
+      const versions = res?.versions || {}
+      for (const plats of Object.values(versions)) {
+        for (const info of Object.values(plats || {})) {
+          if (info?.name === asset && info?.sha256) {
+            return String(info.sha256).toLowerCase()
+          }
+        }
+      }
+      const latestPlats = res?.latest ? versions[res.latest] : Object.values(versions)[0]
+      if (fallbackPlat && latestPlats?.[fallbackPlat]?.sha256) {
+        return String(latestPlats[fallbackPlat].sha256).toLowerCase()
+      }
+    } catch {
+      // ignore unreadable index
+    }
+  }
+  return ''
+}
+
+function verifyDownloadedMupdfSha256(destPath, asset) {
+  const actualSha = require('crypto')
+    .createHash('sha256')
+    .update(fs.readFileSync(destPath))
+    .digest('hex')
+    .toLowerCase()
+  const expectedSha = resolveExpectedMupdfSha256(asset)
+  if (expectedSha && actualSha !== expectedSha) {
+    fs.unlinkSync(destPath)
+    throw new Error(
+      `ERR_LIBMUPDF_SHA256_MISMATCH: expected ${expectedSha}, got ${actualSha} (${asset})`
+    )
+  }
+  console.log(
+    `[libmupdf] Verified archive sha256=${actualSha.slice(0, 16)} (${asset})${expectedSha ? ' [index-matched]' : ''}`
+  )
+}
+
 async function downloadToFile(url, destPath, repo, tag, asset) {
   const destDir = path.dirname(destPath)
   // 1. 优先尝试 gh CLI（CI 中原生认证与重定向处理）
@@ -344,6 +403,7 @@ async function downloadToFile(url, destPath, repo, tag, asset) {
       }
     )
     if (gh.status === 0 && fs.existsSync(destPath)) {
+      verifyDownloadedMupdfSha256(destPath, asset)
       return
     }
   } catch (e) {
@@ -404,19 +464,7 @@ async function downloadToFile(url, destPath, repo, tag, asset) {
     writer.on('finish', resolve)
     writer.on('error', reject)
   })
-  const actualSha = require('crypto')
-    .createHash('sha256')
-    .update(fs.readFileSync(destPath))
-    .digest('hex')
-    .toLowerCase()
-  const expectedSha = (process.env.LIBMUPDF_EXPECTED_SHA256 || '').trim().toLowerCase()
-  if (expectedSha && actualSha !== expectedSha) {
-    fs.unlinkSync(destPath)
-    throw new Error(
-      `ERR_LIBMUPDF_SHA256_MISMATCH: expected ${expectedSha}, got ${actualSha} (${assetName})`
-    )
-  }
-  console.log(`[libmupdf] Verified archive sha256=${actualSha.slice(0, 16)} (${assetName})`)
+  verifyDownloadedMupdfSha256(destPath, asset)
 }
 
 function parseArgs(argv) {
