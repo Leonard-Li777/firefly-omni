@@ -56,7 +56,9 @@ function parseArgs(argv) {
 function main() {
   const opts = parseArgs(process.argv.slice(2))
   if (!opts.distDir || !opts.version) {
-    console.error('用法：node scripts/publish-unisource.js <distDir> <version> [--fr <目录>] [--dry-run]')
+    console.error(
+      '用法：node scripts/publish-unisource.js <distDir> <version> [--fr <目录>] [--dry-run]'
+    )
     process.exit(1)
   }
   if (!fs.existsSync(opts.distDir)) {
@@ -118,8 +120,12 @@ function main() {
     console.error('✗ 发布到统一资源中心失败。')
     console.error('💡 排查提示：')
     console.error('   1. 若报错 HTTP 401: Bad credentials，说明缺少具有写权限的 PAT Token。')
-    console.error('   2. 请确保在 firefly-omni 仓库 Settings -> Secrets and variables -> Actions 中已配置 UNISOURCE_RELEASE_TOKEN 或 PRO_SUBMODULE_TOKEN。')
-    console.error('   3. 该 Token 需具备 repo 或 write:packages 作用域以操作 Leonard-Li777/firefly-resources。')
+    console.error(
+      '   2. 请确保在 firefly-omni 仓库 Settings -> Secrets and variables -> Actions 中已配置 UNISOURCE_RELEASE_TOKEN 或 PRO_SUBMODULE_TOKEN。'
+    )
+    console.error(
+      '   3. 该 Token 需具备 repo 或 write:packages 作用域以操作 Leonard-Li777/firefly-resources。'
+    )
     process.exit(pub.status || 1)
   }
 
@@ -128,14 +134,24 @@ function main() {
     console.log('🔍 [dry-run] 完成，未提交 index.json。')
     process.exit(0)
   }
-  const userEmail = spawnSync('git', ['-C', frDir, 'config', 'user.email'], { encoding: 'utf8' }).stdout.trim()
+  const userEmail = spawnSync('git', ['-C', frDir, 'config', 'user.email'], {
+    encoding: 'utf8'
+  }).stdout.trim()
   if (!userEmail) {
-    spawnSync('git', ['-C', frDir, 'config', 'user.email', 'github-actions[bot]@users.noreply.github.com'])
+    spawnSync('git', [
+      '-C',
+      frDir,
+      'config',
+      'user.email',
+      'github-actions[bot]@users.noreply.github.com'
+    ])
     spawnSync('git', ['-C', frDir, 'config', 'user.name', 'github-actions[bot]'])
   }
   const add = spawnSync('git', ['-C', frDir, 'add', 'index.json'], { stdio: 'inherit' })
   if (add.status !== 0) process.exit(add.status || 1)
-  const status = spawnSync('git', ['-C', frDir, 'status', '--porcelain', '--', 'index.json'], { encoding: 'utf8' }).stdout.trim()
+  const status = spawnSync('git', ['-C', frDir, 'status', '--porcelain', '--', 'index.json'], {
+    encoding: 'utf8'
+  }).stdout.trim()
   if (!status) {
     console.log('ℹ️  index.json 无变化，跳过提交。')
     process.exit(0)
@@ -146,8 +162,23 @@ function main() {
     { stdio: 'inherit' }
   )
   if (commit.status !== 0) process.exit(commit.status || 1)
-  const push = spawnSync('git', ['-C', frDir, 'push', 'origin', 'HEAD'], { stdio: 'inherit' })
-  if (push.status !== 0) process.exit(push.status || 1)
+  let pushed = false
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const push = spawnSync('git', ['-C', frDir, 'push', 'origin', 'HEAD'], { stdio: 'inherit' })
+    if (push.status === 0) {
+      pushed = true
+      break
+    }
+    console.warn(`⚠️ 第 ${attempt}/3 次推送冲突，正在执行 git pull --rebase origin master 重试...`)
+    const pull = spawnSync('git', ['-C', frDir, 'pull', '--rebase', 'origin', 'master'], {
+      stdio: 'inherit'
+    })
+    if (pull.status !== 0) {
+      spawnSync('git', ['-C', frDir, 'rebase', '--abort'], { stdio: 'ignore' })
+      process.exit(pull.status || 1)
+    }
+  }
+  if (!pushed) process.exit(1)
   console.log(`🚀 已推送统一资源中心 index（firefly-omni ${opts.version}）。`)
 }
 

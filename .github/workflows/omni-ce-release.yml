@@ -270,6 +270,7 @@ jobs:
           ASSEMBLER_DIR="${FIREFLY_PRIVATE_RESOURCES_DIR:-../../firefly-resources-private}"
           if [ ! -f "${ASSEMBLER_DIR}/assemble-product.js" ]; then
             git clone --depth 1 --branch release "https://x-access-token:${PRO_RESOURCES_READ:-${GH_TOKEN}}@github.com/Leonard-Li777/firefly-resources-private.git" _firefly_resources_private
+            git -C _firefly_resources_private remote set-url origin "https://github.com/Leonard-Li777/firefly-resources-private.git"
             ASSEMBLER_DIR="_firefly_resources_private"
           fi
           case "${{ matrix.target }}" in

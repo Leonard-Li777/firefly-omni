@@ -404,6 +404,19 @@ async function downloadToFile(url, destPath, repo, tag, asset) {
     writer.on('finish', resolve)
     writer.on('error', reject)
   })
+  const actualSha = require('crypto')
+    .createHash('sha256')
+    .update(fs.readFileSync(destPath))
+    .digest('hex')
+    .toLowerCase()
+  const expectedSha = (process.env.LIBMUPDF_EXPECTED_SHA256 || '').trim().toLowerCase()
+  if (expectedSha && actualSha !== expectedSha) {
+    fs.unlinkSync(destPath)
+    throw new Error(
+      `ERR_LIBMUPDF_SHA256_MISMATCH: expected ${expectedSha}, got ${actualSha} (${assetName})`
+    )
+  }
+  console.log(`[libmupdf] Verified archive sha256=${actualSha.slice(0, 16)} (${assetName})`)
 }
 
 function parseArgs(argv) {
