@@ -644,6 +644,22 @@ jobs:
             --fr "$GITHUB_WORKSPACE/unisource-repo" \
             --force
         env:
-          GH_TOKEN: ${{ env.GH_TOKEN }}
-          GITHUB_TOKEN: ${{ env.GH_TOKEN }}
+          GH_TOKEN: ${{ secrets.RESOURCES_WRITE_TOKEN || env.GH_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.RESOURCES_WRITE_TOKEN || env.GH_TOKEN }}
           # R2 写凭据与 OFFLINE_BUNDLE_PRIVATE_KEY 已物理收敛至公开仓受保护 environment: hot-engines-signing
+
+      - name: 晋升 firefly-resources release 分支并派发单写者热更信封签名
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.RESOURCES_WRITE_TOKEN || env.GH_TOKEN }}
+        run: |
+          cd "$GITHUB_WORKSPACE/unisource-repo"
+          ASSET_SHA=$(git rev-parse HEAD)
+          git push origin "HEAD:refs/heads/release"
+          gh workflow run sign-hot-engine-envelope.yml \
+            -R Leonard-Li777/firefly-resources \
+            --ref release \
+            -f engine_id=firefly-omni \
+            -f version="${VERSION}" \
+            -f asset_sha="${ASSET_SHA}"
+          echo "✅ 已晋升 release (${ASSET_SHA}) 并派发 sign-hot-engine-envelope.yml (firefly-omni@${VERSION})"
