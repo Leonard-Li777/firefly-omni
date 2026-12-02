@@ -6225,28 +6225,48 @@ impl omni_pro::text::TextEmbedder for GemmaTextEmbedder {
 /// 端侧交互会明显变慢；缓存仅在进程生命周期内有效，不落盘。
 static JIT_EMBEDDING_CACHE: OnceLock<Mutex<HashMap<String, Vec<f32>>>> = OnceLock::new();
 
+/// 判定 JIT 文本编码失败是否源于底层模型全局不可用（缺失或装载/解密失败）。
+///
+/// 此类错误在同一次 HAC 请求内对所有待编码文档必然确定性复现，
+/// 必须单次上报并熔断本轮剩余 JIT 调用，避免逐条重试解密/装载并刷屏告警。
+fn is_jit_encoder_unavailable_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<omni_core::OmniError>(),
+            Some(
+                omni_core::OmniError::ModelMissing { .. }
+                    | omni_core::OmniError::ModelLoadFailed { .. }
+            )
+        )
+    })
+}
+
 /// 按当前嵌入档位 JIT 编码文本并裁剪到目标维度，命中缓存时直接复用。
 fn jit_embedding(
     text: &str,
     is_gemma: bool,
     target_dim: usize,
     bekko: Option<&omni_pro::text::BekkoEmbedder>,
-) -> Option<Vec<f32>> {
+) -> anyhow::Result<Vec<f32>> {
     let profile = if is_gemma { "gemma_unified" } else { "classic_light" };
     let cache_key = format!("{profile}|{target_dim}|{text}");
     let cache = JIT_EMBEDDING_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock() {
         if let Some(vector) = guard.get(&cache_key) {
-            return Some(vector.clone());
+            return Ok(vector.clone());
         }
     }
 
-    let encoded = if is_gemma {
-        omni_pro::OmniVisionEngine::encode_gemma_text(text)
+    let raw_vec = if is_gemma {
+        omni_pro::OmniVisionEngine::encode_gemma_text(text)?
     } else {
-        bekko?.embed(text)
+        let embedder = bekko.ok_or_else(|| anyhow::anyhow!("Bekko 嵌入器未初始化"))?;
+        embedder.embed(text)?
     };
-    let vector = encoded.ok().and_then(|v| fit_embedding_to_dim(v, target_dim))?;
+    let raw_dim = raw_vec.len();
+    let vector = fit_embedding_to_dim(raw_vec, target_dim).ok_or_else(|| {
+        anyhow::anyhow!("JIT 向量维度 {}d 无法对齐到目标 {}d", raw_dim, target_dim)
+    })?;
 
     if let Ok(mut guard) = cache.lock() {
         if guard.len() >= JIT_CACHE_MAX_ENTRIES {
@@ -6254,7 +6274,7 @@ fn jit_embedding(
         }
         guard.insert(cache_key, vector.clone());
     }
-    Some(vector)
+    Ok(vector)
 }
 
 /// 将编码结果裁剪/校验为目标维度。
@@ -6364,6 +6384,10 @@ async fn search_cluster_handler(
             Vec::with_capacity(requested_count);
         // bekko 模型按需加载：全部命中原有向量时不触发模型初始化
         let mut bekko_embedder: Option<omni_pro::text::BekkoEmbedder> = None;
+        // 本轮请求级 JIT 模型不可用熔断状态：首次命中 ModelMissing/ModelLoadFailed 时记录原因，
+        // 后续需要 JIT 的条目直接跳过（仍允许已自带向量或命中 zvec 的文档参与聚类），避免逐条重试刷屏
+        let mut jit_encoder_unavailable_reason: Option<String> = None;
+        let mut jit_skipped_due_to_unavailable: usize = 0;
         let prefer_count = req
             .documents
             .iter()
@@ -6409,6 +6433,11 @@ async fn search_cluster_handler(
             // 严禁写回检索槽位。该文本与主分析链路 effective_text 口径不同，且无可见正文的
             // 文件（如 工具.lnk）会把标题向量混入混合检索候选池，以高余弦污染语义排序。
 
+            if jit_encoder_unavailable_reason.is_some() {
+                jit_skipped_due_to_unavailable += 1;
+                continue;
+            }
+
             // JIT 即时向量补全自愈 (ADR-0056):
             // 若文档未携带有效向量且本地槽位未命中（冷启动/未预先分析/缓存丢失），
             // 优先用富文本（主题词优先，缺词时为剥掉模板骨架的文件名），其次主题词，最后指纹兜底
@@ -6432,22 +6461,55 @@ async fn search_cluster_handler(
             };
 
             match jit_embedding(text_to_embed, is_gemma, target_dim, bekko_ref) {
-                Some(vec) => {
+                Ok(vec) => {
                     doc.embedding = vec;
                     docs.push(doc);
                 }
-                None => {
-                    // 禁止静默降级：JIT 失败必须显式暴露，不得让文件无声消失
-                    tracing::warn!(
-                        "[HAC] 文件 {} 缺少 {}d 向量且 JIT 补全失败，已从本次聚类中剔除",
-                        doc.fingerprint,
-                        target_dim
-                    );
+                Err(err) => {
+                    if is_jit_encoder_unavailable_error(&err) {
+                        jit_skipped_due_to_unavailable += 1;
+                        let reason = err.to_string();
+                        tracing::warn!(
+                            "[HAC] 嵌入模型不可用（profile={}, target_dim={}d），已熔断本次聚类的剩余 JIT 补全（首个触发项 {}）: {}",
+                            active_profile,
+                            target_dim,
+                            doc.fingerprint,
+                            reason
+                        );
+                        jit_encoder_unavailable_reason = Some(reason);
+                    } else {
+                        // 禁止静默降级：单条 JIT 失败必须显式暴露真实原因，不得让条目无声消失
+                        tracing::warn!(
+                            "[HAC] 条目 {} 缺少 {}d 向量且 JIT 补全失败，已从本次聚类中剔除: {}",
+                            doc.fingerprint,
+                            target_dim,
+                            err
+                        );
+                    }
                 }
             }
         }
 
+        if jit_skipped_due_to_unavailable > 1 {
+            tracing::warn!(
+                "[HAC] 本次聚类因嵌入模型不可用共跳过 {} 项 JIT 补全（有效 {} / 请求 {}）",
+                jit_skipped_due_to_unavailable,
+                docs.len(),
+                requested_count
+            );
+        }
+
         if requested_count > 0 && docs.len() < 2 {
+            if let Some(reason) = jit_encoder_unavailable_reason {
+                anyhow::bail!(
+                    "具备 {}d 有效向量的文档不足 2 份 (请求 {} 份，有效 {} 份，因嵌入模型不可用跳过 JIT {} 份)，无法执行 HAC 聚类: {}",
+                    target_dim,
+                    requested_count,
+                    docs.len(),
+                    jit_skipped_due_to_unavailable,
+                    reason
+                );
+            }
             anyhow::bail!(
                 "具备 {}d 有效向量的文档不足 2 份 (请求 {} 份，有效 {} 份)，无法执行 HAC 聚类",
                 target_dim,
@@ -6470,23 +6532,37 @@ async fn search_cluster_handler(
                 }
             },
             (None, Some(p)) if !p.trim().is_empty() => {
-                let encoded = if is_gemma {
-                    omni_pro::OmniVisionEngine::encode_gemma_text(p)
+                if jit_encoder_unavailable_reason.is_some() {
+                    tracing::warn!(
+                        "[HAC] 嵌入模型不可用，跳过提示词向量编码，本次聚类将仅按词频命名"
+                    );
+                    None
                 } else {
-                    omni_pro::text::BekkoEmbedder::new().embed(p)
-                };
-                match encoded
-                    .ok()
-                    .and_then(|vec| fit_embedding_to_dim(vec, target_dim))
-                {
-                    Some(vec) => Some(vec),
-                    None => {
-                        // 禁止静默降级：提示词向量失败会让命名退化为纯词频，必须上报
-                        tracing::warn!(
-                            "[HAC] 提示词向量编码失败或维度无法对齐到 {}d，本次聚类将仅按词频命名",
-                            target_dim
-                        );
-                        None
+                    let encoded = if is_gemma {
+                        omni_pro::OmniVisionEngine::encode_gemma_text(p)
+                    } else {
+                        omni_pro::text::BekkoEmbedder::new().embed(p)
+                    };
+                    match encoded {
+                        Ok(vec) => match fit_embedding_to_dim(vec, target_dim) {
+                            Some(aligned) => Some(aligned),
+                            None => {
+                                // 禁止静默降级：提示词向量失败会让命名退化为纯词频，必须上报
+                                tracing::warn!(
+                                    "[HAC] 提示词向量维度无法对齐到 {}d，本次聚类将仅按词频命名",
+                                    target_dim
+                                );
+                                None
+                            }
+                        },
+                        Err(err) => {
+                            // 禁止静默降级：透出底层编码错误，避免只知失败不知原因
+                            tracing::warn!(
+                                "[HAC] 提示词向量编码失败，本次聚类将仅按词频命名: {}",
+                                err
+                            );
+                            None
+                        }
                     }
                 }
             }
@@ -8872,5 +8948,36 @@ Page Fault 异常处理
             evaluate_media_nsfw_completeness(&audio_only),
             (Some(false), omni_core::NsfwCompletenessState::Complete)
         );
+    }
+
+    #[test]
+    fn test_is_jit_encoder_unavailable_error_classification() {
+        let missing: anyhow::Error = omni_core::OmniError::ModelMissing {
+            path: PathBuf::from("emb/text.ffpc"),
+        }
+        .into();
+        assert!(is_jit_encoder_unavailable_error(&missing));
+
+        let load_failed: anyhow::Error = omni_core::OmniError::ModelLoadFailed {
+            path: PathBuf::from("emb/text.ffpc"),
+            source: "不支持的容器版本: 1".into(),
+        }
+        .into();
+        assert!(is_jit_encoder_unavailable_error(&load_failed));
+
+        // 经过 anyhow::Context 包装后仍应精准识别
+        let wrapped = load_failed.context("HAC JIT 编码失败");
+        assert!(is_jit_encoder_unavailable_error(&wrapped));
+
+        // 单条输入错误或通用错误不得触发整批熔断
+        let invalid_input: anyhow::Error = omni_core::OmniError::InvalidInput {
+            field: "text",
+            reason: "empty".into(),
+        }
+        .into();
+        assert!(!is_jit_encoder_unavailable_error(&invalid_input));
+        assert!(!is_jit_encoder_unavailable_error(&anyhow::anyhow!(
+            "JIT 向量维度 512d 无法对齐到目标 768d"
+        )));
     }
 }
