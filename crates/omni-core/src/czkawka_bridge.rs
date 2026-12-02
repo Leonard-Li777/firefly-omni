@@ -102,13 +102,15 @@ fn ensure_media_tools_in_path() {
     }
 
     if !added_paths.is_empty() {
-        if let Ok(current_path) = std::env::var("PATH") {
-            let joined = added_paths
-                .iter()
-                .map(|p| p.to_string_lossy().to_string())
-                .collect::<Vec<_>>()
-                .join(";");
-            let new_path = format!("{};{}", joined, current_path);
+        let mut combined = added_paths;
+        if let Some(current_path) = std::env::var_os("PATH") {
+            for p in std::env::split_paths(&current_path) {
+                if !p.as_os_str().is_empty() && !combined.contains(&p) {
+                    combined.push(p);
+                }
+            }
+        }
+        if let Ok(new_path) = std::env::join_paths(combined) {
             unsafe {
                 std::env::set_var("PATH", new_path);
             }
