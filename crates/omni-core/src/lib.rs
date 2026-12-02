@@ -86,7 +86,8 @@ pub use file_type::{
 /// 静态资源只读布局、引导配置信封与二进制自描述契约 (Ticket 01)
 pub mod resource_layout;
 pub use resource_layout::{
-    global_resource_layout, resolve_ffmpeg_with_layout, resolve_ffprobe_with_layout,
+    global_resource_layout, prepend_media_tools_to_path_single_threaded,
+    resolve_ffmpeg_with_layout, resolve_ffprobe_with_layout, resolve_media_tool_dirs,
     resolve_media_tool_with_layout, set_global_resource_layout, BinaryContract,
     BootstrapRuntimeConfig, BootstrapStorageConfig, OmniBootstrapConfig, ResourceLayout,
     BOOTSTRAP_SCHEMA_VERSION, CONTRACT_SCHEMA_VERSION,
