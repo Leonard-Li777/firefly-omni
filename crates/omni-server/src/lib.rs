@@ -6406,6 +6406,12 @@ pub struct SearchClusterRequest {
     /// V3 §5.2：半监督 Must-Link / Cannot-Link 约束对
     #[serde(default)]
     pub constraints: Option<omni_pro::search::ClusterConstraints>,
+    /// 是否启用原始空间有门禁二轮原型吸收（默认 false，泛维度标签聚类传 true）
+    #[serde(default)]
+    pub enable_guarded_absorption: bool,
+    /// 二轮原型吸收最低原始空间余弦相似度（默认 0.60）
+    #[serde(default)]
+    pub guarded_absorption_min_similarity: Option<f32>,
 }
 
 fn default_allow_single_fallback_cluster() -> bool {
@@ -6913,6 +6919,8 @@ async fn search_cluster_handler(
             enable_mean_centering: req.enable_mean_centering,
             naming_strategy: req.naming_strategy.clone(),
             constraints: req.constraints.clone(),
+            enable_guarded_absorption: req.enable_guarded_absorption,
+            guarded_absorption_min_similarity: req.guarded_absorption_min_similarity,
         };
 
         // V3 §3.1 快路径：调用方携带 cacheKey 且省略 documents 时，直接从 4-slot LRU 缓存 O(N) 重切分
