@@ -2189,6 +2189,8 @@ pub mod search {
         pub naming_tier: Option<String>,
         #[serde(default)]
         pub is_medoid_fallback: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub centroid_embedding: Option<Vec<f32>>,
         #[serde(default)]
         pub cohesion: f32,
         #[serde(default)]
