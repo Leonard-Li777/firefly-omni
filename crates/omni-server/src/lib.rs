@@ -6489,6 +6489,127 @@ enum ClusterTaskOutcome {
     Cancelled,
 }
 
+/// Phase 2：对处于 medoid 兜底或未命中受控概念码的簇，利用只读语义包（L1 OMW 受控上位映射）
+/// 与 OpenHowNet（L2 公共上位义原归约）补齐受控上位命名，严禁硬编码多语言词表。
+fn enrich_clusters_with_l1_l2_naming(
+    tree: &mut omni_pro::search::ClusterTreeResult,
+    docs: &[omni_pro::search::ClusterDocument],
+    omw: &OmwDb,
+    hownet: &omni_pro::hownet::OmniHowNetService,
+) {
+    if tree.clusters.is_empty() || docs.is_empty() {
+        return;
+    }
+    let fp_to_kw: std::collections::HashMap<&str, &str> = docs
+        .iter()
+        .filter_map(|d| {
+            d.keywords
+                .first()
+                .map(|k| k.trim())
+                .filter(|k| !k.is_empty())
+                .map(|k| (d.fingerprint.as_str(), k))
+        })
+        .collect();
+
+    let omw_ready = omw.is_available();
+    let hownet_ready = hownet.is_available();
+    if !omw_ready && !hownet_ready {
+        return;
+    }
+
+    for cluster in &mut tree.clusters {
+        // 仅对尚未命中 L1 受控概念码的簇尝试 L1/L2 富化
+        if cluster.concept_code.is_some() {
+            continue;
+        }
+        let member_kws: Vec<&str> = cluster
+            .fingerprints
+            .iter()
+            .filter_map(|fp| fp_to_kw.get(fp.as_str()).copied())
+            .collect();
+        if member_kws.len() < 2 {
+            continue;
+        }
+        let min_cover = ((member_kws.len() + 1) / 2).max(2);
+
+        // L1：通过只读语义包 OMW mapping 反查覆盖 >= 50% 成员的受控上位概念码
+        if omw_ready {
+            let mut concept_votes: std::collections::HashMap<String, (usize, String)> =
+                std::collections::HashMap::new();
+            let _ = omw.with_conn(|conn| {
+                for &kw in &member_kws {
+                    if let Ok(mapped) = omw_query::mapping(conn, kw) {
+                        let mut seen_for_member = std::collections::HashSet::new();
+                        for item in mapped.into_iter().take(3) {
+                            let code = item.synset_id.trim().to_string();
+                            if code.is_empty() || !seen_for_member.insert(code.clone()) {
+                                continue;
+                            }
+                            let label = item
+                                .tag_name
+                                .trim()
+                                .to_string();
+                            let entry = concept_votes
+                                .entry(code.clone())
+                                .or_insert((0, if label.is_empty() { code } else { label }));
+                            entry.0 += 1;
+                        }
+                    }
+                }
+                Ok(())
+            });
+            if let Some((best_code, (_, best_label))) = concept_votes
+                .into_iter()
+                .filter(|(_, (cnt, _))| *cnt >= min_cover)
+                .max_by(|a, b| a.1.0.cmp(&b.1.0).then_with(|| b.0.cmp(&a.0)))
+            {
+                cluster.concept_code = Some(best_code);
+                cluster.folder_name = best_label.clone();
+                if let Some(last) = cluster.path.last_mut() {
+                    *last = best_label;
+                } else {
+                    cluster.path = vec![best_label];
+                }
+                cluster.naming_tier = Some("ontology".to_string());
+                cluster.is_medoid_fallback = false;
+                continue;
+            }
+        }
+
+        // L2：通过 OpenHowNet 提取簇内成员公共上位义原 (top_concept)
+        if hownet_ready && cluster.is_medoid_fallback {
+            let mut sememe_votes: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::new();
+            for &kw in &member_kws {
+                if let Ok(desc) = hownet.describe(kw) {
+                    if desc.found {
+                        if let Some(top) = desc.top_concept {
+                            let clean = top.trim().to_string();
+                            if !clean.is_empty() {
+                                *sememe_votes.entry(clean).or_insert(0) += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((best_sememe, _)) = sememe_votes
+                .into_iter()
+                .filter(|(_, cnt)| *cnt >= min_cover)
+                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+            {
+                cluster.folder_name = best_sememe.clone();
+                if let Some(last) = cluster.path.last_mut() {
+                    *last = best_sememe;
+                } else {
+                    cluster.path = vec![best_sememe];
+                }
+                cluster.naming_tier = Some("sememe".to_string());
+                cluster.is_medoid_fallback = false;
+            }
+        }
+    }
+}
+
 /// 约束层次聚类多级目录自动归档: POST /api/search/cluster
 async fn search_cluster_handler(
     State(state): State<AppState>,
@@ -6496,6 +6617,8 @@ async fn search_cluster_handler(
 ) -> (StatusCode, Json<SearchClusterResponse>) {
     let search = state.search.clone();
     let vector = state.vector.clone();
+    let omw = state.omw.clone();
+    let hownet = state.hownet.clone();
     // 服务器配置作为请求缺省值：AI_EMBEDDING_PROFILE / EMBEDDING_MRL_DIMENSION 变更时 Omni 会重启并同步配置
     let (configured_profile, configured_mrl) = {
         let cfg = state.config.lock().unwrap();
@@ -6957,6 +7080,10 @@ async fn search_cluster_handler(
             );
             search.cluster_and_cache(&docs, prompt_emb.as_deref(), cluster_options, new_cache_key)?
         };
+        let mut outcome = outcome;
+        if req.naming_strategy.as_deref() == Some("ontology_medoid") {
+            enrich_clusters_with_l1_l2_naming(&mut outcome.result, &docs, &omw, &hownet);
+        }
         Ok(ClusterTaskOutcome::Success(outcome))
     })
     .await;
@@ -7006,7 +7133,7 @@ async fn search_cluster_handler(
         Ok(Ok(ClusterTaskOutcome::Cancelled)) => {
             tracing::debug!("[HAC] 聚类请求已按客户端取消令牌中止");
             (
-                StatusCode::INTERNAL_SERVER_ERROR,
+                StatusCode::from_u16(499).unwrap_or(StatusCode::REQUEST_TIMEOUT),
                 Json(SearchClusterResponse {
                     success: false,
                     result: None,
