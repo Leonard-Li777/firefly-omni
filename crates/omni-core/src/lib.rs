@@ -1644,5 +1644,24 @@ pub fn is_audio_ext(ext: &str) -> bool {
     )
 }
 
+/// 实体准入最低置信度门槛（omni-text / omni-server 单点对齐，见 retrieval-engine-anti-false-positive-hardening-spec.md §3.1）
+pub const ENTITY_ADMISSIBLE_MIN_CONF: f32 = 0.80;
+
+/// 非办公源码/配置/日志扩展名封闭清单（小写无点，44 项）
+pub const NON_OFFICE_EXTENSIONS: &[&str] = &[
+    "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs",
+    "py", "go", "java", "kt", "c", "cpp", "cc", "h", "hpp", "cs", "rb", "php", "swift", "dart",
+    "sh", "bash", "zsh", "ps1", "bat", "cmd", "sql",
+    "json", "jsonc", "jsonl", "yaml", "yml", "toml", "ini", "cfg", "conf", "env", "xml",
+    "log", "lock",
+];
+
+/// 判定扩展名是否属于非办公源码/配置/日志类（忽略大小写与前导点号）
+pub fn is_non_office_ext(ext: &str) -> bool {
+    let clean = ext.trim_start_matches('.').to_ascii_lowercase();
+    NON_OFFICE_EXTENSIONS.contains(&clean.as_str())
+}
+
+
 
 
