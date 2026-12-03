@@ -15,6 +15,9 @@ pub struct TaxonomyTreeQuery {
     pub workspace_id: Option<i64>,
     #[serde(alias = "directory_prefix")]
     pub directory_prefix: Option<String>,
+    /// 是否包含缺失文件（默认 true，对齐 Desktop SHOW_MISSING_FILES 口径）
+    #[serde(alias = "show_missing")]
+    pub show_missing: Option<bool>,
 }
 
 /// 分类树多叉树节点
@@ -154,4 +157,20 @@ pub struct ReloadPoliciesResponse {
     pub count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+/// POST /api/v1/taxonomy/release-db 请求体：释放指定或全部主库只读连接
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ReleaseDbRequest {
+    #[serde(default, alias = "db_path")]
+    pub db_path: Option<String>,
+}
+
+/// POST /api/v1/taxonomy/release-db 响应体
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReleaseDbResponse {
+    pub success: bool,
+    pub released: usize,
 }

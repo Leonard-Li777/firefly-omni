@@ -52,6 +52,7 @@ fn test_inverted_trie_direct_and_logical_parent_file_count_axiom() {
         true,
         Some(1),
         None,
+        true,
     )
     .expect("query_taxonomy_tree_fast failed");
 
@@ -132,6 +133,7 @@ fn test_inverted_trie_scope_filter() {
         true,
         Some(1),
         Some("D:\\ws1\\sub"),
+        true,
     )
     .unwrap();
 
@@ -171,6 +173,7 @@ fn test_inverted_trie_cross_branch_isolation_and_paths() {
         true,
         Some(1),
         None,
+        true,
     )
     .unwrap();
 
@@ -265,7 +268,7 @@ fn test_inverted_trie_healing_and_fact_dimension_independence() {
         ],
     );
 
-    let resp = query_taxonomy_tree_fast(&conn, "zh-CN", None, &master_conn, false, None, None).unwrap();
+    let resp = query_taxonomy_tree_fast(&conn, "zh-CN", None, &master_conn, false, None, None, true).unwrap();
 
     assert!(!resp.root_nodes.iter().any(|n| n.code == "builtin.security_level"), "安全等级严禁独立建根");
     let purpose_root = resp.root_nodes.iter().find(|n| n.code == "builtin.file_purpose");
@@ -373,6 +376,7 @@ fn test_fast_path_backfills_pack_sort_order_for_roots_and_children() {
         false,
         Some(1),
         None,
+        true,
     )
     .expect("query_taxonomy_tree_fast failed");
 
@@ -425,6 +429,7 @@ fn test_fast_path_without_pack_file_tags_keeps_hardcoded_sort_order() {
         false,
         Some(1),
         None,
+        true,
     )
     .expect("query_taxonomy_tree_fast failed");
 
@@ -473,6 +478,7 @@ fn test_inverted_trie_healing_pseudo_content_tags() {
         false,
         Some(1),
         None,
+        true,
     )
     .expect("query_taxonomy_tree_fast failed");
 

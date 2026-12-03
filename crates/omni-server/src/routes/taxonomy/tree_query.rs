@@ -14,6 +14,7 @@ pub fn query_taxonomy_tree(
     include_files: bool,
     workspace_id: Option<i64>,
     directory_prefix: Option<&str>,
+    show_missing: bool,
 ) -> anyhow::Result<TaxonomyTreeResponse> {
     // 若提供业务主库路径且有效，优先且强制走倒排 Trie 极速分类树引擎 (ADR-0038 / ADR-0053 / P95 <= 5ms)
     if let Some(path) = master_db_path {
@@ -28,6 +29,7 @@ pub fn query_taxonomy_tree(
                         include_files,
                         workspace_id,
                         directory_prefix,
+                        show_missing,
                     );
                 }
                 Err(e) => {

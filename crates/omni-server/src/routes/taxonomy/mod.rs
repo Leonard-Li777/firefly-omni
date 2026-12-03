@@ -18,6 +18,7 @@ pub mod alias_query;
 pub mod connection;
 pub mod handlers;
 pub mod inspect;
+pub mod pool;
 mod tree_assemble;
 pub mod tree_fast;
 pub mod tree_query;
@@ -32,12 +33,16 @@ mod tests;
 // 端点处理函数
 pub use handlers::{
     fast_recognize_handler, taxonomy_aliases_handler, taxonomy_inspect_tag_handler,
-    taxonomy_tree_handler,
+    taxonomy_release_db_handler, taxonomy_tree_handler,
 };
 pub use inspect::{load_dimension_policies_from_db, reload_policies_handler};
 
-// 连接治理（Seam A）
+// 连接治理（Seam A）与安全只读连接池 + 防 ABA LRU 缓存
 pub use connection::{apply_readonly_pragmas, open_omni_readonly_connection};
+pub use pool::{
+    normalize_db_path_key, normalize_dir_prefix_key, TaxonomyReadPool, TaxonomyTreeCache,
+    TaxonomyTreeCacheKey, DEFAULT_READ_POOL_IDLE_TTL, TAXONOMY_TREE_CACHE_CAPACITY,
+};
 
 // 树查询（传统 + fast）
 pub use tree_fast::query_taxonomy_tree_fast;
@@ -50,7 +55,7 @@ pub use inspect::{inspect_single_tag, inspect_tags_batch};
 // 类型（请求/响应/内部）
 pub use types::{
     InspectTagBatchRequest, InspectTagBatchResponse, InspectTagItem, InspectTagItemResult,
-    NodeEvaluationContext, NodeSemanticMeta, ReloadPoliciesResponse, TagAliasRow,
-    TaxonomyAliasesQuery, TaxonomyAliasesResponse, TaxonomyFoldPolicy, TaxonomyNode,
-    TaxonomyTreeQuery, TaxonomyTreeResponse,
+    NodeEvaluationContext, NodeSemanticMeta, ReleaseDbRequest, ReleaseDbResponse,
+    ReloadPoliciesResponse, TagAliasRow, TaxonomyAliasesQuery, TaxonomyAliasesResponse,
+    TaxonomyFoldPolicy, TaxonomyNode, TaxonomyTreeQuery, TaxonomyTreeResponse,
 };

@@ -87,7 +87,7 @@ mod cases {
 
         // 真实建树压测（RoaringBitmap 快路径）
         let t_tree = Instant::now();
-        let resp = query_taxonomy_tree_fast(&pack_conn, "zh-CN", None, &master_conn, true, None, None)
+        let resp = query_taxonomy_tree_fast(&pack_conn, "zh-CN", None, &master_conn, true, None, None, true)
             .expect("10 万文件建树必须成功（模型 B 唯一路径）");
         let tree_ms = t_tree.elapsed().as_millis();
 
@@ -142,7 +142,7 @@ mod cases {
 
         // 只读 PRAGMA 套装（omni-core db_sqlite.rs 权威实现）应用后查询仍可用
         omni_core::db_sqlite::apply_readonly_pragmas(&master_conn).unwrap();
-        let resp = query_taxonomy_tree_fast(&pack_conn, "zh-CN", None, &master_conn, true, None, None)
+        let resp = query_taxonomy_tree_fast(&pack_conn, "zh-CN", None, &master_conn, true, None, None, true)
             .expect("只读 PRAGMA 套装下建树必须可用（Seam A）");
         assert!(resp.root_nodes[0].file_count > 0);
     }

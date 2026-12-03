@@ -92,6 +92,12 @@ pub struct AppState {
     pub target_vectors_dir: Option<PathBuf>,
     /// 动态维度执行策略（由本地主库 system_config.DIMENSION_POLICIES 动态驱动，缺省回退内置）
     pub dimension_policies: Arc<std::sync::RwLock<std::collections::HashMap<String, omni_core::DimensionExecutionPolicy>>>,
+    /// 维度策略与语义资产变更单调递增版本号（用于 taxonomy/tree 服务端 LRU 缓存失效防陈旧）
+    pub policy_revision: Arc<std::sync::atomic::AtomicU64>,
+    /// Windows 安全主库只读连接池（空闲 45s 自动回收，单调 conn_epoch 防 ABA）
+    pub taxonomy_read_pool: Arc<routes::taxonomy::TaxonomyReadPool>,
+    /// 分类树服务端有界 LRU 响应缓存（上限 64 条）
+    pub taxonomy_tree_cache: Arc<routes::taxonomy::TaxonomyTreeCache>,
     /// Sherpa-ONNX 全栈音频 AI 管理引擎 (SenseVoice ASR / Silero VAD / GTCRN 降噪 / CED-mini 打标)
     pub sherpa: Arc<SherpaManager>,
     /// MOSS-TTS 48kHz RVQ-16 自包含音色管理与合成引擎
@@ -162,9 +168,13 @@ impl AppState {
         evt
     }
 
-    /// 触发停机广播：先推 `stopping` 终帧，再置 `shutdown_tx = true` 闭合全部在途 SSE 流
+    /// 触发停机广播：先推 `stopping` 终帧，再释放主库只读连接句柄并置 `shutdown_tx = true` 闭合全部在途 SSE 流
     pub fn trigger_shutdown(&self) {
         self.publish_status_event("stopping");
+        let released = self.taxonomy_read_pool.release(None);
+        if released > 0 {
+            tracing::info!("[AppState] 停机阶段已释放 {} 条主库只读连接", released);
+        }
         let _ = self.shutdown_tx.send(true);
     }
 }
@@ -330,6 +340,7 @@ pub fn create_app_router(state: AppState) -> Router {
             .route("/api/v1/omw/unmapped-stats", get(omw_unmapped_stats_handler))
             // ADR-0038 / PRD #679: 只读语义包与向量引擎专用服务化出口 (Pro 独占 🔒)
             .route("/api/v1/taxonomy/tree", get(routes::taxonomy::taxonomy_tree_handler))
+            .route("/api/v1/taxonomy/release-db", post(routes::taxonomy::taxonomy_release_db_handler))
             .route("/api/v1/taxonomy/aliases", get(routes::taxonomy::taxonomy_aliases_handler))
             .route("/api/v1/taxonomy/inspect-tag", post(routes::taxonomy::taxonomy_inspect_tag_handler))
             .route("/api/taxonomy/fast-recognize", post(routes::taxonomy::fast_recognize_handler))
@@ -598,6 +609,10 @@ async fn assets_reload_handler(
 
     match res {
         Ok(val) => {
+            // 语义资产重载后递增策略/语义版本号，令分类树服务端 LRU 缓存即时失效
+            state
+                .policy_revision
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             state.publish_status_event("ok");
             Ok(Json(val))
         }
@@ -1063,6 +1078,9 @@ async fn reconnect_omw_handler(
         if let Ok(mut lock) = state.dimension_policies.write() {
             *lock = new_policies;
         }
+        state
+            .policy_revision
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         policies_reloaded = true;
     }
 
@@ -1692,6 +1710,9 @@ async fn start_server_inner(
         master_db_path: Arc::new(Mutex::new(db_path.clone())),
         target_vectors_dir: vectors_dir_opt,
         dimension_policies: Arc::new(std::sync::RwLock::new(initial_policies)),
+        policy_revision: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        taxonomy_read_pool: Arc::new(routes::taxonomy::TaxonomyReadPool::new()),
+        taxonomy_tree_cache: Arc::new(routes::taxonomy::TaxonomyTreeCache::default()),
         sherpa,
         moss,
         m5,
@@ -9153,6 +9174,9 @@ Page Fault 异常处理
             dimension_policies: Arc::new(std::sync::RwLock::new(
                 omni_core::get_default_dimension_policies(),
             )),
+            policy_revision: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            taxonomy_read_pool: Arc::new(routes::taxonomy::TaxonomyReadPool::new()),
+            taxonomy_tree_cache: Arc::new(routes::taxonomy::TaxonomyTreeCache::default()),
             sherpa: Arc::new(SherpaManager::new()),
             moss: Arc::new(MossTtsManager::new_deferred()),
             m5: Arc::new(M5TtsManager::new_deferred()),

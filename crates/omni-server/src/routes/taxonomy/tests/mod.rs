@@ -3,6 +3,7 @@ use rusqlite::Connection;
 mod ac_tree_tests;
 mod bench_100k_tree_tests;
 mod policy_tests;
+mod pool_and_filter_tests;
 mod trie_healing_tests;
 
 /// 辅助构建模型 B 业务主库连接（files.id / tag_paths / ftr(path_id, WITHOUT ROWID) / file_tags_private）。
@@ -15,7 +16,9 @@ pub(super) fn setup_model_b_master_conn() -> Connection {
                 file_fingerprint TEXT NOT NULL UNIQUE,
                 path TEXT NOT NULL,
                 workspace_id INTEGER NOT NULL DEFAULT 1,
-                status INTEGER NOT NULL DEFAULT 1
+                status INTEGER NOT NULL DEFAULT 1,
+                is_analyzed INTEGER NOT NULL DEFAULT 1,
+                is_ignored INTEGER NOT NULL DEFAULT 0
             );
             -- 模型 B（对齐 Spec §3.1.B）：files.id 代理主键、tag_paths 路径字典、ftr 仅存 path_id + WITHOUT ROWID
             CREATE TABLE files (

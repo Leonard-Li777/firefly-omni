@@ -29,6 +29,9 @@ fn setup_test_app() -> Router {
         dimension_policies: Arc::new(std::sync::RwLock::new(
             omni_core::get_default_dimension_policies(),
         )),
+        policy_revision: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        taxonomy_read_pool: Arc::new(omni_server::routes::taxonomy::TaxonomyReadPool::new()),
+        taxonomy_tree_cache: Arc::new(omni_server::routes::taxonomy::TaxonomyTreeCache::default()),
         sherpa: Arc::new(omni_server::SherpaManager::new()),
         moss: Arc::new(omni_server::MossTtsManager::new()),
         m5: Arc::new(omni_server::M5TtsManager::new()),
