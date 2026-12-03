@@ -2755,11 +2755,16 @@ fn build_enriched_document_corpus(
         }
     }
 
-    // 3. 抽取的高可信实体名词（人名、机构、地名等，过滤壳名词）
+    // 3. 抽取的高可信实体名词（人名、机构、地名等，过滤壳名词；Ticket 01 修复：优先读取 ExtractedEntity.value）
     if !entities.is_empty() {
         let ent_names: Vec<String> = entities
             .iter()
-            .filter_map(|e| e.get("name").or_else(|| e.get("text")).and_then(|v| v.as_str()))
+            .filter_map(|e| {
+                e.get("value")
+                    .or_else(|| e.get("name"))
+                    .or_else(|| e.get("text"))
+                    .and_then(|v| v.as_str())
+            })
             .map(|s| s.trim())
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("page") && !omni_core::tag_admissibility::is_shell_noun(s))
             .map(|s| s.to_string())
@@ -2805,6 +2810,123 @@ fn build_enriched_document_corpus(
     }
 
     parts.join("\n")
+}
+
+/// 组装 `MultimodalContext::structural_signals`（Ticket 01：提取层与实体直通桥接）
+///
+/// - 电子表格结构：从 `metadata["spreadsheet"]` 透传 `table_banner_title`、`headers`、`sheet_names`、`estimated_rows`；
+/// - 客观实体直通：从 `text_entities` 读取正确的 `"value"` 键，按 `category` 归类至 `date`/`org`/`amount`/`doc_no`/`doc_type`/`parties`；
+/// - 视觉细分受控码：从 `visual_tags` 解析强类型 `Concept` 枚举（严禁裸写中文词面比对）；
+/// - 文件正文实测语种：优先用 `omni_core::detect_fact_language` 实测正文语种，独立于 `ui_lang`。
+pub(crate) fn build_structural_signals(
+    metadata: &serde_json::Value,
+    text_entities: &[serde_json::Value],
+    visual_tags: &[omni_core::TagChainItem],
+    effective_text: &str,
+    _ui_lang: Option<&str>,
+) -> omni_core::StructuralSignals {
+    let mut sig = omni_core::StructuralSignals::default();
+
+    // 1. 电子表格结构信号
+    if let Some(sp) = metadata.get("spreadsheet") {
+        sig.table_banner_title = sp
+            .get("table_banner_title")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        if let Some(arr) = sp.get("headers").and_then(|v| v.as_array()) {
+            sig.headers = arr
+                .iter()
+                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from))
+                .collect();
+        }
+        if let Some(arr) = sp.get("sheet_names").and_then(|v| v.as_array()) {
+            sig.sheet_names = arr
+                .iter()
+                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from))
+                .collect();
+        }
+        sig.estimated_rows = sp
+            .get("estimated_rows")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize);
+    }
+
+    // 2. 客观实体直通（Ticket 01 Fix 4：读取 ExtractedEntity.value）
+    for ent in text_entities {
+        let val = ent
+            .get("value")
+            .or_else(|| ent.get("name"))
+            .or_else(|| ent.get("text"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(val_str) = val else { continue };
+        let cat = ent
+            .get("category")
+            .or_else(|| ent.get("type"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match cat.as_str() {
+            "date" | "time" => {
+                if sig.objective_entities.date.is_none() {
+                    sig.objective_entities.date = Some(val_str.to_string());
+                }
+            }
+            "org" | "organization" | "company" | "party" => {
+                if sig.objective_entities.org.is_none() {
+                    sig.objective_entities.org = Some(val_str.to_string());
+                }
+                if !sig.objective_entities.parties.iter().any(|p| p == val_str) {
+                    sig.objective_entities.parties.push(val_str.to_string());
+                }
+            }
+            "money" | "amount" | "price" => {
+                if sig.objective_entities.amount.is_none() {
+                    sig.objective_entities.amount = Some(val_str.to_string());
+                }
+            }
+            "project" | "doc_no" | "contract_no" | "order_no" | "invoice_no" => {
+                if sig.objective_entities.doc_no.is_none() {
+                    sig.objective_entities.doc_no = Some(val_str.to_string());
+                }
+            }
+            "doc_type" | "document_type" => {
+                if sig.objective_entities.doc_type.is_none() {
+                    sig.objective_entities.doc_type = Some(val_str.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 3. 视觉细分受控码（强类型 Concept 枚举）
+    for vt in visual_tags {
+        if let Some(c) = omni_core::concepts::Concept::from_code(&vt.code) {
+            let is_subtype_dim = vt.via_parent_code.as_deref()
+                == Some(omni_core::concepts::Concept::图片细分.code())
+                || vt.via_parent_code.as_deref()
+                    == Some(omni_core::concepts::Concept::截图场景细分.code())
+                || vt.via_parent_code.as_deref()
+                    == Some(omni_core::concepts::Concept::摄影照片细分.code());
+            if is_subtype_dim {
+                sig.visual_subtype_code = Some(c);
+                break;
+            }
+        }
+    }
+
+    // 4. 正文实测语种（独立于 ui_lang）
+    if !effective_text.trim().is_empty() {
+        let detected = omni_pro::text::LanguageDetector::detect(effective_text);
+        if !detected.lang.is_empty() && detected.lang != "und" {
+            sig.content_lang = Some(detected.lang);
+        }
+    }
+
+    sig
 }
 
 /// 音频轨探测与 ASR 实际解码覆盖情况（供音视频完备性门控判定）
@@ -4694,8 +4816,15 @@ async fn perceive_file_handler(
     };
 
     // 9. 第三阶段: 双锚点交叉向量验证与多模态终局融合 (Task 626，迁入 spawn_blocking 防阻塞 Tokio worker)
-    // 汇聚第二阶段收集到的所有多模态异构信息为 MultimodalContext
+    // 汇聚第二阶段收集到的所有多模态异构信息为 MultimodalContext（含 Ticket 01 structural_signals 直通）
     let current_policies = state.dimension_policies.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let structural_signals = build_structural_signals(
+        &metadata,
+        &text_entities,
+        &structured_visual_tags,
+        &effective_text,
+        req.language.as_deref(),
+    );
     let multimodal_ctx = omni_core::MultimodalContext {
         file_path: file_path.clone(),
         file_name: file_name.clone(),
@@ -4722,6 +4851,7 @@ async fn perceive_file_handler(
         language: req.language.clone(),
         dimension_policies: Some(current_policies.clone()),
         skip_5w_synthesis: req.skip_5w_synthesis.unwrap_or(false),
+        structural_signals,
     };
     let t_fusion = std::time::Instant::now();
     let fusion_outcome = if is_pro {
@@ -6216,6 +6346,17 @@ impl omni_pro::text::TextEmbedder for GemmaTextEmbedder {
     /// 避免长文档抽词把单文件分析预算吃满。
     fn keybert_candidate_cap(&self) -> usize {
         48
+    }
+
+    fn embed_sentence_batch(&self, sentences: &[&str]) -> anyhow::Result<Vec<Vec<f32>>> {
+        omni_pro::OmniVisionEngine::encode_gemma_sentences(sentences)
+    }
+}
+
+impl omni_pro::text::SentenceBatchEncoder for GemmaTextEmbedder {
+    fn encode_sentence_batch(&self, sentences: &[&str]) -> Vec<Vec<f32>> {
+        omni_pro::OmniVisionEngine::encode_gemma_sentences(sentences)
+            .unwrap_or_else(|_| Vec::new())
     }
 }
 
@@ -8088,6 +8229,7 @@ mod representative_vision_tests {
             language: Some("zh".to_string()),
             dimension_policies: None,
             skip_5w_synthesis: false,
+            structural_signals: Default::default(),
         };
 
         // 4. 调用融合仲裁引擎
