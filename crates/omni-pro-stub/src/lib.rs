@@ -2277,6 +2277,8 @@ pub mod search {
         pub max_root_directories: usize,
         pub max_subdirectories: usize,
         pub distance_threshold: f32,
+        #[serde(default)]
+        pub coarse_distance_threshold: Option<f32>,
         pub max_leaf_size: usize,
         pub similarity_floor: f32,
         pub similarity_step: f32,
@@ -2313,6 +2315,7 @@ pub mod search {
                 max_root_directories: 5,
                 max_subdirectories: 5,
                 distance_threshold: 0.40,
+                coarse_distance_threshold: None,
                 max_leaf_size: 50,
                 similarity_floor: 0.20,
                 similarity_step: 0.10,

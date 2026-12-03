@@ -6335,6 +6335,9 @@ pub struct SearchClusterRequest {
     pub embedding_dim: Option<usize>,
     #[serde(default = "default_distance_threshold")]
     pub distance_threshold: f32,
+    /// 可选两级分辨率粗聚 L1 距离阈值（标签聚类建议 0.55，配合 distance_threshold=0.38 细切 L2）
+    #[serde(default)]
+    pub coarse_distance_threshold: Option<f32>,
     #[serde(default = "default_max_leaf_size")]
     pub max_leaf_size: usize,
     #[serde(default = "default_max_depth")]
@@ -6821,6 +6824,23 @@ fn enrich_clusters_with_l1_l2_naming(
             }
         }
     }
+
+    // 统一执行相邻重名段坍缩（如 ["摄影", "摄影"] -> ["摄影"]），防止 L1/L2 富化覆写末段后与父段同名
+    for cluster in &mut tree.clusters {
+        if cluster.path.len() >= 2 {
+            let mut deduped: Vec<String> = Vec::with_capacity(cluster.path.len());
+            for seg in cluster.path.drain(..) {
+                if deduped.last().map(|prev| prev == &seg).unwrap_or(false) {
+                    continue;
+                }
+                deduped.push(seg);
+            }
+            cluster.path = deduped;
+        }
+        if let Some(last) = cluster.path.last() {
+            cluster.folder_name = last.clone();
+        }
+    }
 }
 
 /// 约束层次聚类多级目录自动归档: POST /api/search/cluster
@@ -6850,6 +6870,7 @@ async fn search_cluster_handler(
             max_root_directories: req.max_root_directories,
             max_subdirectories: req.max_subdirectories,
             distance_threshold: req.distance_threshold,
+            coarse_distance_threshold: req.coarse_distance_threshold,
             max_leaf_size: req.max_leaf_size,
             similarity_floor: req.similarity_floor,
             similarity_step: req.similarity_step,
