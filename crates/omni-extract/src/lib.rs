@@ -2839,14 +2839,15 @@ mod structural_fidelity_tests {
 
             zip.start_file("xl/workbook.xml", opts).unwrap();
             zip.write_all(
-                br#"<?xml version="1.0" encoding="UTF-8"?>
+                r#"<?xml version="1.0" encoding="UTF-8"?>
 <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
   <sheets>
     <sheet name="Q1预算汇总" sheetId="1" r:id="rId1"/>
     <sheet name="研发部明细" sheetId="2" r:id="rId2"/>
     <sheet name="市场部明细" sheetId="3" r:id="rId3"/>
   </sheets>
-</workbook>"#,
+</workbook>"#
+                    .as_bytes(),
             )
             .unwrap();
 
@@ -2863,7 +2864,7 @@ mod structural_fidelity_tests {
 
             zip.start_file("xl/sharedStrings.xml", opts).unwrap();
             zip.write_all(
-                br#"<?xml version="1.0" encoding="UTF-8"?>
+                r#"<?xml version="1.0" encoding="UTF-8"?>
 <sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
   <si><t>2026年第一季度各部门预算审批总表</t></si>
   <si><t>部门名称</t></si>
@@ -2871,7 +2872,8 @@ mod structural_fidelity_tests {
   <si><t>预算金额</t></si>
   <si><t>研发部</t></si>
   <si><t>张三</t></si>
-</sst>"#,
+</sst>"#
+                    .as_bytes(),
             )
             .unwrap();
 
@@ -2891,12 +2893,13 @@ mod structural_fidelity_tests {
 
             zip.start_file("xl/worksheets/sheet2.xml", opts).unwrap();
             zip.write_all(
-                br#"<?xml version="1.0" encoding="UTF-8"?>
+                r#"<?xml version="1.0" encoding="UTF-8"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
   <sheetData>
     <row r="1"><c r="A1" t="inlineStr"><is><t>项目</t></is></c><c r="B1" t="inlineStr"><is><t>金额</t></is></c></row>
   </sheetData>
-</worksheet>"#,
+</worksheet>"#
+                    .as_bytes(),
             )
             .unwrap();
 

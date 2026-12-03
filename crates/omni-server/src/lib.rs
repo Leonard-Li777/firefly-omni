@@ -2904,15 +2904,15 @@ pub(crate) fn build_structural_signals(
 
     // 3. 视觉细分受控码（强类型 Concept 枚举）
     for vt in visual_tags {
-        if let Some(c) = omni_core::concepts::Concept::from_code(&vt.code) {
+        if let Some(concept) = omni_core::concepts::Concept::from_code(&vt.code) {
             let is_subtype_dim = vt.via_parent_code.as_deref()
                 == Some(omni_core::concepts::Concept::图片细分.code())
                 || vt.via_parent_code.as_deref()
-                    == Some(omni_core::concepts::Concept::截图场景细分.code())
+                    == Some(omni_core::concepts::Concept::截图细分.code())
                 || vt.via_parent_code.as_deref()
                     == Some(omni_core::concepts::Concept::摄影照片细分.code());
             if is_subtype_dim {
-                sig.visual_subtype_code = Some(c);
+                sig.visual_subtype_code = Some(concept);
                 break;
             }
         }
