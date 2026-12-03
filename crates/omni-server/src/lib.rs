@@ -6165,6 +6165,12 @@ pub struct SearchClusterRequest {
     /// 未能形成任何有效簇时是否允许打包成 1 个全局兜底簇（默认 true 保持文件整理兼容；标签聚类传 false）
     #[serde(default = "default_allow_single_fallback_cluster")]
     pub allow_single_fallback_cluster: bool,
+    /// Phase 2：是否对批次主向量执行 All-but-the-Top 轻量均值中心化
+    #[serde(default)]
+    pub enable_mean_centering: bool,
+    /// Phase 2：命名策略（"keyword_consensus" | "ontology_medoid"）
+    #[serde(default)]
+    pub naming_strategy: Option<String>,
 }
 
 fn default_allow_single_fallback_cluster() -> bool {
@@ -6513,6 +6519,8 @@ async fn search_cluster_handler(
             min_cluster_size: req.min_cluster_size,
             disable_keyword_jaccard: req.disable_keyword_jaccard,
             allow_single_fallback_cluster: req.allow_single_fallback_cluster,
+            enable_mean_centering: req.enable_mean_centering,
+            naming_strategy: req.naming_strategy.clone(),
         };
 
         // V3 §3.1 快路径：调用方携带 cacheKey 且省略 documents 时，直接从 4-slot LRU 缓存 O(N) 重切分
