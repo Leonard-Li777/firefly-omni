@@ -2306,6 +2306,12 @@ pub mod search {
         /// V3 §5.2：半监督 Must-Link / Cannot-Link 约束对
         #[serde(default)]
         pub constraints: Option<ClusterConstraints>,
+        /// 是否启用原始空间有门禁二轮原型吸收（默认 false，泛维度标签聚类传 true）
+        #[serde(default)]
+        pub enable_guarded_absorption: bool,
+        /// 二轮原型吸收最低原始空间余弦相似度（默认 0.60）
+        #[serde(default)]
+        pub guarded_absorption_min_similarity: Option<f32>,
     }
 
     impl Default for ClusterTreeOptions {
@@ -2328,6 +2334,8 @@ pub mod search {
                 enable_mean_centering: false,
                 naming_strategy: None,
                 constraints: None,
+                enable_guarded_absorption: false,
+                guarded_absorption_min_similarity: None,
             }
         }
     }
