@@ -6156,6 +6156,19 @@ pub struct SearchClusterRequest {
     /// V3 §3.3：扩展禁用命名词表
     #[serde(default)]
     pub banned_naming_lemmas: Vec<String>,
+    /// 最小成簇规模（None 时沿用既有规则；Some(v) 时钳制至少为 2）
+    #[serde(default)]
+    pub min_cluster_size: Option<usize>,
+    /// 是否显式禁用关键词 Jaccard 距离项（单标签聚类传 true，避免恒定 +0.25 偏置）
+    #[serde(default)]
+    pub disable_keyword_jaccard: bool,
+    /// 未能形成任何有效簇时是否允许打包成 1 个全局兜底簇（默认 true 保持文件整理兼容；标签聚类传 false）
+    #[serde(default = "default_allow_single_fallback_cluster")]
+    pub allow_single_fallback_cluster: bool,
+}
+
+fn default_allow_single_fallback_cluster() -> bool {
+    true
 }
 
 fn default_similarity_floor() -> f32 {
@@ -6187,8 +6200,86 @@ fn default_max_leaf_size() -> usize {
     50
 }
 
-/// JIT 向量缓存上限：超出后整体清空，避免长驻进程无界增长
+/// JIT 向量缓存上限：满额时按 LRU 淘汰最久未访问的 25% 条目，避免长驻进程无界增长或整表清空引发冷启动雪崩
 const JIT_CACHE_MAX_ENTRIES: usize = 4096;
+
+/// 有界 LRU 向量缓存（基于单调递增访问序号，零新增外部依赖）
+struct JitEmbeddingLruCache {
+    entries: HashMap<String, (Vec<f32>, u64)>,
+    access_seq: u64,
+}
+
+impl JitEmbeddingLruCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            access_seq: 0,
+        }
+    }
+
+    fn get(&mut self, key: &str) -> Option<Vec<f32>> {
+        if let Some((vec, seq)) = self.entries.get_mut(key) {
+            self.access_seq = self.access_seq.wrapping_add(1);
+            *seq = self.access_seq;
+            Some(vec.clone())
+        } else {
+            None
+        }
+    }
+
+    fn insert(&mut self, key: String, value: Vec<f32>) {
+        self.access_seq = self.access_seq.wrapping_add(1);
+        let seq = self.access_seq;
+        if !self.entries.contains_key(&key) && self.entries.len() >= JIT_CACHE_MAX_ENTRIES {
+            // 淘汰最久未访问的 25% 条目，保留热点向量并均摊淘汰开销
+            let evict_count = (JIT_CACHE_MAX_ENTRIES / 4).max(1);
+            let mut keys_by_age: Vec<(u64, String)> = self
+                .entries
+                .iter()
+                .map(|(k, (_, s))| (*s, k.clone()))
+                .collect();
+            keys_by_age.sort_unstable_by_key(|(s, _)| *s);
+            for (_, old_key) in keys_by_age.into_iter().take(evict_count) {
+                self.entries.remove(&old_key);
+            }
+        }
+        self.entries.insert(key, (value, seq));
+    }
+}
+
+/// 请求取消守卫：当 Axum handler Future 因客户端超时/断开被 drop 时自动置位取消令牌，
+/// 让后台 `spawn_blocking` 中的批量推理与 HAC 计算尽早退出，防止线程池堆积空耗算力。
+struct CancelOnDrop {
+    flag: Arc<std::sync::atomic::AtomicBool>,
+    completed: bool,
+}
+
+impl CancelOnDrop {
+    fn new() -> (Self, Arc<std::sync::atomic::AtomicBool>) {
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        (
+            Self {
+                flag: Arc::clone(&flag),
+                completed: false,
+            },
+            flag,
+        )
+    }
+
+    fn disarm(&mut self) {
+        self.completed = true;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.flag
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            tracing::debug!("[HAC] 客户端断开连接，已置位聚类取消令牌");
+        }
+    }
+}
 
 /// `gemma_unified` 档位的文本嵌入器适配：把 EmbeddingGemma 文本塔接到
 /// `omni_pro::text::TextEmbedder` 抽象上，供 `OmniTextEngine::analyze_with_embedder`
@@ -6229,11 +6320,11 @@ impl omni_pro::text::TextEmbedder for GemmaTextEmbedder {
     }
 }
 
-/// 进程内 JIT 向量缓存 (profile + 维度 + 富文本 → 最终向量)。
+/// 进程内 JIT 向量缓存 (profile + 维度 + 富文本 → 最终向量，带 LRU 有界淘汰)。
 ///
 /// 聚类每次换提示词都会重新请求，若每轮都重跑 EmbeddingGemma（46 条约 3s），
 /// 端侧交互会明显变慢；缓存仅在进程生命周期内有效，不落盘。
-static JIT_EMBEDDING_CACHE: OnceLock<Mutex<HashMap<String, Vec<f32>>>> = OnceLock::new();
+static JIT_EMBEDDING_CACHE: OnceLock<Mutex<JitEmbeddingLruCache>> = OnceLock::new();
 
 /// 判定 JIT 文本编码失败是否源于底层模型全局不可用（缺失或装载/解密失败）。
 ///
@@ -6251,7 +6342,8 @@ fn is_jit_encoder_unavailable_error(err: &anyhow::Error) -> bool {
     })
 }
 
-/// 按当前嵌入档位 JIT 编码文本并裁剪到目标维度，命中缓存时直接复用。
+/// 按当前嵌入档位 JIT 编码单条文本并裁剪到目标维度，命中缓存时直接复用。
+#[allow(dead_code)]
 fn jit_embedding(
     text: &str,
     is_gemma: bool,
@@ -6260,10 +6352,10 @@ fn jit_embedding(
 ) -> anyhow::Result<Vec<f32>> {
     let profile = if is_gemma { "gemma_unified" } else { "classic_light" };
     let cache_key = format!("{profile}|{target_dim}|{text}");
-    let cache = JIT_EMBEDDING_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock() {
+    let cache = JIT_EMBEDDING_CACHE.get_or_init(|| Mutex::new(JitEmbeddingLruCache::new()));
+    if let Ok(mut guard) = cache.lock() {
         if let Some(vector) = guard.get(&cache_key) {
-            return Ok(vector.clone());
+            return Ok(vector);
         }
     }
 
@@ -6279,9 +6371,6 @@ fn jit_embedding(
     })?;
 
     if let Ok(mut guard) = cache.lock() {
-        if guard.len() >= JIT_CACHE_MAX_ENTRIES {
-            guard.clear();
-        }
         guard.insert(cache_key, vector.clone());
     }
     Ok(vector)
@@ -6352,11 +6441,12 @@ pub struct SearchClusterResponse {
     pub error: Option<String>,
 }
 
-/// 生成会话级 Dendrogram 缓存键（基于档位、维度、属性开关、提示词与排序后文档指纹）
+/// 生成会话级 Dendrogram 缓存键（基于档位、维度、属性开关、Jaccard 开关、提示词与排序后文档指纹）
 fn compute_cluster_cache_key(
     profile: &str,
     target_dim: usize,
     include_attr: bool,
+    disable_keyword_jaccard: bool,
     prompt: Option<&str>,
     docs: &[omni_pro::search::ClusterDocument],
 ) -> String {
@@ -6369,7 +6459,7 @@ fn compute_cluster_cache_key(
     };
     mix(profile.as_bytes());
     mix(&target_dim.to_le_bytes());
-    mix(&[u8::from(include_attr)]);
+    mix(&[u8::from(include_attr), u8::from(disable_keyword_jaccard)]);
     if let Some(p) = prompt {
         mix(p.trim().as_bytes());
     }
@@ -6382,11 +6472,18 @@ fn compute_cluster_cache_key(
     format!("dendro_{:016x}_{}", hash, docs.len())
 }
 
+/// 聚类后台任务结果枚举
+enum ClusterTaskOutcome {
+    Success(omni_pro::search::ClusterCacheOutcome),
+    CacheMiss(String),
+    Cancelled,
+}
+
 /// 约束层次聚类多级目录自动归档: POST /api/search/cluster
 async fn search_cluster_handler(
     State(state): State<AppState>,
     Json(req): Json<SearchClusterRequest>,
-) -> Json<SearchClusterResponse> {
+) -> (StatusCode, Json<SearchClusterResponse>) {
     let search = state.search.clone();
     let vector = state.vector.clone();
     // 服务器配置作为请求缺省值：AI_EMBEDDING_PROFILE / EMBEDDING_MRL_DIMENSION 变更时 Omni 会重启并同步配置
@@ -6394,7 +6491,14 @@ async fn search_cluster_handler(
         let cfg = state.config.lock().unwrap();
         (cfg.embedding_profile.clone(), cfg.mrl_dimension)
     };
-    let res = tokio::task::spawn_blocking(move || {
+    let (mut cancel_guard, cancel_flag) = CancelOnDrop::new();
+
+    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<ClusterTaskOutcome> {
+        if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+            tracing::debug!("[HAC] 聚类任务尚未开始即检测到取消令牌，提前退出");
+            return Ok(ClusterTaskOutcome::Cancelled);
+        }
+
         let cluster_options = omni_pro::search::ClusterTreeOptions {
             max_depth: req.max_depth,
             max_root_directories: req.max_root_directories,
@@ -6406,14 +6510,19 @@ async fn search_cluster_handler(
             clustering_mode: req.clustering_mode.unwrap_or_default(),
             include_attribute_keywords: req.include_attribute_keywords,
             banned_naming_lemmas: req.banned_naming_lemmas.clone(),
+            min_cluster_size: req.min_cluster_size,
+            disable_keyword_jaccard: req.disable_keyword_jaccard,
+            allow_single_fallback_cluster: req.allow_single_fallback_cluster,
         };
 
         // V3 §3.1 快路径：调用方携带 cacheKey 且省略 documents 时，直接从 4-slot LRU 缓存 O(N) 重切分
         if let Some(ref key) = req.cache_key {
             if !key.trim().is_empty() && req.documents.is_empty() {
                 return match search.try_cut_cached(key.trim(), cluster_options) {
-                    Ok(Some(outcome)) => Ok(Ok(outcome)),
-                    Ok(None) => Ok(Err("CLUSTER_CACHE_MISS".to_string())),
+                    Ok(Some(outcome)) => Ok(ClusterTaskOutcome::Success(outcome)),
+                    Ok(None) => Ok(ClusterTaskOutcome::CacheMiss(
+                        "CLUSTER_CACHE_MISS".to_string(),
+                    )),
                     Err(e) => Err(e),
                 };
             }
@@ -6423,7 +6532,7 @@ async fn search_cluster_handler(
         // 1. 先按当前嵌入档位解析目标维度 (classic_light=384d / gemma_unified=256|512|768d)；
         // 2. 若 doc.embedding 匹配目标维度，直接使用；
         // 3. 否则从端侧 zvec 对应维度槽位读取反量化向量回填；
-        // 4. 仍未命中时按当前档位 JIT 即时编码（仅服务本次聚类，严禁回写检索槽位）；
+        // 4. 仍未命中时先查 JIT_EMBEDDING_CACHE，再汇总所有未命中文本执行真批量 JIT 编码（仅服务本次聚类，严禁回写检索槽位）；
         // 5. 过滤未能获得有效向量的文档，若有效文档数 < 2 则拦截报错。
         let requested_count = req.documents.len();
         let active_profile = req
@@ -6433,6 +6542,11 @@ async fn search_cluster_handler(
             .unwrap_or(configured_profile);
         let target_dim = normalize_embedding_dim(&active_profile, req.embedding_dim, configured_mrl);
         let is_gemma = active_profile.contains("gemma");
+        let cache_profile = if is_gemma {
+            "gemma_unified"
+        } else {
+            "classic_light"
+        };
 
         // HAC 直读必须带当前档位的编码器白名单：
         // classic 384 → [0,1]（Bekko + v2 legacy 过渡）；gemma activeDim → [4]。
@@ -6450,14 +6564,6 @@ async fn search_cluster_handler(
             requested_count
         );
 
-        let mut docs: Vec<omni_pro::search::ClusterDocument> =
-            Vec::with_capacity(requested_count);
-        // bekko 模型按需加载：全部命中原有向量时不触发模型初始化
-        let mut bekko_embedder: Option<omni_pro::text::BekkoEmbedder> = None;
-        // 本轮请求级 JIT 模型不可用熔断状态：首次命中 ModelMissing/ModelLoadFailed 时记录原因，
-        // 后续需要 JIT 的条目直接跳过（仍允许已自带向量或命中 zvec 的文档参与聚类），避免逐条重试刷屏
-        let mut jit_encoder_unavailable_reason: Option<String> = None;
-        let mut jit_skipped_due_to_unavailable: usize = 0;
         let prefer_count = req
             .documents
             .iter()
@@ -6475,7 +6581,20 @@ async fn search_cluster_handler(
                 prefer_count
             );
         }
-        for mut doc in req.documents {
+
+        // 阶段 A：保留原始顺序槽位，先消费自带向量与 zvec 槽位向量，收集待查缓存/JIT 编码的候选条目
+        let mut resolved_slots: Vec<Option<omni_pro::search::ClusterDocument>> =
+            vec![None; requested_count];
+        // (slot_idx, doc, text_to_embed, cache_key)
+        let mut jit_candidates: Vec<(usize, omni_pro::search::ClusterDocument, String, String)> =
+            Vec::new();
+
+        for (slot_idx, mut doc) in req.documents.into_iter().enumerate() {
+            if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                tracing::debug!("[HAC] 向量查表阶段检测到取消令牌，提前退出");
+                return Ok(ClusterTaskOutcome::Cancelled);
+            }
+
             let embedding_text = doc
                 .embedding_text
                 .as_deref()
@@ -6486,16 +6605,14 @@ async fn search_cluster_handler(
 
             if !prefer_text {
                 if doc.embedding.len() == target_dim {
-                    docs.push(doc);
+                    resolved_slots[slot_idx] = Some(doc);
                     continue;
                 }
-                if let Some(vec) = vector.get_vector(
-                    &doc.fingerprint,
-                    target_dim,
-                    Some(allowed_encoders),
-                ) {
+                if let Some(vec) =
+                    vector.get_vector(&doc.fingerprint, target_dim, Some(allowed_encoders))
+                {
                     doc.embedding = vec;
-                    docs.push(doc);
+                    resolved_slots[slot_idx] = Some(doc);
                     continue;
                 }
             }
@@ -6503,62 +6620,220 @@ async fn search_cluster_handler(
             // 严禁写回检索槽位。该文本与主分析链路 effective_text 口径不同，且无可见正文的
             // 文件（如 工具.lnk）会把标题向量混入混合检索候选池，以高余弦污染语义排序。
 
-            if jit_encoder_unavailable_reason.is_some() {
-                jit_skipped_due_to_unavailable += 1;
-                continue;
+            // JIT 即时向量补全自愈 (ADR-0056):
+            // 优先用富文本（主题词优先，缺词时为剥掉模板骨架的文件名），其次主题词，最后指纹兜底
+            let text_to_embed = if let Some(text) = embedding_text {
+                text.to_string()
+            } else if !doc.keywords.is_empty() {
+                doc.keywords.join(" ")
+            } else {
+                doc.fingerprint.clone()
+            };
+            let cache_key = format!("{cache_profile}|{target_dim}|{text_to_embed}");
+            jit_candidates.push((slot_idx, doc, text_to_embed, cache_key));
+        }
+
+        // 阶段 B：单次加锁批量检查 JIT_EMBEDDING_CACHE，仅汇总未命中的去重文本列表
+        let cache = JIT_EMBEDDING_CACHE.get_or_init(|| Mutex::new(JitEmbeddingLruCache::new()));
+        // (slot_idx, doc, unique_idx)
+        let mut pending_docs: Vec<(usize, omni_pro::search::ClusterDocument, usize)> = Vec::new();
+        // (text_to_embed, cache_key)
+        let mut unique_missing: Vec<(String, String)> = Vec::new();
+        let mut missing_key_to_idx: HashMap<String, usize> = HashMap::new();
+
+        if !jit_candidates.is_empty() {
+            let mut cache_guard = cache.lock().ok();
+            for (slot_idx, mut doc, text_to_embed, cache_key) in jit_candidates {
+                if let Some(vec) = cache_guard.as_mut().and_then(|g| g.get(&cache_key)) {
+                    doc.embedding = vec;
+                    resolved_slots[slot_idx] = Some(doc);
+                    continue;
+                }
+                let u_idx = match missing_key_to_idx.get(&cache_key).copied() {
+                    Some(idx) => idx,
+                    None => {
+                        let idx = unique_missing.len();
+                        missing_key_to_idx.insert(cache_key.clone(), idx);
+                        unique_missing.push((text_to_embed, cache_key));
+                        idx
+                    }
+                };
+                pending_docs.push((slot_idx, doc, u_idx));
+            }
+        }
+
+        // 阶段 C：对未命中文本执行真批量 JIT 编码（gemma_unified 走一次性 encode_gemma_texts；classic_light 逐条编码并检查取消令牌）
+        let mut jit_encoder_unavailable_reason: Option<String> = None;
+        let mut jit_skipped_due_to_unavailable: usize = 0;
+
+        if !unique_missing.is_empty() {
+            if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                tracing::debug!("[HAC] 批量 JIT 编码前检测到取消令牌，提前退出");
+                return Ok(ClusterTaskOutcome::Cancelled);
             }
 
-            // JIT 即时向量补全自愈 (ADR-0056):
-            // 若文档未携带有效向量且本地槽位未命中（冷启动/未预先分析/缓存丢失），
-            // 优先用富文本（主题词优先，缺词时为剥掉模板骨架的文件名），其次主题词，最后指纹兜底
-            let fallback_text;
-            let text_to_embed = if let Some(text) = embedding_text {
-                text
-            } else if !doc.keywords.is_empty() {
-                fallback_text = doc.keywords.join(" ");
-                fallback_text.as_str()
-            } else {
-                doc.fingerprint.as_str()
-            };
+            let mut encoded_vecs: Vec<Option<Vec<f32>>> = vec![None; unique_missing.len()];
+            let mut new_cache_entries: Vec<(String, Vec<f32>)> = Vec::new();
 
-            let bekko_ref = if is_gemma {
-                None
+            if is_gemma {
+                let batch_texts: Vec<&str> = unique_missing
+                    .iter()
+                    .map(|(text, _)| text.as_str())
+                    .collect();
+                match omni_pro::OmniVisionEngine::encode_gemma_texts(
+                    &batch_texts,
+                    Some(cancel_flag.as_ref()),
+                ) {
+                    Ok(raw_vecs) => {
+                        if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                            tracing::debug!("[HAC] 批量 JIT 编码完成后检测到取消令牌，提前退出");
+                            return Ok(ClusterTaskOutcome::Cancelled);
+                        }
+                        if raw_vecs.len() != unique_missing.len() {
+                            tracing::warn!(
+                                "[HAC] encode_gemma_texts 返回数量异常: 期望 {} 实际 {}",
+                                unique_missing.len(),
+                                raw_vecs.len()
+                            );
+                        }
+                        for (u_idx, raw_vec) in raw_vecs.into_iter().enumerate() {
+                            if u_idx >= unique_missing.len() {
+                                break;
+                            }
+                            let raw_dim = raw_vec.len();
+                            match fit_embedding_to_dim(raw_vec, target_dim) {
+                                Some(aligned) => {
+                                    new_cache_entries
+                                        .push((unique_missing[u_idx].1.clone(), aligned.clone()));
+                                    encoded_vecs[u_idx] = Some(aligned);
+                                }
+                                None => {
+                                    tracing::warn!(
+                                        "[HAC] 批量 JIT 向量维度 {}d 无法对齐到目标 {}d（批次索引 {}）",
+                                        raw_dim,
+                                        target_dim,
+                                        u_idx
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                            tracing::debug!("[HAC] 批量 JIT 编码因客户端取消而中止: {}", err);
+                            return Ok(ClusterTaskOutcome::Cancelled);
+                        }
+                        if is_jit_encoder_unavailable_error(&err) {
+                            jit_skipped_due_to_unavailable = pending_docs.len();
+                            let reason = err.to_string();
+                            let first_fp = pending_docs
+                                .first()
+                                .map(|(_, d, _)| d.fingerprint.as_str())
+                                .unwrap_or("<unknown>");
+                            tracing::warn!(
+                                "[HAC] 嵌入模型不可用（profile={}, target_dim={}d），已熔断本次聚类的批量 JIT 补全（共 {} 项，首项 {}）: {}",
+                                active_profile,
+                                target_dim,
+                                pending_docs.len(),
+                                first_fp,
+                                reason
+                            );
+                            jit_encoder_unavailable_reason = Some(reason);
+                        } else {
+                            // 禁止静默降级：批量 JIT 失败必须显式暴露真实原因
+                            tracing::warn!(
+                                "[HAC] 批量 JIT 编码失败（profile={}, target_dim={}d，批次 {} 项）: {}",
+                                active_profile,
+                                target_dim,
+                                unique_missing.len(),
+                                err
+                            );
+                        }
+                    }
+                }
             } else {
-                if bekko_embedder.is_none() {
-                    bekko_embedder = Some(omni_pro::text::BekkoEmbedder::new());
-                }
-                bekko_embedder.as_ref()
-            };
-
-            match jit_embedding(text_to_embed, is_gemma, target_dim, bekko_ref) {
-                Ok(vec) => {
-                    doc.embedding = vec;
-                    docs.push(doc);
-                }
-                Err(err) => {
-                    if is_jit_encoder_unavailable_error(&err) {
-                        jit_skipped_due_to_unavailable += 1;
-                        let reason = err.to_string();
-                        tracing::warn!(
-                            "[HAC] 嵌入模型不可用（profile={}, target_dim={}d），已熔断本次聚类的剩余 JIT 补全（首个触发项 {}）: {}",
-                            active_profile,
-                            target_dim,
-                            doc.fingerprint,
-                            reason
+                // classic_light 档位无批量接口：逐条编码，每次迭代检查取消令牌并支持模型不可用熔断
+                let bekko_embedder = omni_pro::text::BekkoEmbedder::new();
+                for (u_idx, (text, cache_key)) in unique_missing.iter().enumerate() {
+                    if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                        tracing::debug!(
+                            "[HAC] classic_light JIT 循环中检测到取消令牌（进度 {}/{}），提前退出",
+                            u_idx,
+                            unique_missing.len()
                         );
-                        jit_encoder_unavailable_reason = Some(reason);
-                    } else {
-                        // 禁止静默降级：单条 JIT 失败必须显式暴露真实原因，不得让条目无声消失
-                        tracing::warn!(
-                            "[HAC] 条目 {} 缺少 {}d 向量且 JIT 补全失败，已从本次聚类中剔除: {}",
-                            doc.fingerprint,
-                            target_dim,
-                            err
-                        );
+                        return Ok(ClusterTaskOutcome::Cancelled);
+                    }
+                    if jit_encoder_unavailable_reason.is_some() {
+                        break;
+                    }
+                    match bekko_embedder.embed(text) {
+                        Ok(raw_vec) => {
+                            let raw_dim = raw_vec.len();
+                            match fit_embedding_to_dim(raw_vec, target_dim) {
+                                Some(aligned) => {
+                                    new_cache_entries.push((cache_key.clone(), aligned.clone()));
+                                    encoded_vecs[u_idx] = Some(aligned);
+                                }
+                                None => {
+                                    tracing::warn!(
+                                        "[HAC] JIT 向量维度 {}d 无法对齐到目标 {}d",
+                                        raw_dim,
+                                        target_dim
+                                    );
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            if is_jit_encoder_unavailable_error(&err) {
+                                let reason = err.to_string();
+                                tracing::warn!(
+                                    "[HAC] 嵌入模型不可用（profile={}, target_dim={}d），已熔断本次聚类的剩余 JIT 补全: {}",
+                                    active_profile,
+                                    target_dim,
+                                    reason
+                                );
+                                jit_encoder_unavailable_reason = Some(reason);
+                            } else {
+                                tracing::warn!(
+                                    "[HAC] 文本 JIT 编码失败（profile={}, target_dim={}d）: {}",
+                                    active_profile,
+                                    target_dim,
+                                    err
+                                );
+                            }
+                        }
                     }
                 }
             }
+
+            // 批量回写 LRU 缓存
+            if !new_cache_entries.is_empty() {
+                if let Ok(mut guard) = cache.lock() {
+                    for (cache_key, vec) in new_cache_entries {
+                        guard.insert(cache_key, vec);
+                    }
+                }
+            }
+
+            // 按槽位回填编码结果
+            for (slot_idx, mut doc, u_idx) in pending_docs {
+                if let Some(vec) = encoded_vecs[u_idx].clone() {
+                    doc.embedding = vec;
+                    resolved_slots[slot_idx] = Some(doc);
+                } else if jit_encoder_unavailable_reason.is_some() && !is_gemma {
+                    jit_skipped_due_to_unavailable += 1;
+                } else if jit_encoder_unavailable_reason.is_none() {
+                    tracing::warn!(
+                        "[HAC] 条目 {} 缺少 {}d 向量且 JIT 补全未产出有效向量，已从本次聚类中剔除",
+                        doc.fingerprint,
+                        target_dim
+                    );
+                }
+            }
         }
+
+        let docs: Vec<omni_pro::search::ClusterDocument> =
+            resolved_slots.into_iter().flatten().collect();
 
         if jit_skipped_due_to_unavailable > 1 {
             tracing::warn!(
@@ -6586,6 +6861,11 @@ async fn search_cluster_handler(
                 requested_count,
                 docs.len()
             );
+        }
+
+        if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+            tracing::debug!("[HAC] 提示词向量编码前检测到取消令牌，提前退出");
+            return Ok(ClusterTaskOutcome::Cancelled);
         }
 
         // 跨支柱补缝：若未显式提供 prompt_embedding，但提供了自然语言 prompt，
@@ -6639,20 +6919,38 @@ async fn search_cluster_handler(
             _ => None,
         };
 
-        let new_cache_key = compute_cluster_cache_key(
-            &active_profile,
-            target_dim,
-            req.include_attribute_keywords,
-            req.prompt.as_deref(),
-            &docs,
-        );
-        search
-            .cluster_and_cache(&docs, prompt_emb.as_deref(), cluster_options, new_cache_key)
-            .map(Ok)
+        if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+            tracing::debug!("[HAC] HAC 计算前检测到取消令牌，提前退出");
+            return Ok(ClusterTaskOutcome::Cancelled);
+        }
+
+        let outcome = if cluster_options.disable_keyword_jaccard {
+            // 禁用关键词 Jaccard 时直接走全选项 HAC 入口，确保不经由旧 3 参数缓存快照路径
+            let result =
+                search.cluster_with_options(&docs, prompt_emb.as_deref(), cluster_options)?;
+            omni_pro::search::ClusterCacheOutcome {
+                result,
+                cache_key: None,
+                cache_hit: false,
+            }
+        } else {
+            let new_cache_key = compute_cluster_cache_key(
+                &active_profile,
+                target_dim,
+                req.include_attribute_keywords,
+                req.disable_keyword_jaccard,
+                req.prompt.as_deref(),
+                &docs,
+            );
+            search.cluster_and_cache(&docs, prompt_emb.as_deref(), cluster_options, new_cache_key)?
+        };
+        Ok(ClusterTaskOutcome::Success(outcome))
     })
     .await;
+    cancel_guard.disarm();
+
     match res {
-        Ok(Ok(Ok(outcome))) => {
+        Ok(Ok(ClusterTaskOutcome::Success(outcome))) => {
             let tree = outcome.result;
             // 分区粒度可观测：巨型簇（占据过半样本）是"任意提示词都只有一个大目录"的形态指纹，
             // 线上排障必须能直接从引擎日志看到是否又出现了这种分区
@@ -6669,39 +6967,65 @@ async fn search_cluster_handler(
                     );
                 }
             }
-            Json(SearchClusterResponse {
-                success: true,
-                result: Some(tree),
-                cache_key: outcome.cache_key,
-                cache_hit: Some(outcome.cache_hit),
-                cache_miss: None,
-                error: None,
-            })
+            (
+                StatusCode::OK,
+                Json(SearchClusterResponse {
+                    success: true,
+                    result: Some(tree),
+                    cache_key: outcome.cache_key,
+                    cache_hit: Some(outcome.cache_hit),
+                    cache_miss: None,
+                    error: None,
+                }),
+            )
         }
-        Ok(Ok(Err(miss_code))) => Json(SearchClusterResponse {
-            success: false,
-            result: None,
-            cache_key: None,
-            cache_hit: Some(false),
-            cache_miss: Some(true),
-            error: Some(miss_code),
-        }),
-        Ok(Err(e)) => Json(SearchClusterResponse {
-            success: false,
-            result: None,
-            cache_key: None,
-            cache_hit: None,
-            cache_miss: None,
-            error: Some(e.to_string()),
-        }),
-        Err(e) => Json(SearchClusterResponse {
-            success: false,
-            result: None,
-            cache_key: None,
-            cache_hit: None,
-            cache_miss: None,
-            error: Some(format!("Task panic: {e}")),
-        }),
+        Ok(Ok(ClusterTaskOutcome::CacheMiss(miss_code))) => (
+            StatusCode::OK,
+            Json(SearchClusterResponse {
+                success: false,
+                result: None,
+                cache_key: None,
+                cache_hit: Some(false),
+                cache_miss: Some(true),
+                error: Some(miss_code),
+            }),
+        ),
+        Ok(Ok(ClusterTaskOutcome::Cancelled)) => {
+            tracing::debug!("[HAC] 聚类请求已按客户端取消令牌中止");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(SearchClusterResponse {
+                    success: false,
+                    result: None,
+                    cache_key: None,
+                    cache_hit: None,
+                    cache_miss: None,
+                    error: Some("CLUSTER_CANCELLED".to_string()),
+                }),
+            )
+        }
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(SearchClusterResponse {
+                success: false,
+                result: None,
+                cache_key: None,
+                cache_hit: None,
+                cache_miss: None,
+                error: Some(e.to_string()),
+            }),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(SearchClusterResponse {
+                success: false,
+                result: None,
+                cache_key: None,
+                cache_hit: None,
+                cache_miss: None,
+                error: Some(format!("Task panic: {e}")),
+            }),
+        ),
     }
 }
 
