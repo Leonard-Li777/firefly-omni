@@ -2143,6 +2143,9 @@ pub mod search {
         /// 视觉/物理属性标签（颜色、画质、水印、纵横比等）
         #[serde(default)]
         pub attribute_keywords: Vec<String>,
+        /// V3 §4.1：受控本体上位词链（近→远顺序）
+        #[serde(default)]
+        pub hypernym_paths: Vec<Vec<String>>,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
