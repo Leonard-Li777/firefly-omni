@@ -2200,6 +2200,10 @@ pub mod search {
         }
     }
 
+    fn default_allow_single_fallback_cluster() -> bool {
+        true
+    }
+
     #[derive(Debug, Clone, Serialize, Deserialize)]
     #[serde(rename_all = "camelCase")]
     pub struct ClusterTreeOptions {
@@ -2216,6 +2220,15 @@ pub mod search {
         pub include_attribute_keywords: bool,
         #[serde(default)]
         pub banned_naming_lemmas: Vec<String>,
+        /// 最小成簇规模（None 时沿用既有规则；Some(v) 时钳制至少为 2）
+        #[serde(default)]
+        pub min_cluster_size: Option<usize>,
+        /// 是否显式禁用关键词 Jaccard 距离项（默认 false）
+        #[serde(default)]
+        pub disable_keyword_jaccard: bool,
+        /// 未能形成任何有效簇时是否允许打包成 1 个全局兜底簇（默认 true）
+        #[serde(default = "default_allow_single_fallback_cluster")]
+        pub allow_single_fallback_cluster: bool,
     }
 
     impl Default for ClusterTreeOptions {
@@ -2231,6 +2244,9 @@ pub mod search {
                 clustering_mode: ClusteringMode::default(),
                 include_attribute_keywords: false,
                 banned_naming_lemmas: Vec::new(),
+                min_cluster_size: None,
+                disable_keyword_jaccard: false,
+                allow_single_fallback_cluster: true,
             }
         }
     }
