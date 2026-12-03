@@ -2146,6 +2146,12 @@ pub mod search {
         /// V3 §4.1：受控本体上位词链（近→远顺序）
         #[serde(default)]
         pub hypernym_paths: Vec<Vec<String>>,
+        /// Phase 2：关联文件归一化质心向量
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub file_centroid_embedding: Option<Vec<f32>>,
+        /// Phase 2：采样关联文件指纹集
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub file_fingerprints: Option<Vec<String>>,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -2168,6 +2174,12 @@ pub mod search {
         pub path: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub fallback_category: Option<ClusterModality>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub concept_code: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub naming_tier: Option<String>,
+        #[serde(default)]
+        pub is_medoid_fallback: bool,
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2232,6 +2244,12 @@ pub mod search {
         /// 未能形成任何有效簇时是否允许打包成 1 个全局兜底簇（默认 true）
         #[serde(default = "default_allow_single_fallback_cluster")]
         pub allow_single_fallback_cluster: bool,
+        /// Phase 2：是否对批次主向量执行均值中心化
+        #[serde(default)]
+        pub enable_mean_centering: bool,
+        /// Phase 2：命名策略
+        #[serde(default)]
+        pub naming_strategy: Option<String>,
     }
 
     impl Default for ClusterTreeOptions {
@@ -2250,6 +2268,8 @@ pub mod search {
                 min_cluster_size: None,
                 disable_keyword_jaccard: false,
                 allow_single_fallback_cluster: true,
+                enable_mean_centering: false,
+                naming_strategy: None,
             }
         }
     }
