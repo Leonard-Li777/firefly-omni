@@ -2822,6 +2822,39 @@ fn strip_ai_template_meta_language(desc: &str) -> String {
     cleaned.trim().to_string()
 }
 
+/// 统一解析 `text_entities` 单条 JSON（兼容 `category`/`type`、`value`/`name`/`text` 与缺省 `confidence = 1.0`）
+fn parse_text_entity_entry(e: &serde_json::Value) -> Option<(String, String, f32)> {
+    let val = e
+        .get("value")
+        .or_else(|| e.get("name"))
+        .or_else(|| e.get("text"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let cat = e
+        .get("category")
+        .or_else(|| e.get("type"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let conf = e
+        .get("confidence")
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .unwrap_or(1.0);
+    Some((cat, val.to_string(), conf))
+}
+
+/// 精确剥离 `SlotEngine::generate_one_sentence_desc` 合成的前导 `[...]` 槽位头（使用 Rust 标准 regex 捕获组，零 lookahead）
+fn strip_slot_engine_bracket_header(desc: &str) -> String {
+    static SLOT_BRACKET_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = SLOT_BRACKET_RE.get_or_init(|| {
+        regex::Regex::new(r"^\[[^\]]{1,24}\]\s*((?:主体:|产生时间:|核心要点:))").unwrap()
+    });
+    re.replace(desc.trim(), "$1").into_owned()
+}
+
 /// 组装 Stage 2 高浓度自闭环文档语料（摘要 + 关键词 + 实体 + 全文大纲骨架 + 安全正文头部）
 fn build_enriched_document_corpus(
     one_sentence_desc: Option<&str>,
@@ -2832,9 +2865,10 @@ fn build_enriched_document_corpus(
 ) -> String {
     let mut parts = Vec::with_capacity(5);
 
-    // 1. 一句话浓缩描述（过滤空白与空值，剥离 AI 模板元语言，排除孤立分页噪音）
+    // 1. 一句话浓缩描述（过滤空白与空值，剥离 SlotEngine 槽位头与 AI 模板元语言，排除孤立分页噪音）
     if let Some(desc) = one_sentence_desc.map(str::trim).filter(|s| !s.is_empty()) {
-        let stripped = strip_ai_template_meta_language(desc);
+        let de_bracketed = strip_slot_engine_bracket_header(desc);
+        let stripped = strip_ai_template_meta_language(&de_bracketed);
         let clean_desc = strip_pagination_lines(&stripped);
         if !clean_desc.is_empty() {
             parts.push(clean_desc);
@@ -2854,19 +2888,21 @@ fn build_enriched_document_corpus(
         }
     }
 
-    // 3. 抽取的高可信实体名词（人名、机构、地名等，过滤壳名词；Ticket 01 修复：优先读取 ExtractedEntity.value）
+    // 3. 抽取的高可信主体实体名词（类别白名单 + confidence >= 0.80 门控，严禁 doc_type/date/version/money/project 回灌打标语料）
     if !entities.is_empty() {
         let ent_names: Vec<String> = entities
             .iter()
-            .filter_map(|e| {
-                e.get("value")
-                    .or_else(|| e.get("name"))
-                    .or_else(|| e.get("text"))
-                    .and_then(|v| v.as_str())
+            .filter_map(parse_text_entity_entry)
+            .filter(|(cat, val, conf)| {
+                *conf >= omni_core::ENTITY_ADMISSIBLE_MIN_CONF
+                    && matches!(
+                        cat.as_str(),
+                        "organization" | "org" | "company" | "person" | "location" | "product"
+                    )
+                    && !val.eq_ignore_ascii_case("page")
+                    && !omni_core::tag_admissibility::is_shell_noun(val)
             })
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("page") && !omni_core::tag_admissibility::is_shell_noun(s))
-            .map(|s| s.to_string())
+            .map(|(_, val, _)| val)
             .collect();
         if !ent_names.is_empty() {
             parts.push(ent_names.join(" "));
@@ -2952,49 +2988,41 @@ pub(crate) fn build_structural_signals(
             .map(|n| n as usize);
     }
 
-    // 2. 客观实体直通（Ticket 01 Fix 4：读取 ExtractedEntity.value）
+    // 2. 客观实体直通（Ticket 01 Fix 4 + 泛化加固防线 3：统一实体解析 + confidence >= 0.80 门控）
     for ent in text_entities {
-        let val = ent
-            .get("value")
-            .or_else(|| ent.get("name"))
-            .or_else(|| ent.get("text"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let Some(val_str) = val else { continue };
-        let cat = ent
-            .get("category")
-            .or_else(|| ent.get("type"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
+        let Some((cat, val_str, conf)) = parse_text_entity_entry(ent) else {
+            continue;
+        };
+        if conf < omni_core::ENTITY_ADMISSIBLE_MIN_CONF {
+            continue;
+        }
         match cat.as_str() {
             "date" | "time" => {
                 if sig.objective_entities.date.is_none() {
-                    sig.objective_entities.date = Some(val_str.to_string());
+                    sig.objective_entities.date = Some(val_str);
                 }
             }
             "org" | "organization" | "company" | "party" => {
                 if sig.objective_entities.org.is_none() {
-                    sig.objective_entities.org = Some(val_str.to_string());
+                    sig.objective_entities.org = Some(val_str.clone());
                 }
-                if !sig.objective_entities.parties.iter().any(|p| p == val_str) {
-                    sig.objective_entities.parties.push(val_str.to_string());
+                if !sig.objective_entities.parties.iter().any(|p| p == &val_str) {
+                    sig.objective_entities.parties.push(val_str);
                 }
             }
             "money" | "amount" | "price" => {
                 if sig.objective_entities.amount.is_none() {
-                    sig.objective_entities.amount = Some(val_str.to_string());
+                    sig.objective_entities.amount = Some(val_str);
                 }
             }
             "project" | "doc_no" | "contract_no" | "order_no" | "invoice_no" => {
                 if sig.objective_entities.doc_no.is_none() {
-                    sig.objective_entities.doc_no = Some(val_str.to_string());
+                    sig.objective_entities.doc_no = Some(val_str);
                 }
             }
             "doc_type" | "document_type" => {
                 if sig.objective_entities.doc_type.is_none() {
-                    sig.objective_entities.doc_type = Some(val_str.to_string());
+                    sig.objective_entities.doc_type = Some(val_str);
                 }
             }
             _ => {}
@@ -9034,6 +9062,40 @@ mod document_cpu_stage_tagging_and_cache_tests {
         // 无摘要与关键词时，平稳退化为正文截取（验证 Boundary Snap 在换行符处安全闭合，丢弃截半的第二行残句）
         let corpus_fallback = build_enriched_document_corpus(None, &[], &[], raw_md, 15);
         assert_eq!(corpus_fallback, "第一章 导论");
+    }
+
+    #[test]
+    fn test_hardening_hn05_corpus_dual_channel_gate_and_confidence_boundary() {
+        // 1. 第 1 段 SlotEngine 合成头精确剥离 vs 用户自拟前缀保留
+        let slot_desc = Some("[丰饶星_合同协议] 核心要点: 战役");
+        let ents = vec![
+            serde_json::json!({"category": "doc_type", "value": "合同协议", "confidence": 0.90}),
+            serde_json::json!({"category": "date", "value": "2026-05-30", "confidence": 0.95}),
+            serde_json::json!({"category": "organization", "value": "星火科技", "confidence": 0.80}),
+            serde_json::json!({"category": "organization", "value": "低置信噪声", "confidence": 0.79}),
+        ];
+        let corpus = build_enriched_document_corpus(slot_desc, &[], &ents, "正文内容", 100);
+        assert!(corpus.contains("战役"), "有效要点必须保留: {}", corpus);
+        assert!(corpus.contains("星火科技"), "confidence=0.80 主体必须放行: {}", corpus);
+        assert!(!corpus.contains("合同协议"), "doc_type 与槽位头均不得进入语料: {}", corpus);
+        assert!(!corpus.contains("2026-05-30"), "date 不得进入语料: {}", corpus);
+        assert!(!corpus.contains("低置信噪声"), "confidence=0.79 实体必须被拦截: {}", corpus);
+
+        // 用户自拟方括号前缀不得被误剥离
+        let custom_corpus = build_enriched_document_corpus(Some("[机密] 普通摘要"), &[], &[], "", 100);
+        assert!(
+            custom_corpus.contains("[机密] 普通摘要"),
+            "非 SlotEngine 槽位头必须完整保留: {}",
+            custom_corpus
+        );
+
+        // 2. build_structural_signals 精确 0.79 vs 0.80 门槛验证
+        let sig = build_structural_signals(&serde_json::json!({}), &ents, &[], "", None);
+        assert_eq!(sig.objective_entities.org.as_deref(), Some("星火科技"));
+        assert!(
+            !sig.objective_entities.parties.iter().any(|p| p == "低置信噪声"),
+            "confidence=0.79 实体不得透传至 ObjectiveEntities"
+        );
     }
 
     #[test]
