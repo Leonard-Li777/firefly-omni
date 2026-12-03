@@ -1647,6 +1647,9 @@ pub fn is_audio_ext(ext: &str) -> bool {
 /// 实体准入最低置信度门槛（omni-text / omni-server 单点对齐，见 retrieval-engine-anti-false-positive-hardening-spec.md §3.1）
 pub const ENTITY_ADMISSIBLE_MIN_CONF: f32 = 0.80;
 
+/// 正文散文偶现提及实体置信度（BodyProseZone Mention，显式低于 0.80 准入门禁与 SlotEngine 0.70 门槛）
+pub const ENTITY_MENTION_CONF: f32 = 0.55;
+
 /// 非办公源码/配置/日志扩展名封闭清单（小写无点，44 项）
 pub const NON_OFFICE_EXTENSIONS: &[&str] = &[
     "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs",
