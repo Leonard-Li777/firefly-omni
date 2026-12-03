@@ -124,7 +124,7 @@ async fn test_perceive_violence_terror_document_detection() {
 
     assert_eq!(res.content_rating.as_deref(), Some("r18g"));
     assert!(res.sensitive_types.contains(&"血腥".to_string()));
-    assert!(res.nsfw_text_tags.contains(&"血腥暴力".to_string()));
+    assert!(res.nsfw_text_tags.contains(&"血腥".to_string()));
     assert!(res.nsfw_text_tags.contains(&"R-18G".to_string()));
     assert!(res.nsfw_tags.is_empty());
 }
@@ -144,7 +144,7 @@ async fn test_perceive_political_sensitive_document_detection() {
 
     assert_eq!(res.content_rating.as_deref(), Some("r18"));
     assert!(res.sensitive_types.contains(&"涉政".to_string()));
-    assert!(res.nsfw_text_tags.contains(&"涉政违规".to_string()));
+    assert!(res.nsfw_text_tags.contains(&"涉政".to_string()));
     assert!(res.nsfw_tags.is_empty());
 }
 
@@ -163,7 +163,7 @@ async fn test_perceive_abuse_document_detection() {
 
     assert_eq!(res.content_rating.as_deref(), Some("r15"));
     assert!(res.sensitive_types.contains(&"辱骂".to_string()));
-    assert!(res.nsfw_text_tags.contains(&"仇恨辱骂".to_string()));
+    assert!(res.nsfw_text_tags.contains(&"辱骂".to_string()));
     assert!(res.nsfw_tags.is_empty());
 }
 
