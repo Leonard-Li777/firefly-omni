@@ -2162,12 +2162,25 @@ pub mod search {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[serde(rename_all = "camelCase")]
+    pub struct ClusterConstraints {
+        #[serde(default)]
+        pub must_link: Vec<[String; 2]>,
+        #[serde(default)]
+        pub cannot_link: Vec<[String; 2]>,
+    }
+
+    #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
     pub struct ClusterGroup {
         pub fingerprints: Vec<String>,
         pub folder_name: String,
         pub path: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub fallback_category: Option<ClusterModality>,
+        #[serde(default)]
+        pub cohesion: f32,
+        #[serde(default)]
+        pub top_reasons: Vec<String>,
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2232,6 +2245,9 @@ pub mod search {
         /// 未能形成任何有效簇时是否允许打包成 1 个全局兜底簇（默认 true）
         #[serde(default = "default_allow_single_fallback_cluster")]
         pub allow_single_fallback_cluster: bool,
+        /// V3 §5.2：半监督 Must-Link / Cannot-Link 约束对
+        #[serde(default)]
+        pub constraints: Option<ClusterConstraints>,
     }
 
     impl Default for ClusterTreeOptions {
@@ -2250,6 +2266,7 @@ pub mod search {
                 min_cluster_size: None,
                 disable_keyword_jaccard: false,
                 allow_single_fallback_cluster: true,
+                constraints: None,
             }
         }
     }

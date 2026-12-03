@@ -6165,6 +6165,9 @@ pub struct SearchClusterRequest {
     /// 未能形成任何有效簇时是否允许打包成 1 个全局兜底簇（默认 true 保持文件整理兼容；标签聚类传 false）
     #[serde(default = "default_allow_single_fallback_cluster")]
     pub allow_single_fallback_cluster: bool,
+    /// V3 §5.2：半监督 Must-Link / Cannot-Link 约束对
+    #[serde(default)]
+    pub constraints: Option<omni_pro::search::ClusterConstraints>,
 }
 
 fn default_allow_single_fallback_cluster() -> bool {
@@ -6513,6 +6516,7 @@ async fn search_cluster_handler(
             min_cluster_size: req.min_cluster_size,
             disable_keyword_jaccard: req.disable_keyword_jaccard,
             allow_single_fallback_cluster: req.allow_single_fallback_cluster,
+            constraints: req.constraints.clone(),
         };
 
         // V3 §3.1 快路径：调用方携带 cacheKey 且省略 documents 时，直接从 4-slot LRU 缓存 O(N) 重切分
