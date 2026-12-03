@@ -469,6 +469,10 @@ pub async fn reload_policies_handler(
     if let Ok(mut lock) = state.dimension_policies.write() {
         *lock = new_policies;
         drop(lock);
+        // 递增策略版本号，使 taxonomy/tree 服务端 LRU 缓存即时失效
+        state
+            .policy_revision
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         tracing::info!("[reload_policies_handler] 策略重载成功，当前激活策略数: {}", count);
         state.publish_status_event("ok");
         Json(ReloadPoliciesResponse {
@@ -477,6 +481,7 @@ pub async fn reload_policies_handler(
             error: None,
         })
     } else {
+        tracing::warn!("[reload_policies_handler] dimension_policies RwLock poisoned");
         Json(ReloadPoliciesResponse {
             success: false,
             count: 0,

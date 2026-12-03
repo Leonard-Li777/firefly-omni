@@ -44,7 +44,7 @@ fn test_taxonomy_tree_action_flattening_ac1() {
     );
 
     let resp =
-        query_taxonomy_tree_fast(&pack_conn, "zh-CN", None, &master_conn, true, None, None)
+        query_taxonomy_tree_fast(&pack_conn, "zh-CN", None, &master_conn, true, None, None, true)
             .unwrap();
     assert_eq!(resp.root_nodes.len(), 1);
     assert_eq!(resp.root_nodes[0].code, "builtin.content_tags");
@@ -96,7 +96,7 @@ fn test_taxonomy_tree_omw_verb_flattening_ac2() {
     );
 
     let resp =
-        query_taxonomy_tree_fast(&pack_conn, "zh-CN", None, &master_conn, true, None, None)
+        query_taxonomy_tree_fast(&pack_conn, "zh-CN", None, &master_conn, true, None, None, true)
             .unwrap();
     assert_eq!(resp.root_nodes.len(), 1);
     assert_eq!(resp.root_nodes[0].code, "builtin.content_tags");
@@ -156,7 +156,7 @@ fn test_taxonomy_tree_noun_hierarchy_preservation_ac3() {
     );
 
     let resp =
-        query_taxonomy_tree_fast(&pack_conn, "zh-CN", None, &master_conn, true, None, None)
+        query_taxonomy_tree_fast(&pack_conn, "zh-CN", None, &master_conn, true, None, None, true)
             .unwrap();
     assert_eq!(resp.root_nodes.len(), 1);
     assert_eq!(resp.root_nodes[0].code, "builtin.content_tags");
@@ -221,7 +221,7 @@ fn test_taxonomy_tree_hownet_skeleton_noun_action_flattening_ac4() {
     );
 
     let resp =
-        query_taxonomy_tree_fast(&pack_conn, "zh-CN", None, &master_conn, true, None, None)
+        query_taxonomy_tree_fast(&pack_conn, "zh-CN", None, &master_conn, true, None, None, true)
             .unwrap();
     assert_eq!(resp.root_nodes[0].code, "builtin.content_tags");
     let root = &resp.root_nodes[0].children[0];
@@ -265,7 +265,7 @@ fn test_taxonomy_tree_verb_direct_file_preservation_ac5() {
     );
 
     let resp =
-        query_taxonomy_tree_fast(&pack_conn, "zh-CN", None, &master_conn, true, None, None)
+        query_taxonomy_tree_fast(&pack_conn, "zh-CN", None, &master_conn, true, None, None, true)
             .unwrap();
     assert_eq!(resp.root_nodes[0].code, "builtin.content_tags");
     let root = &resp.root_nodes[0].children[0];
@@ -312,7 +312,7 @@ fn test_taxonomy_tree_multi_branch_collision_file_count_axiom_ac6() {
     );
 
     let resp =
-        query_taxonomy_tree_fast(&pack_conn, "zh-CN", None, &master_conn, true, None, None)
+        query_taxonomy_tree_fast(&pack_conn, "zh-CN", None, &master_conn, true, None, None, true)
             .unwrap();
     assert_eq!(resp.root_nodes[0].code, "builtin.content_tags");
     let root = &resp.root_nodes[0].children[0];
@@ -358,7 +358,7 @@ fn test_taxonomy_tree_shell_noun_bypass_ac7() {
     );
 
     let resp =
-        query_taxonomy_tree_fast(&pack_conn, "zh-CN", None, &master_conn, true, None, None)
+        query_taxonomy_tree_fast(&pack_conn, "zh-CN", None, &master_conn, true, None, None, true)
             .unwrap();
     assert_eq!(resp.root_nodes.len(), 1);
     assert_eq!(resp.root_nodes[0].code, "builtin.content_tags");
@@ -403,7 +403,7 @@ fn test_taxonomy_tree_function_word_rejection_ac8() {
     );
 
     let resp =
-        query_taxonomy_tree_fast(&pack_conn, "zh-CN", None, &master_conn, true, None, None)
+        query_taxonomy_tree_fast(&pack_conn, "zh-CN", None, &master_conn, true, None, None, true)
             .unwrap();
     assert_eq!(resp.root_nodes.len(), 0);
 }
@@ -442,7 +442,7 @@ fn test_taxonomy_tree_noun_tops_bypass_ac9() {
     );
 
     let resp =
-        query_taxonomy_tree_fast(&pack_conn, "zh-CN", None, &master_conn, true, None, None)
+        query_taxonomy_tree_fast(&pack_conn, "zh-CN", None, &master_conn, true, None, None, true)
             .unwrap();
     assert_eq!(resp.root_nodes.len(), 1);
     assert_eq!(resp.root_nodes[0].code, "builtin.content_tags");
@@ -501,7 +501,7 @@ fn test_taxonomy_tree_parent_child_duplicate_name_folding_ac10() {
     );
 
     let resp =
-        query_taxonomy_tree_fast(&pack_conn, "zh-CN", None, &master_conn, true, None, None)
+        query_taxonomy_tree_fast(&pack_conn, "zh-CN", None, &master_conn, true, None, None, true)
             .unwrap();
     assert_eq!(resp.root_nodes.len(), 1);
     let content_tags = &resp.root_nodes[0];
@@ -570,7 +570,7 @@ fn test_taxonomy_tree_single_novel_deduplication_and_loop_prevention() {
     );
 
     let resp =
-        query_taxonomy_tree_fast(&pack_conn, "zh-CN", None, &master_conn, true, None, None)
+        query_taxonomy_tree_fast(&pack_conn, "zh-CN", None, &master_conn, true, None, None, true)
             .unwrap();
 
     fn collect_novel_nodes<'a>(node: &'a TaxonomyNode, acc: &mut Vec<&'a TaxonomyNode>) {
@@ -635,7 +635,9 @@ fn test_content_tags_single_child_collapse_and_default_mode_safety() {
                 file_fingerprint TEXT NOT NULL UNIQUE,
                 path TEXT NOT NULL,
                 workspace_id INTEGER NOT NULL DEFAULT 1,
-                status INTEGER NOT NULL DEFAULT 1
+                status INTEGER NOT NULL DEFAULT 1,
+                is_analyzed INTEGER NOT NULL DEFAULT 1,
+                is_ignored INTEGER NOT NULL DEFAULT 0
             );
             -- 模型 B：files.id / tag_paths / ftr(path_id, WITHOUT ROWID) / file_tags_private
             CREATE TABLE files (
@@ -684,6 +686,7 @@ fn test_content_tags_single_child_collapse_and_default_mode_safety() {
         false,
         Some(1),
         None,
+        true,
     )
     .expect("query_taxonomy_tree_fast failed");
 
@@ -728,6 +731,7 @@ fn test_content_tags_single_child_collapse_and_default_mode_safety() {
         false,
         Some(1),
         None,
+        true,
     )
     .expect("query_taxonomy_tree_fast 2nd failed");
 
@@ -812,7 +816,7 @@ fn test_taxonomy_tree_missing_locale_falls_back_to_en_us_no_raw_code() {
         )
         .unwrap();
 
-    let resp = query_taxonomy_tree_fast(&pack_conn, "zh-CN", None, &master_conn, false, Some(1), None)
+    let resp = query_taxonomy_tree_fast(&pack_conn, "zh-CN", None, &master_conn, false, Some(1), None, true)
         .expect("query_taxonomy_tree_fast failed");
 
     let root = resp

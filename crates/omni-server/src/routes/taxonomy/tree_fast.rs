@@ -13,6 +13,7 @@ pub fn query_taxonomy_tree_fast(
     include_files: bool,
     workspace_id: Option<i64>,
     directory_prefix: Option<&str>,
+    show_missing: bool,
 ) -> anyhow::Result<TaxonomyTreeResponse> {
     let t_start = std::time::Instant::now();
     let lang = locale.split('-').next().unwrap_or("zh");
@@ -39,7 +40,11 @@ pub fn query_taxonomy_tree_fast(
     let mut params: Vec<rusqlite::types::Value> = Vec::new();
 
     if has_wf {
-        where_clauses.push("wf.status = 1".to_string());
+        // 双轨口径统一（Spec §2.1）：恒定过滤已分析且未忽略文件，仅 !show_missing 时追加 status = 1
+        where_clauses.push("wf.is_analyzed = 1 AND wf.is_ignored = 0".to_string());
+        if !show_missing {
+            where_clauses.push("wf.status = 1".to_string());
+        }
     }
 
     if let Some(ws_id) = workspace_id {
@@ -67,7 +72,8 @@ pub fn query_taxonomy_tree_fast(
                 .replace('_', "|_");
             let prefix_pattern = format!("{}%", escaped_prefix);
 
-            where_clauses.push("(wf.path = ? OR wf.path LIKE ? ESCAPE '|')".to_string());
+            where_clauses
+                .push("(wf.path = ? COLLATE NOCASE OR wf.path LIKE ? ESCAPE '|')".to_string());
             params.push(rusqlite::types::Value::Text(base.to_string()));
             params.push(rusqlite::types::Value::Text(prefix_pattern));
         }
@@ -89,62 +95,109 @@ pub fn query_taxonomy_tree_fast(
         anyhow::bail!("[TaxonomyTreeFast] 主库缺少 workspace_files 与 files 表（模型 B 必需）");
     }
 
-    // 统一列序：path_id, code_path, 文件级 id, file_fingerprint。
+    // include_files == false 时不查 file_fingerprint 列，改为 WHERE 过滤空指纹保持语义等价（覆盖 has_wf 与 !has_wf）
+    if !include_files {
+        where_clauses.push("ftr.file_fingerprint != ''".to_string());
+    }
+
+    // 统一列序：include_files=true 时 (path_id, code_path, 文件级 id, file_fingerprint)；
+    // include_files=false 时仅查 (path_id, code_path, 文件级 id)，彻底消除逐行指纹字符串分配。
     // 仅对唯一 path_id 建 Trie，故不再逐行取 tag_code（由 code_path 末段即 leaf_code 推导）。
-    let select_sql = if has_wf && !where_clauses.is_empty() {
+    let select_cols = if include_files {
+        if has_wf {
+            "ftr.path_id, tp.code_path, wf.id, ftr.file_fingerprint"
+        } else {
+            "ftr.path_id, tp.code_path, f.id, ftr.file_fingerprint"
+        }
+    } else if has_wf {
+        "ftr.path_id, tp.code_path, wf.id"
+    } else {
+        "ftr.path_id, tp.code_path, f.id"
+    };
+    let from_join = if has_wf {
+        "FROM file_tag_relations ftr \
+         JOIN tag_paths tp ON tp.path_id = ftr.path_id \
+         JOIN workspace_files wf ON wf.file_fingerprint = ftr.file_fingerprint"
+    } else {
+        "FROM file_tag_relations ftr \
+         JOIN tag_paths tp ON tp.path_id = ftr.path_id \
+         JOIN files f ON f.file_fingerprint = ftr.file_fingerprint"
+    };
+    let select_sql = if !where_clauses.is_empty() {
         format!(
-            "SELECT ftr.path_id, tp.code_path, wf.id, ftr.file_fingerprint \
-             FROM file_tag_relations ftr \
-             JOIN tag_paths tp ON tp.path_id = ftr.path_id \
-             JOIN workspace_files wf ON wf.file_fingerprint = ftr.file_fingerprint \
-             WHERE {}",
+            "SELECT {} {} WHERE {}",
+            select_cols,
+            from_join,
             where_clauses.join(" AND ")
         )
-    } else if has_wf {
-        format!(
-            "SELECT ftr.path_id, tp.code_path, wf.id, ftr.file_fingerprint \
-             FROM file_tag_relations ftr \
-             JOIN tag_paths tp ON tp.path_id = ftr.path_id \
-             JOIN workspace_files wf ON wf.file_fingerprint = ftr.file_fingerprint"
-        )
     } else {
-        format!(
-            "SELECT ftr.path_id, tp.code_path, f.id, ftr.file_fingerprint \
-             FROM file_tag_relations ftr \
-             JOIN tag_paths tp ON tp.path_id = ftr.path_id \
-             JOIN files f ON f.file_fingerprint = ftr.file_fingerprint"
-        )
+        format!("SELECT {} {}", select_cols, from_join)
     };
 
-    let mut stmt = master_conn.prepare(&select_sql)?;
-    let param_refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| p as &dyn rusqlite::ToSql).collect();
-    let rows = stmt.query_map(param_refs.as_slice(), |row| {
-        let path_id: i64 = row.get(0)?;
-        let code_path: String = row.get(1)?;
-        let raw_id: i64 = row.get(2)?;
-        let fp: String = row.get(3)?;
-        Ok((path_id, code_path, raw_id, fp))
-    })?;
-
     // 2.1 按唯一 path_id 预聚合（模型 B 核心提速）：几十万关系行先压缩为数千个唯一 path_id，
-    // 每行的文件级 id 并入对应 RoaringBitmap，file_fingerprint 单独保序收集（供 include_files 输出）。
+    // 每行的文件级 id 并入对应 RoaringBitmap；仅 include_files == true 时收集 file_fingerprint。
     let mut path_agg: HashMap<i64, (String, roaring::RoaringBitmap)> = HashMap::new();
     let mut path_fps: HashMap<i64, HashSet<String>> = HashMap::new();
-    let mut all_path_codes: HashSet<String> = HashSet::new();
-    for r in rows.flatten() {
-        let (path_id, code_path, raw_id, fp) = r;
-        if fp.trim().is_empty() {
-            continue;
-        }
-        let entry = path_agg
-            .entry(path_id)
-            .or_insert_with(|| (code_path.clone(), roaring::RoaringBitmap::new()));
-        if raw_id >= 0 && raw_id <= (u32::MAX as i64) {
-            entry.1.insert(raw_id as u32);
+    {
+        let mut stmt = master_conn.prepare(&select_sql)?;
+        let param_refs: Vec<&dyn rusqlite::ToSql> =
+            params.iter().map(|p| p as &dyn rusqlite::ToSql).collect();
+        if include_files {
+            let rows = stmt.query_map(param_refs.as_slice(), |row| {
+                let path_id: i64 = row.get(0)?;
+                let code_path: String = row.get(1)?;
+                let raw_id: i64 = row.get(2)?;
+                let fp: String = row.get(3)?;
+                Ok((path_id, code_path, raw_id, fp))
+            })?;
+            for r in rows {
+                let (path_id, code_path, raw_id, fp) = r?;
+                if fp.trim().is_empty() {
+                    continue;
+                }
+                let entry = path_agg
+                    .entry(path_id)
+                    .or_insert_with(|| (code_path, roaring::RoaringBitmap::new()));
+                if raw_id >= 0 && raw_id <= (u32::MAX as i64) {
+                    entry.1.insert(raw_id as u32);
+                } else {
+                    tracing::error!(
+                        "[Omni] 检测到非法文件整型 ID（path_id={}）: {}",
+                        path_id,
+                        raw_id
+                    );
+                }
+                path_fps.entry(path_id).or_default().insert(fp);
+            }
         } else {
-            tracing::error!("[Omni] 检测到非法文件整型 ID（path_id={}）: {}", path_id, raw_id);
+            // include_files == false：彻底跳过 path_fps 分配，仅聚合 RoaringBitmap
+            let rows = stmt.query_map(param_refs.as_slice(), |row| {
+                let path_id: i64 = row.get(0)?;
+                let code_path: String = row.get(1)?;
+                let raw_id: i64 = row.get(2)?;
+                Ok((path_id, code_path, raw_id))
+            })?;
+            for r in rows {
+                let (path_id, code_path, raw_id) = r?;
+                let entry = path_agg
+                    .entry(path_id)
+                    .or_insert_with(|| (code_path, roaring::RoaringBitmap::new()));
+                if raw_id >= 0 && raw_id <= (u32::MAX as i64) {
+                    entry.1.insert(raw_id as u32);
+                } else {
+                    tracing::error!(
+                        "[Omni] 检测到非法文件整型 ID（path_id={}）: {}",
+                        path_id,
+                        raw_id
+                    );
+                }
+            }
         }
-        path_fps.entry(path_id).or_default().insert(fp);
+    }
+
+    // 按唯一 path_id 去重后再提取路径段编码，避免在数十万关系行循环内重复 split('/') 与插表
+    let mut all_path_codes: HashSet<String> = HashSet::new();
+    for (code_path, _) in path_agg.values() {
         for seg in code_path.split('/').filter(|s| !s.is_empty()) {
             all_path_codes.insert(seg.to_string());
         }
@@ -270,7 +323,7 @@ pub fn query_taxonomy_tree_fast(
     let mut agg_entries: Vec<_> = path_agg.iter().collect();
     agg_entries.sort_by_key(|(path_id, _)| **path_id);
     for (path_id, (raw_code_path, bitmap)) in agg_entries {
-        let fps = path_fps.get(path_id);
+        let fps = if include_files { path_fps.get(path_id) } else { None };
         // code_path 末段即 leaf_code（模型 B tag_paths.leaf_code 锚点），无需逐行读 ftr.tag_code
         let tag_code = raw_code_path.rsplit('/').next().unwrap_or("").to_string();
         if tag_code.trim().is_empty() {

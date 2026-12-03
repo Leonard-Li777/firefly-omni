@@ -2,13 +2,16 @@ use axum::{
     extract::{Query, State},
     Json,
 };
+use std::sync::atomic::Ordering;
 use crate::AppState;
 use super::types::*;
+use super::pool::{normalize_db_path_key, normalize_dir_prefix_key, TaxonomyTreeCacheKey};
+use super::tree_fast::query_taxonomy_tree_fast;
 use super::tree_query::*;
 use super::alias_query::*;
 use super::inspect::*;
 
-/// 获取分类树：GET /api/v1/taxonomy/tree?locale={locale}&root={root}
+/// 获取分类树：GET /api/v1/taxonomy/tree?locale={locale}&root={root}&showMissing={bool}
 pub async fn taxonomy_tree_handler(
     State(state): State<AppState>,
     Query(query): Query<TaxonomyTreeQuery>,
@@ -19,12 +22,58 @@ pub async fn taxonomy_tree_handler(
     let include_files = query.include_files.unwrap_or(false);
     let workspace_id = query.workspace_id;
     let directory_prefix = query.directory_prefix;
+    let show_missing = query.show_missing.unwrap_or(true);
 
     let locale_for_err = locale.clone();
     let res = tokio::task::spawn_blocking(move || {
         let master_db_path = explicit_db_path.or_else(|| {
             state.master_db_path.lock().ok().and_then(|opt| opt.clone())
         });
+
+        // 优先走 Windows 安全只读连接池 + 防 ABA LRU 缓存（Spec §2.1 & §3.3）
+        if let Some(ref path) = master_db_path {
+            if path.exists() {
+                let norm_master_db_path = normalize_db_path_key(path);
+                let norm_dir_prefix = normalize_dir_prefix_key(directory_prefix.as_deref());
+                let policy_revision = state.policy_revision.load(Ordering::SeqCst);
+
+                return state.taxonomy_read_pool.with_readonly_conn(
+                    path,
+                    |master_conn, conn_epoch, master_data_version| {
+                        let cache_key = TaxonomyTreeCacheKey {
+                            norm_master_db_path: norm_master_db_path.clone(),
+                            conn_epoch,
+                            master_data_version,
+                            policy_revision,
+                            locale: locale.clone(),
+                            root_filter: root_filter.clone(),
+                            workspace_id,
+                            norm_dir_prefix: norm_dir_prefix.clone(),
+                            include_files,
+                            show_missing,
+                        };
+                        if let Some(cached) = state.taxonomy_tree_cache.get(&cache_key) {
+                            return Ok(cached);
+                        }
+                        let resp = state.omw.with_conn(|pack_conn| {
+                            query_taxonomy_tree_fast(
+                                pack_conn,
+                                &locale,
+                                root_filter.as_deref(),
+                                master_conn,
+                                include_files,
+                                workspace_id,
+                                directory_prefix.as_deref(),
+                                show_missing,
+                            )
+                        })?;
+                        state.taxonomy_tree_cache.insert(cache_key, resp.clone());
+                        Ok(resp)
+                    },
+                );
+            }
+        }
+
         state.omw.with_conn(|conn| {
             query_taxonomy_tree(
                 conn,
@@ -34,6 +83,7 @@ pub async fn taxonomy_tree_handler(
                 include_files,
                 workspace_id,
                 directory_prefix.as_deref(),
+                show_missing,
             )
         })
     })
@@ -58,6 +108,28 @@ pub async fn taxonomy_tree_handler(
             })
         }
     }
+}
+
+/// 主动释放并 Drop 主库只读连接：POST /api/v1/taxonomy/release-db
+pub async fn taxonomy_release_db_handler(
+    State(state): State<AppState>,
+    payload: Option<Json<ReleaseDbRequest>>,
+) -> Json<ReleaseDbResponse> {
+    let target_path = payload
+        .and_then(|Json(req)| req.db_path)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from);
+    let released = state.taxonomy_read_pool.release(target_path.as_deref());
+    tracing::info!(
+        "[taxonomy_release_db_handler] 已主动释放主库只读连接: target={:?}, released={}",
+        target_path,
+        released
+    );
+    Json(ReleaseDbResponse {
+        success: true,
+        released,
+    })
 }
 
 /// 获取多语言别名字典：GET /api/v1/taxonomy/aliases?locale={locale}&source={source}&codes={codes}

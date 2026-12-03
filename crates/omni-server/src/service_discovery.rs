@@ -422,6 +422,9 @@ mod tests {
             dimension_policies: Arc::new(std::sync::RwLock::new(
                 omni_core::get_default_dimension_policies(),
             )),
+            policy_revision: Arc::new(AtomicU64::new(1)),
+            taxonomy_read_pool: Arc::new(crate::routes::taxonomy::TaxonomyReadPool::new()),
+            taxonomy_tree_cache: Arc::new(crate::routes::taxonomy::TaxonomyTreeCache::default()),
             sherpa: Arc::new(crate::SherpaManager::new()),
             moss: Arc::new(crate::MossTtsManager::new_deferred()),
             m5: Arc::new(crate::M5TtsManager::new_deferred()),
