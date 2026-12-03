@@ -6171,6 +6171,9 @@ pub struct SearchClusterRequest {
     /// Phase 2：命名策略（"keyword_consensus" | "ontology_medoid"）
     #[serde(default)]
     pub naming_strategy: Option<String>,
+    /// V3 §5.2：半监督 Must-Link / Cannot-Link 约束对
+    #[serde(default)]
+    pub constraints: Option<omni_pro::search::ClusterConstraints>,
 }
 
 fn default_allow_single_fallback_cluster() -> bool {
@@ -6521,6 +6524,7 @@ async fn search_cluster_handler(
             allow_single_fallback_cluster: req.allow_single_fallback_cluster,
             enable_mean_centering: req.enable_mean_centering,
             naming_strategy: req.naming_strategy.clone(),
+            constraints: req.constraints.clone(),
         };
 
         // V3 §3.1 快路径：调用方携带 cacheKey 且省略 documents 时，直接从 4-slot LRU 缓存 O(N) 重切分
