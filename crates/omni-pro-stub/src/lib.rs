@@ -887,6 +887,12 @@ pub mod vision {
         })
     }
 
+    pub fn set_initial_snapshot_warming(_warming: bool) {}
+
+    pub fn is_initial_snapshot_warming() -> bool {
+        false
+    }
+
     pub const CLIP_TEXT_DIM: usize = 512;
     pub const CLIP_TEXT_OUTPUT_UNSUPPORTED: &str = "unsupported_text_output";
 

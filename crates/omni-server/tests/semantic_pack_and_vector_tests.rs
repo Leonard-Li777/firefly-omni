@@ -447,6 +447,52 @@ fn test_taxonomy_aliases_display_cascade_fallback_to_en_us() {
     assert_eq!(en.canonical_names.get("omw.02084071.n").unwrap(), "bill");
 }
 
+#[test]
+fn test_query_tag_alias_rows_codes_fallback_to_en_us_and_concept_ssot() {
+    let conn = Connection::open_in_memory().expect("创建内存库失败");
+    conn.execute_batch(
+        "CREATE TABLE tag_aliases_zh_CN (
+            tag_code TEXT NOT NULL, lemma TEXT NOT NULL, is_canonical INTEGER NOT NULL DEFAULT 0,
+            n INTEGER NOT NULL DEFAULT 1, count INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (tag_code, lemma)
+        ) WITHOUT ROWID;
+        CREATE TABLE tag_aliases_en_US (
+            tag_code TEXT NOT NULL, lemma TEXT NOT NULL, is_canonical INTEGER NOT NULL DEFAULT 0,
+            n INTEGER NOT NULL DEFAULT 1, count INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (tag_code, lemma)
+        ) WITHOUT ROWID;
+        INSERT INTO tag_aliases_zh_CN (tag_code, lemma, is_canonical, count) VALUES
+            ('builtin.invoice', '发票', 1, 10);
+        INSERT INTO tag_aliases_en_US (tag_code, lemma, is_canonical, count) VALUES
+            ('builtin.invoice', 'Invoice', 1, 10),
+            ('omw.03085219.n', 'computer monitor', 1, 8);",
+    )
+    .expect("初始化别名夹具失败");
+
+    let rows = query_tag_alias_rows(
+        &conn,
+        "zh-CN",
+        None,
+        Some("builtin.invoice,omw.03085219.n,builtin.financial_archives,omw.99999999.n"),
+        None,
+    )
+    .expect("codes 别名查询失败");
+
+    // 1. zh-CN 已有词形仍优先 zh-CN
+    assert!(rows.iter().any(|r| r.tag_code == "builtin.invoice" && r.lemma == "发票"));
+    assert!(!rows.iter().any(|r| r.tag_code == "builtin.invoice" && r.lemma == "Invoice"));
+    // 2. zh-CN 缺失的 OMW 概念回退 en-US
+    assert!(rows
+        .iter()
+        .any(|r| r.tag_code == "omw.03085219.n" && r.lemma == "computer monitor" && r.is_canonical == 1));
+    // 3. 语义包漏录但已收录于 Concept SSOT 的概念（builtin.financial_archives）返回规范中文名
+    assert!(rows
+        .iter()
+        .any(|r| r.tag_code == "builtin.financial_archives" && r.lemma == "财务档案" && r.is_canonical == 1));
+    // 4. 真实未知码仍不返回（绝不幻觉补值）
+    assert!(!rows.iter().any(|r| r.tag_code == "omw.99999999.n"));
+}
+
 #[tokio::test]
 async fn test_http_taxonomy_and_vector_endpoints() {
     let app = setup_test_app_with_pack_and_vector();

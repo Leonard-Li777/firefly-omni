@@ -1628,28 +1628,15 @@ async fn start_server_inner(
         );
     }
 
-    // 量词接线（GH #710 S9）：词库就绪后刷新量词进程缓存，并后台异步装配视觉词表运行期快照
-    // （spawn_blocking：全表 SQL 不阻塞 async runtime worker；视觉快照异步加载绝不阻断纯文本接口）
+    // 量词接线（GH #710 S9）：词库就绪后刷新量词进程缓存，并提前标记视觉快照启动预热态
+    // （避免健康检查在异步装表完成前误判为 ASSET_MISSING；实际装表任务在 AppState 就绪后发起并推送 SSE）
     if omw_connected {
         let omw_bg = omw.clone();
         tokio::task::spawn_blocking(move || refresh_classifier_map(&omw_bg))
             .await
             .unwrap_or_else(|err| tracing::warn!("classifier map refresh join failed: {err}"));
         if is_pro_build {
-            let omw_vis = omw.clone();
-            tokio::spawn(async move {
-                let res = tokio::task::spawn_blocking(move || {
-                    let closure = omw_vis.build_visual_semantic_closure()?;
-                    omni_pro::vision::reload_runtime_snapshot(&closure, false)
-                        .map_err(|e| anyhow::anyhow!("{e}"))
-                })
-                .await;
-                if let Err(err) = res {
-                    tracing::warn!("[OmniServer] 启动视觉词表快照预热 join 异常: {err}");
-                } else if let Ok(Err(err)) = res {
-                    tracing::warn!("[OmniServer] 启动视觉词表快照装配未就绪（后续视觉请求 Fail-Closed）: {err}");
-                }
-            });
+            omni_pro::vision::set_initial_snapshot_warming(true);
         }
     }
 
@@ -1749,6 +1736,64 @@ async fn start_server_inner(
         status_broadcast,
         shutdown_tx,
     };
+
+    // 后台异步装配视觉词表运行期快照（与 POST /api/v1/assets/reload 共用 ASSETS_RELOAD_LOCK 串行互斥，
+    // 防止两者并发时早退出方提前清除预热标记或旧启动快照覆盖新热重载快照）
+    if omw_connected && is_pro_build {
+        let omw_vis = state.omw.clone();
+        let state_vis = state.clone();
+        tokio::spawn(async move {
+            let _single_flight = ASSETS_RELOAD_LOCK.lock().await;
+            if omni_pro::vision::current_runtime_snapshot().is_some() {
+                // assets_reload_handler 已在持锁期间率先完成 force=true 全量装配，绝不用冷启动快照覆盖
+                omni_pro::vision::set_initial_snapshot_warming(false);
+                state_vis.publish_status_event("ok");
+                return;
+            }
+            let res = tokio::task::spawn_blocking(move || {
+                let closure_res = omw_vis.build_visual_semantic_closure();
+                match closure_res {
+                    Ok(closure) => omni_pro::vision::reload_runtime_snapshot(&closure, false)
+                        .map(|_| ())
+                        .map_err(|e| anyhow::anyhow!("{e}")),
+                    Err(e) => {
+                        omni_pro::vision::set_initial_snapshot_warming(false);
+                        Err(e)
+                    }
+                }
+            })
+            .await;
+            omni_pro::vision::set_initial_snapshot_warming(false);
+            if let Err(err) = res {
+                tracing::warn!("[OmniServer] 启动视觉词表快照预热 join 异常: {err}");
+            } else if let Ok(Err(err)) = res {
+                tracing::warn!("[OmniServer] 启动视觉词表快照装配未就绪（后续视觉请求 Fail-Closed）: {err}");
+            }
+            state_vis.publish_status_event("ok");
+        });
+    }
+
+    // 当启动配置为 gemma_unified 时，后台非阻塞预热 EmbeddingGemma 文本塔，
+    // 消除首次 /api/v1/vector/batch-embed-text 触发 174MB 加密塔冷解密导致的调用方 Abort 超时
+    if is_pro_build && state.config.lock().unwrap().embedding_profile == "gemma_unified" {
+        tokio::spawn(async move {
+            let start = std::time::Instant::now();
+            match tokio::task::spawn_blocking(omni_pro::OmniVisionEngine::warmup_gemma_text).await {
+                Ok(Ok(_)) => {
+                    info!(
+                        "EmbeddingGemma 文本塔启动后台预热完成 (耗时 {:.2}s)",
+                        start.elapsed().as_secs_f32()
+                    );
+                }
+                Ok(Err(err)) => {
+                    tracing::debug!("[OmniServer] EmbeddingGemma 文本塔启动后台预热跳过/未就绪: {err}");
+                }
+                Err(err) => {
+                    tracing::warn!("[OmniServer] EmbeddingGemma 文本塔启动预热 join 异常: {err}");
+                }
+            }
+        });
+    }
 
     // 启动即后台预热地理索引：避免首次用户查询承担秒级冷加载成本
     {
@@ -1926,8 +1971,14 @@ async fn update_config(
             let cloned = cfg.clone();
             drop(cfg);
             if profile_changed && omni_pro::is_pro_enabled() {
-                tokio::task::spawn_blocking(|| {
+                let switched_to_gemma = cloned.embedding_profile == "gemma_unified";
+                tokio::task::spawn_blocking(move || {
                     let _ = reload_global_text_vector_table();
+                    if switched_to_gemma {
+                        if let Err(err) = omni_pro::OmniVisionEngine::warmup_gemma_text() {
+                            tracing::debug!("[OmniServer] 切换至 gemma_unified 后文本塔后台预热跳过: {err}");
+                        }
+                    }
                 });
             }
             state.publish_status_event("ok");

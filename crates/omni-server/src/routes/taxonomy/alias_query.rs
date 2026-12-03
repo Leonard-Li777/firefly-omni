@@ -233,39 +233,41 @@ pub fn query_canonical_and_aliases(
     Ok(map)
 }
 
-/// 别名对照端点核心查询：按 locale 语言分表拉取受控标签别名行（可按 source/codes/prefix 过滤）。
-pub fn query_tag_alias_rows(
+/// 判断受控 code 是否匹配 prefix 过滤条件
+fn matches_prefix_filter(code: &str, prefix_filter: Option<&str>) -> bool {
+    let Some(p) = prefix_filter else {
+        return true;
+    };
+    let trimmed = p.trim().trim_end_matches('.').trim_end_matches('%');
+    if trimmed.is_empty() {
+        return true;
+    }
+    code == trimmed || code.starts_with(&format!("{trimmed}."))
+}
+
+/// 按指定语言分表与过滤条件执行单表查询
+fn query_alias_rows_from_table(
     conn: &Connection,
-    locale: &str,
-    source_filter: Option<&str>,
-    codes_filter: Option<&str>,
+    table: &str,
+    codes: &[String],
+    sources: &[String],
     prefix_filter: Option<&str>,
 ) -> anyhow::Result<Vec<TagAliasRow>> {
-    let target_table = omni_pro::resolve_tag_aliases_table(locale);
-    if !table_exists(conn, target_table) {
-        return Ok(Vec::new());
-    }
-
     let base_columns = "tag_code, lemma, is_canonical, n, count";
     let mut where_parts: Vec<String> = Vec::new();
     let mut params: Vec<String> = Vec::new();
 
-    let codes = parse_csv_param(codes_filter);
     if !codes.is_empty() {
-        // codes 精确匹配：未命中 code 不出行
         let placeholders = vec!["?"; codes.len()].join(",");
         where_parts.push(format!("tag_code IN ({placeholders})"));
-        params.extend(codes);
-    } else {
-        let sources = parse_csv_param(source_filter);
-        if !sources.is_empty() {
-            // source 初值镜像：仅返回 file_tags.source 命中的受控 code 行（生成语义包治理字段）
-            let placeholders = vec!["?"; sources.len()].join(",");
-            where_parts.push(format!(
-                "tag_code IN (SELECT code FROM file_tags WHERE source IN ({placeholders}))"
-            ));
-            params.extend(sources);
-        }
+        params.extend(codes.iter().cloned());
+    } else if !sources.is_empty() {
+        // source 初值镜像：仅返回 file_tags.source 命中的受控 code 行（生成语义包治理字段）
+        let placeholders = vec!["?"; sources.len()].join(",");
+        where_parts.push(format!(
+            "tag_code IN (SELECT code FROM file_tags WHERE source IN ({placeholders}))"
+        ));
+        params.extend(sources.iter().cloned());
     }
 
     if let Some(p) = prefix_filter {
@@ -273,17 +275,17 @@ pub fn query_tag_alias_rows(
         if !trimmed.is_empty() {
             where_parts.push("(tag_code = ? OR tag_code LIKE ?)".to_string());
             params.push(trimmed.to_string());
-            params.push(format!("{}.%", trimmed));
+            params.push(format!("{trimmed}.%"));
         }
     }
 
     let sql = if where_parts.is_empty() {
         format!(
-            "SELECT {base_columns} FROM {target_table} ORDER BY tag_code, is_canonical DESC, count DESC, lemma ASC"
+            "SELECT {base_columns} FROM {table} ORDER BY tag_code, is_canonical DESC, count DESC, lemma ASC"
         )
     } else {
         format!(
-            "SELECT {base_columns} FROM {target_table} WHERE {} ORDER BY is_canonical DESC, count DESC, lemma ASC",
+            "SELECT {base_columns} FROM {table} WHERE {} ORDER BY tag_code, is_canonical DESC, count DESC, lemma ASC",
             where_parts.join(" AND ")
         )
     };
@@ -294,14 +296,114 @@ pub fn query_tag_alias_rows(
 
     let mut rows: Vec<TagAliasRow> = Vec::new();
     while let Some(row) = rows_iter.next()? {
-        let tag_code: String = row.get(0)?;
         rows.push(TagAliasRow {
-            tag_code,
+            tag_code: row.get(0)?,
             lemma: row.get(1)?,
             is_canonical: row.get(2)?,
             n: row.get(3)?,
             count: row.get(4)?,
         });
     }
+    Ok(rows)
+}
+
+/// 别名对照端点核心查询：按 locale 语言分表拉取受控标签别名行（可按 source/codes/prefix 过滤）。
+///
+/// 显式 `codes` 查询在目标语言表缺码时，与 `query_taxonomy_aliases` 保持同源展示级联：
+/// ① 回退 `tag_aliases_en_US`（保证缺中文词形的 OMW 概念不暴露 code slug）；
+/// ② 仍缺失则回退 AOT `omni_core::concepts::Concept::from_code` 单一事实源（如 `builtin.financial_archives`）。
+pub fn query_tag_alias_rows(
+    conn: &Connection,
+    locale: &str,
+    source_filter: Option<&str>,
+    codes_filter: Option<&str>,
+    prefix_filter: Option<&str>,
+) -> anyhow::Result<Vec<TagAliasRow>> {
+    let target_table = omni_pro::resolve_tag_aliases_table(locale);
+    let codes = parse_csv_param(codes_filter);
+    let sources = parse_csv_param(source_filter);
+
+    let mut rows: Vec<TagAliasRow> = if table_exists(conn, target_table) {
+        query_alias_rows_from_table(conn, target_table, &codes, &sources, prefix_filter)?
+    } else if codes.is_empty() {
+        return Ok(Vec::new());
+    } else {
+        Vec::new()
+    };
+
+    if codes.is_empty() {
+        return Ok(rows);
+    }
+
+    let mut canonical_codes: std::collections::HashSet<String> = rows
+        .iter()
+        .filter(|r| r.is_canonical == 1)
+        .map(|r| r.tag_code.clone())
+        .collect();
+    let mut missing_codes: Vec<String> = Vec::new();
+    for code in &codes {
+        if !canonical_codes.contains(code) && !missing_codes.contains(code) {
+            missing_codes.push(code.clone());
+        }
+    }
+
+    // 1. 展示级联：目标语言分表缺失（或仅含非 canonical 行）时回退 en-US（保持与 query_taxonomy_aliases 同源契约）
+    const EN_TABLE: &str = "tag_aliases_en_US";
+    if !missing_codes.is_empty() && target_table != EN_TABLE && table_exists(conn, EN_TABLE) {
+        let en_rows =
+            query_alias_rows_from_table(conn, EN_TABLE, &missing_codes, &[], prefix_filter)?;
+        // 确保每个从 en-US 回退的概念至少有一条 is_canonical=1 供桌面端 canonical 索引落库
+        let mut en_canonical_seen: std::collections::HashSet<String> = en_rows
+            .iter()
+            .filter(|r| r.is_canonical == 1)
+            .map(|r| r.tag_code.clone())
+            .collect();
+        for mut row in en_rows {
+            if !en_canonical_seen.contains(&row.tag_code) {
+                row.is_canonical = 1;
+                en_canonical_seen.insert(row.tag_code.clone());
+            }
+            canonical_codes.insert(row.tag_code.clone());
+            rows.push(row);
+        }
+        missing_codes.retain(|c| !canonical_codes.contains(c));
+    }
+
+    // 2. AOT Concept SSOT 回退：覆盖已登记于 Concept 枚举但语义包漏录的受控概念（如 builtin.financial_archives）
+    if !missing_codes.is_empty() {
+        let lc = locale.to_ascii_lowercase();
+        let is_zh = lc.starts_with("zh") || lc.starts_with("cmn");
+        for code in &missing_codes {
+            if !matches_prefix_filter(code, prefix_filter) {
+                continue;
+            }
+            if let Some(concept) = omni_core::concepts::Concept::from_code(code) {
+                let lemma = if is_zh {
+                    concept.zh_name()
+                } else {
+                    concept.en_name()
+                };
+                if !lemma.is_empty() {
+                    canonical_codes.insert(code.clone());
+                    rows.push(TagAliasRow {
+                        tag_code: code.clone(),
+                        lemma: lemma.to_string(),
+                        is_canonical: 1,
+                        n: 1,
+                        count: 100,
+                    });
+                }
+            }
+        }
+    }
+
+    // 3. 若目标语言分表自身有词条但全部 is_canonical=0 且上述回退均未产出 canonical，则将首行提升为 canonical
+    for row in &mut rows {
+        if !canonical_codes.contains(&row.tag_code) {
+            row.is_canonical = 1;
+            canonical_codes.insert(row.tag_code.clone());
+        }
+    }
+
     Ok(rows)
 }
