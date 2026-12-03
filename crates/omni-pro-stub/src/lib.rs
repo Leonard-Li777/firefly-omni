@@ -2555,6 +2555,9 @@ pub mod vector_engine {
         pub fn get_vector_entry(&self, _fingerprint: &str, _dim: usize) -> Option<(Vec<f32>, u8)> {
             None
         }
+        pub fn get_vector_encoder_id(&self, _fingerprint: &str, _dim: usize) -> Option<u8> {
+            None
+        }
         pub fn delete(&self, _fingerprints: &[String]) -> anyhow::Result<usize> {
             Ok(0)
         }

@@ -106,10 +106,17 @@ pub struct VectorGetRequest {
     pub file_fingerprints: Vec<String>,
     #[serde(default = "default_get_dim")]
     pub dim: usize,
+    /// 是否返回反量化浮点向量（默认 true）；为 false 时仅返回存在性与 encoderId，跳过 INT8 反量化与 JSON 浮点数组序列化
+    #[serde(default = "default_true", alias = "include_vectors")]
+    pub include_vectors: bool,
 }
 
 fn default_get_dim() -> usize {
     384
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// 单个反量化读取项
@@ -117,6 +124,7 @@ fn default_get_dim() -> usize {
 #[serde(rename_all = "camelCase")]
 pub struct VectorGetItem {
     pub file_fingerprint: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vector: Vec<f32>,
     /// 该向量落盘时携带的编码器身份（zvec v3 encoder_id），供 desktop 探活/白名单判定
     pub encoder_id: u8,
@@ -186,15 +194,24 @@ pub async fn vector_get_handler(
     let vector_engine = state.vector.clone();
     let dim = req.dim;
     let fps = req.file_fingerprints;
+    let include_vectors = req.include_vectors;
 
     let result = tokio::task::spawn_blocking(move || {
         let mut items = Vec::with_capacity(fps.len());
         for fp in fps {
             // 不做白名单过滤：encoderId 原样透出，由 desktop 按当前档位判定（探活/白名单）
-            if let Some((vec, enc)) = vector_engine.get_vector_entry(&fp, dim) {
+            if include_vectors {
+                if let Some((vec, enc)) = vector_engine.get_vector_entry(&fp, dim) {
+                    items.push(VectorGetItem {
+                        file_fingerprint: fp,
+                        vector: vec,
+                        encoder_id: enc,
+                    });
+                }
+            } else if let Some(enc) = vector_engine.get_vector_encoder_id(&fp, dim) {
                 items.push(VectorGetItem {
                     file_fingerprint: fp,
-                    vector: vec,
+                    vector: Vec::new(),
                     encoder_id: enc,
                 });
             }
@@ -1495,5 +1512,68 @@ mod tests {
 
         let ws99 = load_workspace_fingerprints(Some(tmp.path()), 99).expect("查询空工作区失败");
         assert!(ws99.is_empty());
+    }
+
+    #[test]
+    fn vector_get_include_vectors_false_skips_payload_and_preserves_encoder_id() {
+        // 1. 校验 camelCase 与 snake_case 两种入参别名及默认 true
+        let req_default: VectorGetRequest =
+            serde_json::from_str(r#"{"fileFingerprints":["fp_a"],"dim":512}"#).unwrap();
+        assert!(req_default.include_vectors);
+
+        let req_camel: VectorGetRequest = serde_json::from_str(
+            r#"{"fileFingerprints":["fp_a"],"dim":512,"includeVectors":false}"#,
+        )
+        .unwrap();
+        assert!(!req_camel.include_vectors);
+
+        let req_snake: VectorGetRequest = serde_json::from_str(
+            r#"{"file_fingerprints":["fp_a"],"dim":512,"include_vectors":false}"#,
+        )
+        .unwrap();
+        assert!(!req_snake.include_vectors);
+
+        // 2. 校验 VectorGetItem 空向量序列化省略 vector 键且可反序列化为 VectorGetResponse
+        let light_resp = VectorGetResponse {
+            vectors: vec![VectorGetItem {
+                file_fingerprint: "fp_a".to_string(),
+                vector: Vec::new(),
+                encoder_id: 4,
+            }],
+            count: 1,
+            error: None,
+        };
+        let json_str = serde_json::to_string(&light_resp).unwrap();
+        assert!(
+            !json_str.contains("\"vector\""),
+            "includeVectors=false 响应不得包含 vector 浮点数组字段: {json_str}"
+        );
+        let decoded: VectorGetResponse = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(decoded.count, 1);
+        assert_eq!(decoded.vectors[0].file_fingerprint, "fp_a");
+        assert_eq!(decoded.vectors[0].encoder_id, 4);
+        assert!(decoded.vectors[0].vector.is_empty());
+
+        // 3. 校验底层 VectorEngine 轻量查询与完整反量化查询返回一致的 encoder_id
+        let engine = omni_pro::VectorEngine::in_memory();
+        let mut raw_vec = vec![0.0f32; 512];
+        raw_vec[0] = 1.0;
+        engine
+            .batch_upsert(&[omni_pro::vector_engine::VectorUpsertItem {
+                file_fingerprint: "fp_wave2_probe".to_string(),
+                vector: raw_vec,
+                encoder_id: 4,
+            }])
+            .expect("batch_upsert 失败");
+
+        let full = engine
+            .get_vector_entry("fp_wave2_probe", 512)
+            .expect("full 查询应命中");
+        let light_enc = engine
+            .get_vector_encoder_id("fp_wave2_probe", 512)
+            .expect("light 查询应命中");
+        assert_eq!(light_enc, full.1);
+        assert_eq!(light_enc, 4);
+        assert_eq!(engine.get_vector_encoder_id("fp_missing", 512), None);
     }
 }
