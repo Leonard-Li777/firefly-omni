@@ -6541,7 +6541,7 @@ fn enrich_clusters_with_l1_l2_naming(
                     if let Ok(mapped) = omw_query::mapping(conn, kw) {
                         let mut seen_for_member = std::collections::HashSet::new();
                         for item in mapped.into_iter().take(3) {
-                            let code = item.synset_id.trim().to_string();
+                            let code = item.tag_code.trim().to_string();
                             if code.is_empty() || !seen_for_member.insert(code.clone()) {
                                 continue;
                             }
