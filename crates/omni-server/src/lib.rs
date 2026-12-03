@@ -1737,6 +1737,33 @@ async fn start_server_inner(
         shutdown_tx,
     };
 
+    // Spec §2.1：后台定时回收空闲超时（45s）的主库只读 SQLite 连接，
+    // 确保持久无新请求时 Windows 文件句柄仍可主动 Drop，避免仅靠下次请求惰性回收。
+    {
+        let pool_for_reaper = state.taxonomy_read_pool.clone();
+        let mut shutdown_rx = state.shutdown_tx.subscribe();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
+            // 跳过首次立即触发的 tick
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        let evicted = pool_for_reaper.evict_expired();
+                        if evicted > 0 {
+                            tracing::debug!("[TaxonomyReadPool] 后台定时回收空闲只读连接: {} 条", evicted);
+                        }
+                    }
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     // 后台异步装配视觉词表运行期快照（与 POST /api/v1/assets/reload 共用 ASSETS_RELOAD_LOCK 串行互斥，
     // 防止两者并发时早退出方提前清除预热标记或旧启动快照覆盖新热重载快照）
     if omw_connected && is_pro_build {
