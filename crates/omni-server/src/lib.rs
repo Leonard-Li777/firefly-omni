@@ -2846,13 +2846,25 @@ fn parse_text_entity_entry(e: &serde_json::Value) -> Option<(String, String, f32
     Some((cat, val.to_string(), conf))
 }
 
-/// 精确剥离 `SlotEngine::generate_one_sentence_desc` 合成的前导 `[...]` 槽位头（使用 Rust 标准 regex 捕获组，零 lookahead）
+/// 精确剥离 `SlotEngine::generate_one_sentence_desc` 合成的前导 `[...]` 槽位头（纯字符串零 regex 依赖）
 fn strip_slot_engine_bracket_header(desc: &str) -> String {
-    static SLOT_BRACKET_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re = SLOT_BRACKET_RE.get_or_init(|| {
-        regex::Regex::new(r"^\[[^\]]{1,24}\]\s*((?:主体:|产生时间:|核心要点:))").unwrap()
-    });
-    re.replace(desc.trim(), "$1").into_owned()
+    let trimmed = desc.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some(close_idx) = rest.find(']') {
+            let header = &rest[..close_idx];
+            let header_chars = header.chars().count();
+            if (1..=24).contains(&header_chars) {
+                let after = rest[close_idx + 1..].trim_start();
+                if after.starts_with("主体:")
+                    || after.starts_with("产生时间:")
+                    || after.starts_with("核心要点:")
+                {
+                    return after.to_string();
+                }
+            }
+        }
+    }
+    trimmed.to_string()
 }
 
 /// 组装 Stage 2 高浓度自闭环文档语料（摘要 + 关键词 + 实体 + 全文大纲骨架 + 安全正文头部）
@@ -9081,12 +9093,16 @@ mod document_cpu_stage_tagging_and_cache_tests {
         assert!(!corpus.contains("2026-05-30"), "date 不得进入语料: {}", corpus);
         assert!(!corpus.contains("低置信噪声"), "confidence=0.79 实体必须被拦截: {}", corpus);
 
-        // 用户自拟方括号前缀不得被误剥离
-        let custom_corpus = build_enriched_document_corpus(Some("[机密] 普通摘要"), &[], &[], "", 100);
-        assert!(
-            custom_corpus.contains("[机密] 普通摘要"),
-            "非 SlotEngine 槽位头必须完整保留: {}",
-            custom_corpus
+        // 用户自拟方括号前缀不得被 strip_slot_engine_bracket_header 误剥离
+        assert_eq!(
+            strip_slot_engine_bracket_header("[丰饶星_合同协议] 核心要点: 战役"),
+            "核心要点: 战役",
+            "SlotEngine 合成槽位头必须被精确剥离"
+        );
+        assert_eq!(
+            strip_slot_engine_bracket_header("[机密] 普通摘要"),
+            "[机密] 普通摘要",
+            "非 SlotEngine 槽位头必须完整保留"
         );
 
         // 2. build_structural_signals 精确 0.79 vs 0.80 门槛验证
