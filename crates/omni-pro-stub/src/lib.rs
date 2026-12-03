@@ -2140,14 +2140,31 @@ pub mod search {
         /// 受控文件大类：'application' | 'media' | 'document' | 'other'，用于跨模态互斥门禁
         #[serde(default)]
         pub file_category: Option<String>,
+        /// 视觉/物理属性标签（颜色、画质、水印、纵横比等）
+        #[serde(default)]
+        pub attribute_keywords: Vec<String>,
     }
 
-    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ClusterModality {
+        Image,
+        Audio,
+        Video,
+        Document,
+        Code,
+        Application,
+        Mixed,
+    }
+
+    #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[serde(rename_all = "camelCase")]
     pub struct ClusterGroup {
         pub fingerprints: Vec<String>,
         pub folder_name: String,
         pub path: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub fallback_category: Option<ClusterModality>,
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2195,6 +2212,10 @@ pub mod search {
         pub similarity_step: f32,
         #[serde(default)]
         pub clustering_mode: ClusteringMode,
+        #[serde(default)]
+        pub include_attribute_keywords: bool,
+        #[serde(default)]
+        pub banned_naming_lemmas: Vec<String>,
     }
 
     impl Default for ClusterTreeOptions {
@@ -2208,8 +2229,17 @@ pub mod search {
                 similarity_floor: 0.20,
                 similarity_step: 0.10,
                 clustering_mode: ClusteringMode::default(),
+                include_attribute_keywords: false,
+                banned_naming_lemmas: Vec::new(),
             }
         }
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct ClusterCacheOutcome {
+        pub result: ClusterTreeResult,
+        pub cache_key: Option<String>,
+        pub cache_hit: bool,
     }
 
     pub fn constrained_hac(
@@ -2289,6 +2319,30 @@ pub mod search {
                 clusters: Vec::new(),
                 unclassified_files: Vec::new(),
                 duration_ms: 0,
+            })
+        }
+        pub fn try_cut_cached(
+            &self,
+            _cache_key: &str,
+            _options: ClusterTreeOptions,
+        ) -> anyhow::Result<Option<ClusterCacheOutcome>> {
+            Ok(None)
+        }
+        pub fn cluster_and_cache(
+            &self,
+            _docs: &[ClusterDocument],
+            _prompt_embedding: Option<&[f32]>,
+            _options: ClusterTreeOptions,
+            _cache_key: String,
+        ) -> anyhow::Result<ClusterCacheOutcome> {
+            Ok(ClusterCacheOutcome {
+                result: ClusterTreeResult {
+                    clusters: Vec::new(),
+                    unclassified_files: Vec::new(),
+                    duration_ms: 0,
+                },
+                cache_key: None,
+                cache_hit: false,
             })
         }
     }
