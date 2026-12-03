@@ -114,9 +114,20 @@ impl OmniExtractor {
             } else if is_text_or_code {
                 let t_text_start = std::time::Instant::now();
                 if let Ok(content) = extract_plain_text(p, max_bytes) {
+                    if ext == "csv" || ext == "tsv" {
+                        let delim = if ext == "tsv" { '\t' } else { ',' };
+                        result.metadata["spreadsheet"] = parse_delimited_table_structure(&content, delim);
+                    }
                     result.markdown_content = content;
                 }
                 text_duration_ms = Some(t_text_start.elapsed().as_millis() as u64);
+            }
+        }
+
+        // 4.5 Excel 全工作簿结构保真提取（Ticket 01：脱离 30KB 正文截断，独立提取全工作簿表名、合并大标题与真实表头）
+        if matches!(ext.as_str(), "xlsx" | "xlsm") {
+            if let Ok(wb_meta) = extract_xlsx_workbook_structure(p) {
+                result.metadata["spreadsheet"] = wb_meta;
             }
         }
 
@@ -1359,113 +1370,127 @@ fn extract_docx_with_embedded_image_ocr(path: &Path, max_bytes: usize, config: &
         }
     }
 
-    // 3. 读取 anydoc 的基础 Markdown 成果（以备兜底）
+    // 3. Ticket 01 (<30KB .docx 结构恢复): 优先保留 anydoc::to_markdown 产出的 `#` 标题层级与 GFM 表格，
+    //    并在其上完成嵌入式图片 OCR 占位符原位替换；仅当 anydoc 输出为空时才回退 quick_xml 段落流。
     let base_markdown = anydoc::to_markdown(path).unwrap_or_default();
 
-    // 4. 解析 word/document.xml，在段落 XML 流中找到图片位置并原位插入 OCR 文字
-    let mut doc_content = String::new();
-    if let Ok(mut doc_file) = archive.by_name("word/document.xml") {
-        let _ = doc_file.read_to_string(&mut doc_content);
-    }
-
-    let mut final_markdown = String::new();
-    if !doc_content.is_empty() {
-        use quick_xml::events::Event;
-        use quick_xml::reader::Reader;
-
-        let mut reader = Reader::from_str(&doc_content);
-        reader.config_mut().trim_text(true);
-
-        let mut buf = Vec::new();
-        let mut in_text = false;
-        let mut current_p_text = String::new();
-        let mut paragraph_lines = Vec::new();
-
-        loop {
-            match reader.read_event_into(&mut buf) {
-                Ok(Event::Start(e)) => {
-                    let name_bytes = e.name().into_inner();
-                    let name_str = String::from_utf8_lossy(name_bytes);
-                    if name_str == "w:p" {
-                        current_p_text.clear();
-                    } else if name_str == "w:t" {
-                        in_text = true;
-                    }
-
-                    // 检查 r:embed 或 r:id 关联图片属性
-                    for attr in e.attributes().flatten() {
-                        let key_str = String::from_utf8_lossy(attr.key.into_inner());
-                        if key_str == "r:embed" || key_str == "r:id" {
-                            let r_id = String::from_utf8_lossy(&attr.value).to_string();
-                            if let Some(target_image) = rel_image_map.get(&r_id) {
-                                let filename_opt = Path::new(target_image).file_name().and_then(|f| f.to_str());
-                                if let Some(ocr_text) = image_ocr_map.get(target_image)
-                                    .or_else(|| image_ocr_map.get(&format!("word/{}", target_image)))
-                                    .or_else(|| filename_opt.and_then(|fn_str| image_ocr_map.get(fn_str)))
-                                {
-                                    if !ocr_text.trim().is_empty() {
-                                        let replacement = OmniExtractor::format_markitdown_ocr_block(ocr_text);
-                                        current_p_text.push_str(&replacement);
-                                    }
-                                }
-                            }
-                        }
-                    }
+    let mut final_markdown = if !base_markdown.trim().is_empty() {
+        if image_ocr_map.is_empty() {
+            base_markdown.clone()
+        } else {
+            let mut merged = OmniExtractor::replace_embedded_image_ocr(&base_markdown, &image_ocr_map);
+            // 若 anydoc::to_markdown 未输出图片占位符，补充追加尚未出现的图片 OCR 块以保证零信息丢失
+            for ocr_text in image_ocr_map.values() {
+                let clean = ocr_text.trim();
+                if !clean.is_empty() && !merged.contains(clean) {
+                    merged.push_str("\n\n");
+                    merged.push_str(&OmniExtractor::format_markitdown_ocr_block(clean));
                 }
-                Ok(Event::Empty(e)) => {
-                    for attr in e.attributes().flatten() {
-                        let key_str = String::from_utf8_lossy(attr.key.into_inner());
-                        if key_str == "r:embed" || key_str == "r:id" {
-                            let r_id = String::from_utf8_lossy(&attr.value).to_string();
-                            if let Some(target_image) = rel_image_map.get(&r_id) {
-                                let filename_opt = Path::new(target_image).file_name().and_then(|f| f.to_str());
-                                if let Some(ocr_text) = image_ocr_map.get(target_image)
-                                    .or_else(|| image_ocr_map.get(&format!("word/{}", target_image)))
-                                    .or_else(|| filename_opt.and_then(|fn_str| image_ocr_map.get(fn_str)))
-                                {
-                                    if !ocr_text.trim().is_empty() {
-                                        let replacement = OmniExtractor::format_markitdown_ocr_block(ocr_text);
-                                        current_p_text.push_str(&replacement);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                Ok(Event::Text(e)) => {
-                    if in_text {
-                        if let Ok(t) = e.unescape() {
-                            current_p_text.push_str(&t);
-                        }
-                    }
-                }
-                Ok(Event::End(e)) => {
-                    let name_bytes = e.name().into_inner();
-                    let name_str = String::from_utf8_lossy(name_bytes);
-                    if name_str == "w:p" {
-                        if !current_p_text.trim().is_empty() {
-                            paragraph_lines.push(current_p_text.trim().to_string());
-                        }
-                    } else if name_str == "w:t" {
-                        in_text = false;
-                    }
-                }
-                Ok(Event::Eof) => break,
-                Err(_) => break,
-                _ => {}
             }
-            buf.clear();
+            merged
+        }
+    } else {
+        String::new()
+    };
+
+    // 4. 仅当 anydoc 基础 Markdown 为空时，回退解析 word/document.xml 段落流并原位插入 OCR 文字
+    if final_markdown.trim().is_empty() {
+        let mut doc_content = String::new();
+        if let Ok(mut doc_file) = archive.by_name("word/document.xml") {
+            let _ = doc_file.read_to_string(&mut doc_content);
         }
 
-        if !paragraph_lines.is_empty() {
-            final_markdown = paragraph_lines.join("\n\n");
-        }
-    }
+        if !doc_content.is_empty() {
+            use quick_xml::events::Event;
+            use quick_xml::reader::Reader;
 
-    if final_markdown.is_empty() {
-        final_markdown = base_markdown;
-        if !image_ocr_map.is_empty() {
-            final_markdown = OmniExtractor::replace_embedded_image_ocr(&final_markdown, &image_ocr_map);
+            let mut reader = Reader::from_str(&doc_content);
+            reader.config_mut().trim_text(true);
+
+            let mut buf = Vec::new();
+            let mut in_text = false;
+            let mut current_p_text = String::new();
+            let mut paragraph_lines = Vec::new();
+
+            loop {
+                match reader.read_event_into(&mut buf) {
+                    Ok(Event::Start(e)) => {
+                        let name_bytes = e.name().into_inner();
+                        let name_str = String::from_utf8_lossy(name_bytes);
+                        if name_str == "w:p" {
+                            current_p_text.clear();
+                        } else if name_str == "w:t" {
+                            in_text = true;
+                        }
+
+                        // 检查 r:embed 或 r:id 关联图片属性
+                        for attr in e.attributes().flatten() {
+                            let key_str = String::from_utf8_lossy(attr.key.into_inner());
+                            if key_str == "r:embed" || key_str == "r:id" {
+                                let r_id = String::from_utf8_lossy(&attr.value).to_string();
+                                if let Some(target_image) = rel_image_map.get(&r_id) {
+                                    let filename_opt = Path::new(target_image).file_name().and_then(|f| f.to_str());
+                                    if let Some(ocr_text) = image_ocr_map.get(target_image)
+                                        .or_else(|| image_ocr_map.get(&format!("word/{}", target_image)))
+                                        .or_else(|| filename_opt.and_then(|fn_str| image_ocr_map.get(fn_str)))
+                                    {
+                                        if !ocr_text.trim().is_empty() {
+                                            let replacement = OmniExtractor::format_markitdown_ocr_block(ocr_text);
+                                            current_p_text.push_str(&replacement);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(Event::Empty(e)) => {
+                        for attr in e.attributes().flatten() {
+                            let key_str = String::from_utf8_lossy(attr.key.into_inner());
+                            if key_str == "r:embed" || key_str == "r:id" {
+                                let r_id = String::from_utf8_lossy(&attr.value).to_string();
+                                if let Some(target_image) = rel_image_map.get(&r_id) {
+                                    let filename_opt = Path::new(target_image).file_name().and_then(|f| f.to_str());
+                                    if let Some(ocr_text) = image_ocr_map.get(target_image)
+                                        .or_else(|| image_ocr_map.get(&format!("word/{}", target_image)))
+                                        .or_else(|| filename_opt.and_then(|fn_str| image_ocr_map.get(fn_str)))
+                                    {
+                                        if !ocr_text.trim().is_empty() {
+                                            let replacement = OmniExtractor::format_markitdown_ocr_block(ocr_text);
+                                            current_p_text.push_str(&replacement);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(Event::Text(e)) => {
+                        if in_text {
+                            if let Ok(t) = e.unescape() {
+                                current_p_text.push_str(&t);
+                            }
+                        }
+                    }
+                    Ok(Event::End(e)) => {
+                        let name_bytes = e.name().into_inner();
+                        let name_str = String::from_utf8_lossy(name_bytes);
+                        if name_str == "w:p" {
+                            if !current_p_text.trim().is_empty() {
+                                paragraph_lines.push(current_p_text.trim().to_string());
+                            }
+                        } else if name_str == "w:t" {
+                            in_text = false;
+                        }
+                    }
+                    Ok(Event::Eof) => break,
+                    Err(_) => break,
+                    _ => {}
+                }
+                buf.clear();
+            }
+
+            if !paragraph_lines.is_empty() {
+                final_markdown = paragraph_lines.join("\n\n");
+            }
         }
     }
 
@@ -1563,6 +1588,369 @@ fn extract_document_fallback(path: &Path, max_bytes: usize) -> Result<(String, s
     });
 
     Ok((truncate_string(&content_text, max_bytes), doc_meta))
+}
+
+/// 解析 CSV / TSV 首行字段列名与行数规模（Ticket 01：`.csv` 表格头解析接入）
+pub fn parse_delimited_table_structure(content: &str, delimiter: char) -> serde_json::Value {
+    let mut non_empty_lines = content.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first_line = non_empty_lines.next().unwrap_or("");
+    let headers = parse_delimited_row(first_line, delimiter);
+    let data_rows = non_empty_lines.count();
+    serde_json::json!({
+        "headers": headers,
+        "column_count": headers.len(),
+        "estimated_rows": data_rows,
+        "sheet_names": Vec::<String>::new(),
+        "table_banner_title": serde_json::Value::Null,
+    })
+}
+
+/// RFC-4180 兼容单行分隔字段解析（支持双引号包裹含分隔符与转义引号）
+fn parse_delimited_row(line: &str, delimiter: char) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    current.push('"');
+                    chars.next();
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                current.push(ch);
+            }
+        } else if ch == '"' && current.trim().is_empty() {
+            in_quotes = true;
+        } else if ch == delimiter {
+            let trimmed = current.trim().to_string();
+            if !trimmed.is_empty() {
+                fields.push(trimmed);
+            }
+            current.clear();
+        } else {
+            current.push(ch);
+        }
+    }
+    let last = current.trim().to_string();
+    if !last.is_empty() {
+        fields.push(last);
+    }
+    fields
+}
+
+/// 解析单元格引用（如 `"B12"`）为 `(col_index_1based, row_index_1based)`
+fn parse_cell_ref(cell_ref: &str) -> Option<(usize, usize)> {
+    let mut col: usize = 0;
+    let mut row_start = 0;
+    for (idx, b) in cell_ref.bytes().enumerate() {
+        if b.is_ascii_alphabetic() {
+            col = col * 26 + ((b.to_ascii_uppercase() - b'A') as usize + 1);
+            row_start = idx + 1;
+        } else {
+            break;
+        }
+    }
+    if col == 0 || row_start >= cell_ref.len() {
+        return None;
+    }
+    let row = cell_ref[row_start..].parse::<usize>().ok()?;
+    Some((col, row))
+}
+
+/// Excel (.xlsx / .xlsm) 全工作簿结构保真提取（Ticket 01：脱离 30KB 截断）
+///
+/// 独立解析 `xl/workbook.xml`、`xl/_rels/workbook.xml.rels`、`xl/sharedStrings.xml` 与各工作表 XML：
+/// - 完整提取全工作簿 `sheet_names`；
+/// - 提取每个工作表前 3 行非空行；
+/// - 识别首行跨列合并单格大标题为 `table_banner_title`，次行识别为真实 `headers`。
+pub fn extract_xlsx_workbook_structure(path: &Path) -> Result<serde_json::Value> {
+    use quick_xml::events::Event;
+    use quick_xml::reader::Reader;
+
+    let file = File::open(path)?;
+    let mut archive = zip::ZipArchive::new(file)?;
+
+    // 1. 解析 xl/workbook.xml 获取所有工作表名称及 r:id
+    let mut sheets: Vec<(String, String)> = Vec::new();
+    if let Ok(mut wb_file) = archive.by_name("xl/workbook.xml") {
+        let mut wb_xml = String::new();
+        let _ = wb_file.read_to_string(&mut wb_xml);
+        let mut reader = Reader::from_str(&wb_xml);
+        let mut buf = Vec::new();
+        loop {
+            match reader.read_event_into(&mut buf) {
+                Ok(Event::Empty(e)) | Ok(Event::Start(e)) => {
+                    let local = e.local_name();
+                    if local.as_ref() == b"sheet" {
+                        let mut name = String::new();
+                        let mut r_id = String::new();
+                        for attr in e.attributes().flatten() {
+                            let k = String::from_utf8_lossy(attr.key.as_ref());
+                            let v = attr.unescape_value().unwrap_or_default().to_string();
+                            if k == "name" {
+                                name = v;
+                            } else if k.ends_with(":id") || k == "r:id" {
+                                r_id = v;
+                            }
+                        }
+                        if !name.is_empty() {
+                            sheets.push((name, r_id));
+                        }
+                    }
+                }
+                Ok(Event::Eof) | Err(_) => break,
+                _ => {}
+            }
+            buf.clear();
+        }
+    }
+
+    let sheet_names: Vec<String> = sheets.iter().map(|(n, _)| n.clone()).collect();
+
+    // 2. 解析 xl/_rels/workbook.xml.rels 获取 rId -> Target 映射
+    let mut rel_map: HashMap<String, String> = HashMap::new();
+    if let Ok(mut rels_file) = archive.by_name("xl/_rels/workbook.xml.rels") {
+        let mut rels_xml = String::new();
+        let _ = rels_file.read_to_string(&mut rels_xml);
+        let mut reader = Reader::from_str(&rels_xml);
+        let mut buf = Vec::new();
+        loop {
+            match reader.read_event_into(&mut buf) {
+                Ok(Event::Empty(e)) | Ok(Event::Start(e)) => {
+                    if e.local_name().as_ref() == b"Relationship" {
+                        let mut id = String::new();
+                        let mut target = String::new();
+                        for attr in e.attributes().flatten() {
+                            let k = String::from_utf8_lossy(attr.key.as_ref());
+                            let v = attr.unescape_value().unwrap_or_default().to_string();
+                            if k == "Id" {
+                                id = v;
+                            } else if k == "Target" {
+                                target = v;
+                            }
+                        }
+                        if !id.is_empty() && !target.is_empty() {
+                            let normalized = if target.starts_with('/') {
+                                target.trim_start_matches('/').to_string()
+                            } else if target.starts_with("xl/") {
+                                target
+                            } else {
+                                format!("xl/{}", target)
+                            };
+                            rel_map.insert(id, normalized);
+                        }
+                    }
+                }
+                Ok(Event::Eof) | Err(_) => break,
+                _ => {}
+            }
+            buf.clear();
+        }
+    }
+
+    // 3. 解析 xl/sharedStrings.xml 共享字符串表
+    let mut shared_strings: Vec<String> = Vec::new();
+    if let Ok(mut ss_file) = archive.by_name("xl/sharedStrings.xml") {
+        let mut ss_xml = String::new();
+        let _ = ss_file.read_to_string(&mut ss_xml);
+        let mut reader = Reader::from_str(&ss_xml);
+        let mut buf = Vec::new();
+        let mut in_si = false;
+        let mut in_t = false;
+        let mut cur_si = String::new();
+        loop {
+            match reader.read_event_into(&mut buf) {
+                Ok(Event::Start(e)) => match e.local_name().as_ref() {
+                    b"si" => {
+                        in_si = true;
+                        cur_si.clear();
+                    }
+                    b"t" if in_si => in_t = true,
+                    _ => {}
+                },
+                Ok(Event::Text(e)) if in_si && in_t => {
+                    if let Ok(t) = e.unescape() {
+                        cur_si.push_str(&t);
+                    }
+                }
+                Ok(Event::End(e)) => match e.local_name().as_ref() {
+                    b"t" => in_t = false,
+                    b"si" => {
+                        in_si = false;
+                        shared_strings.push(cur_si.trim().to_string());
+                    }
+                    _ => {}
+                },
+                Ok(Event::Eof) | Err(_) => break,
+                _ => {}
+            }
+            buf.clear();
+        }
+    }
+
+    // 4. 遍历每个工作表，提取前 3 行非空行、首行跨列合并信息与行数统计
+    let mut table_banner_title: Option<String> = None;
+    let mut primary_headers: Vec<String> = Vec::new();
+    let mut primary_estimated_rows: usize = 0;
+    let mut sheet_previews: Vec<serde_json::Value> = Vec::new();
+
+    for (idx, (sheet_name, r_id)) in sheets.iter().enumerate() {
+        let target_path = rel_map
+            .get(r_id)
+            .cloned()
+            .unwrap_or_else(|| format!("xl/worksheets/sheet{}.xml", idx + 1));
+
+        let mut sheet_xml = String::new();
+        if let Ok(mut sf) = archive.by_name(&target_path) {
+            let _ = sf.read_to_string(&mut sheet_xml);
+        }
+        if sheet_xml.is_empty() {
+            continue;
+        }
+
+        let mut reader = Reader::from_str(&sheet_xml);
+        let mut buf = Vec::new();
+        let mut top_rows: Vec<(usize, Vec<String>)> = Vec::new();
+        let mut total_non_empty_rows: usize = 0;
+        let mut row1_has_merged_banner = false;
+
+        let mut in_row = false;
+        let mut cur_row_idx: usize = 0;
+        let mut cur_row_cells: Vec<String> = Vec::new();
+        let mut cur_cell_type = String::new();
+        let mut in_v = false;
+        let mut in_is_t = false;
+        let mut cur_cell_text = String::new();
+
+        loop {
+            match reader.read_event_into(&mut buf) {
+                Ok(Event::Start(e)) => match e.local_name().as_ref() {
+                    b"row" => {
+                        in_row = true;
+                        cur_row_cells.clear();
+                        cur_row_idx = e
+                            .attributes()
+                            .flatten()
+                            .find(|a| a.key.as_ref() == b"r")
+                            .and_then(|a| a.unescape_value().ok())
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .unwrap_or(total_non_empty_rows + 1);
+                    }
+                    b"c" if in_row => {
+                        cur_cell_type.clear();
+                        cur_cell_text.clear();
+                        for attr in e.attributes().flatten() {
+                            if attr.key.as_ref() == b"t" {
+                                cur_cell_type = attr.unescape_value().unwrap_or_default().to_string();
+                            }
+                        }
+                    }
+                    b"v" if in_row => in_v = true,
+                    b"t" if in_row => in_is_t = true,
+                    _ => {}
+                },
+                Ok(Event::Empty(e)) => {
+                    if e.local_name().as_ref() == b"mergeCell" {
+                        if let Some(ref_val) = e
+                            .attributes()
+                            .flatten()
+                            .find(|a| a.key.as_ref() == b"ref")
+                            .and_then(|a| a.unescape_value().ok())
+                        {
+                            if let Some((start, end)) = ref_val.split_once(':') {
+                                if let (Some((sc, sr)), Some((ec, er))) =
+                                    (parse_cell_ref(start), parse_cell_ref(end))
+                                {
+                                    if sr == 1 && er == 1 && ec > sc {
+                                        row1_has_merged_banner = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(Event::Text(e)) if in_row && (in_v || in_is_t) => {
+                    if let Ok(t) = e.unescape() {
+                        cur_cell_text.push_str(&t);
+                    }
+                }
+                Ok(Event::End(e)) => match e.local_name().as_ref() {
+                    b"v" => in_v = false,
+                    b"t" => in_is_t = false,
+                    b"c" if in_row => {
+                        let resolved = if cur_cell_type == "s" {
+                            cur_cell_text
+                                .trim()
+                                .parse::<usize>()
+                                .ok()
+                                .and_then(|i| shared_strings.get(i))
+                                .cloned()
+                                .unwrap_or_default()
+                        } else {
+                            cur_cell_text.trim().to_string()
+                        };
+                        if !resolved.is_empty() {
+                            cur_row_cells.push(resolved);
+                        }
+                    }
+                    b"row" if in_row => {
+                        in_row = false;
+                        if !cur_row_cells.is_empty() {
+                            total_non_empty_rows += 1;
+                            if top_rows.len() < 3 {
+                                top_rows.push((cur_row_idx, std::mem::take(&mut cur_row_cells)));
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                Ok(Event::Eof) | Err(_) => break,
+                _ => {}
+            }
+            buf.clear();
+        }
+
+        // 判定大标题与真实表头：首行跨列合并单格大标题，或首行仅 1 非空格且次行 ≥2 非空格
+        let (banner, headers) = if top_rows.len() >= 2
+            && (row1_has_merged_banner || top_rows[0].1.len() == 1)
+            && top_rows[0].1.len() == 1
+            && top_rows[1].1.len() >= 2
+        {
+            (Some(top_rows[0].1[0].clone()), top_rows[1].1.clone())
+        } else if !top_rows.is_empty() {
+            (None, top_rows[0].1.clone())
+        } else {
+            (None, Vec::new())
+        };
+
+        if primary_headers.is_empty() && !headers.is_empty() {
+            table_banner_title = banner.clone();
+            primary_headers = headers.clone();
+            let header_rows_consumed = if banner.is_some() { 2 } else { 1 };
+            primary_estimated_rows = total_non_empty_rows.saturating_sub(header_rows_consumed);
+        }
+
+        sheet_previews.push(serde_json::json!({
+            "name": sheet_name,
+            "banner_title": banner,
+            "headers": headers,
+            "non_empty_rows": total_non_empty_rows,
+        }));
+    }
+
+    Ok(serde_json::json!({
+        "sheet_names": sheet_names,
+        "table_banner_title": table_banner_title,
+        "headers": primary_headers,
+        "column_count": primary_headers.len(),
+        "estimated_rows": primary_estimated_rows,
+        "sheets": sheet_previews,
+    }))
 }
 
 
@@ -2412,5 +2800,133 @@ mod resource_layout_extract_tests {
         assert_eq!(resolved, bundled_bin);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod structural_fidelity_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn test_csv_header_extraction_and_row_count() {
+        let csv = "OrderID,Customer Name,\"Total, USD\",Date\n1001,Acme Corp,1250.00,2026-03-01\n1002,Beta LLC,890.50,2026-03-02\n";
+        let meta = parse_delimited_table_structure(csv, ',');
+        let headers: Vec<String> = meta["headers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect();
+        assert_eq!(headers, vec!["OrderID", "Customer Name", "Total, USD", "Date"]);
+        assert_eq!(meta["column_count"].as_u64(), Some(4));
+        assert_eq!(meta["estimated_rows"].as_u64(), Some(2));
+    }
+
+    #[test]
+    fn test_xlsx_multi_sheet_and_merged_banner_title_separation() {
+        let mut xlsx_path = std::env::temp_dir();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        xlsx_path.push(format!("ff_ticket01_wb_{}_{}.xlsx", std::process::id(), nanos));
+
+        {
+            let file = File::create(&xlsx_path).expect("create xlsx");
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+
+            zip.start_file("xl/workbook.xml", opts).unwrap();
+            zip.write_all(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+    <sheet name="Q1预算汇总" sheetId="1" r:id="rId1"/>
+    <sheet name="研发部明细" sheetId="2" r:id="rId2"/>
+    <sheet name="市场部明细" sheetId="3" r:id="rId3"/>
+  </sheets>
+</workbook>"#
+                    .as_bytes(),
+            )
+            .unwrap();
+
+            zip.start_file("xl/_rels/workbook.xml.rels", opts).unwrap();
+            zip.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Target="worksheets/sheet2.xml"/>
+  <Relationship Id="rId3" Target="worksheets/sheet3.xml"/>
+</Relationships>"#,
+            )
+            .unwrap();
+
+            zip.start_file("xl/sharedStrings.xml", opts).unwrap();
+            zip.write_all(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <si><t>2026年第一季度各部门预算审批总表</t></si>
+  <si><t>部门名称</t></si>
+  <si><t>负责人</t></si>
+  <si><t>预算金额</t></si>
+  <si><t>研发部</t></si>
+  <si><t>张三</t></si>
+</sst>"#
+                    .as_bytes(),
+            )
+            .unwrap();
+
+            zip.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+            zip.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1"><c r="A1" t="s"><v>0</v></c></row>
+    <row r="2"><c r="A2" t="s"><v>1</v></c><c r="B2" t="s"><v>2</v></c><c r="C2" t="s"><v>3</v></c></row>
+    <row r="3"><c r="A3" t="s"><v>4</v></c><c r="B3" t="s"><v>5</v></c><c r="C3"><v>500000</v></c></row>
+  </sheetData>
+  <mergeCells count="1"><mergeCell ref="A1:C1"/></mergeCells>
+</worksheet>"#,
+            )
+            .unwrap();
+
+            zip.start_file("xl/worksheets/sheet2.xml", opts).unwrap();
+            zip.write_all(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1"><c r="A1" t="inlineStr"><is><t>项目</t></is></c><c r="B1" t="inlineStr"><is><t>金额</t></is></c></row>
+  </sheetData>
+</worksheet>"#
+                    .as_bytes(),
+            )
+            .unwrap();
+
+            zip.finish().unwrap();
+        }
+
+        let wb = extract_xlsx_workbook_structure(&xlsx_path).expect("extract xlsx structure");
+        let sheets: Vec<String> = wb["sheet_names"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect();
+        assert_eq!(sheets, vec!["Q1预算汇总", "研发部明细", "市场部明细"]);
+        assert_eq!(
+            wb["table_banner_title"].as_str(),
+            Some("2026年第一季度各部门预算审批总表")
+        );
+        let headers: Vec<String> = wb["headers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect();
+        assert_eq!(headers, vec!["部门名称", "负责人", "预算金额"]);
+        assert_eq!(wb["estimated_rows"].as_u64(), Some(1));
+
+        let _ = std::fs::remove_file(&xlsx_path);
     }
 }

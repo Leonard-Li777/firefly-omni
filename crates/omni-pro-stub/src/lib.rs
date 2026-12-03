@@ -1133,6 +1133,10 @@ pub mod vision {
             Ok(vec![Vec::new(); texts.len()])
         }
 
+        pub fn encode_gemma_sentences(sentences: &[&str]) -> anyhow::Result<Vec<Vec<f32>>> {
+            Ok(vec![Vec::new(); sentences.len()])
+        }
+
         pub fn gemma_cache_identity() -> Option<super::text::EmbedCacheIdentity> {
             None
         }
@@ -1614,6 +1618,25 @@ pub mod text {
         fn keybert_candidate_cap(&self) -> usize {
             0
         }
+        fn embed_sentence_batch(&self, sentences: &[&str]) -> anyhow::Result<Vec<Vec<f32>>> {
+            let mut out = Vec::with_capacity(sentences.len());
+            for &s in sentences {
+                out.push(self.embed_text(s)?);
+            }
+            Ok(out)
+        }
+    }
+
+    pub trait SentenceBatchEncoder: Send + Sync {
+        /// 按句子实际 token 长度分桶为 `[B, max_len]` 真 2D 批次，不污染常驻短词 LRU。
+        fn encode_sentence_batch(&self, sentences: &[&str]) -> Vec<Vec<f32>>;
+        /// 分桶步长：按 token 长度向上取整到 16 的倍数分桶（16/32/48/64...）。
+        fn bucket_step() -> usize
+        where
+            Self: Sized,
+        {
+            16
+        }
     }
 
     pub struct BekkoEmbedder;
@@ -1638,6 +1661,13 @@ pub mod text {
     impl TextEmbedder for BekkoEmbedder {
         fn embed_text(&self, text: &str) -> anyhow::Result<Vec<f32>> {
             self.embed(text)
+        }
+    }
+
+    impl SentenceBatchEncoder for BekkoEmbedder {
+        fn encode_sentence_batch(&self, sentences: &[&str]) -> Vec<Vec<f32>> {
+            self.batch_embed(sentences)
+                .unwrap_or_else(|_| vec![vec![0.0f32; EMBEDDING_DIM]; sentences.len()])
         }
     }
 

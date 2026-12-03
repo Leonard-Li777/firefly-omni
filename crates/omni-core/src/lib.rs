@@ -24,6 +24,9 @@ mod alias_equivalence;
 /// AOT 受控概念强类型枚举（PRD-0050）
 pub mod concepts;
 
+/// Ticket 08: 16-bit 词法微类/五维定语掩码与 32×32 视觉超类簇搭配矩阵
+pub mod syntax_traits;
+
 /// 情绪维度（builtin.emotion_tags）对立对互斥：多选维度内语义对立情绪严禁共现
 pub mod concept_opposition;
 pub mod emotion_opposition;
@@ -915,6 +918,93 @@ pub struct WinningHypothesisItem {
     pub confidence: f32,
 }
 
+/// 客观实体结构化直通载体 (Ticket 01: 对齐 ExtractedEntity.value 修复)
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObjectiveEntities {
+    #[serde(default)]
+    pub date: Option<String>,
+    #[serde(default)]
+    pub org: Option<String>,
+    #[serde(default)]
+    pub amount: Option<String>,
+    #[serde(default)]
+    pub doc_no: Option<String>,
+    #[serde(default)]
+    pub doc_type: Option<String>,
+    #[serde(default)]
+    pub parties: Vec<String>,
+}
+
+impl ObjectiveEntities {
+    pub fn is_empty(&self) -> bool {
+        self.date.is_none()
+            && self.org.is_none()
+            && self.amount.is_none()
+            && self.doc_no.is_none()
+            && self.doc_type.is_none()
+            && self.parties.is_empty()
+    }
+}
+
+/// `Option<Concept>` 的受控码序列化桥接：写入规范 `Concept::code()`，反序列化通过 `Concept::from_code()` 还原
+mod opt_concept_code_serde {
+    use crate::concepts::Concept;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S>(val: &Option<Concept>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match val {
+            Some(c) => serializer.serialize_some(c.code()),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<Concept>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let opt = Option::<String>::deserialize(deserializer)?;
+        Ok(opt.and_then(|code| Concept::from_code(&code)))
+    }
+}
+
+/// 全模态体裁结构信号契约 (Ticket 01: MultimodalContext::structural_signals 单字段零破坏扩展)
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StructuralSignals {
+    /// 受控概念枚举：图像细分类型，严禁裸写中文词面比对
+    #[serde(default, with = "opt_concept_code_serde")]
+    pub visual_subtype_code: Option<crate::concepts::Concept>,
+    /// Excel 首行跨列合并大标题捕获
+    #[serde(default)]
+    pub table_banner_title: Option<String>,
+    /// 真实列名（跳过合并大标题行后的次行，或 CSV/TSV 首行列名）
+    #[serde(default)]
+    pub headers: Vec<String>,
+    /// 全工作簿表名，脱离 30KB 正文截断
+    #[serde(default)]
+    pub sheet_names: Vec<String>,
+    /// 估算数据记录行数（电子表格/CSV）
+    #[serde(default)]
+    pub estimated_rows: Option<usize>,
+    /// 修正后的 ExtractedEntity.value 键名直通实体
+    #[serde(default)]
+    pub objective_entities: ObjectiveEntities,
+    /// 文件实测正文语种（独立于 ui_lang）
+    #[serde(default)]
+    pub content_lang: Option<String>,
+    /// Phase 2 同流形骨架预留 512 维视觉向量（单次前向零额外推理）
+    #[serde(default)]
+    pub visual_tagging_vec_512: Option<Vec<f32>>,
+    /// 视觉编码器标识
+    #[serde(default)]
+    pub visual_encoder_id: Option<String>,
+    /// 词法微类 / 五维定语槽 / 可见姿态 16-bit 位掩码（来自 semantic.pack）
+    #[serde(default)]
+    pub syntax_trait_mask: u16,
+}
+
 /// 标准多模态语义上下文结构 (供第三阶段融合仲裁使用)
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MultimodalContext {
@@ -942,6 +1032,9 @@ pub struct MultimodalContext {
     /// 是否跳过 CPU 阶段的 5W 造句（含智能文件名候选题名与内容描述的穷举及向量打分仲裁）
     #[serde(default)]
     pub skip_5w_synthesis: bool,
+    /// 全模态体裁结构信号（Ticket 01 单字段零破坏扩展，旧序列化数据反序列化安全缺省）
+    #[serde(default)]
+    pub structural_signals: StructuralSignals,
 }
 
 /// 检查 ASR 语音识别文本是否包含实质语义内容
@@ -1407,6 +1500,63 @@ mod tests {
             resolve_effective_text("# 合同\n条款正文", Some("封面文字"), Some("旁白")),
             "# 合同\n条款正文"
         );
+    }
+
+    #[test]
+    fn test_multimodal_context_structural_signals_backward_compat_and_roundtrip() {
+        // 旧版 JSON 缺少 structural_signals 字段：反序列化零 panic 且安全回落默认值
+        let legacy_json = serde_json::json!({
+            "file_path": "D:/docs/legacy.docx",
+            "file_name": "legacy.docx",
+            "mime_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "document_text": "正文",
+            "ocr_text": null,
+            "audio_transcript": null,
+            "lrc_text": null,
+            "visual_tags": [],
+            "exif_metadata": {},
+            "is_image": false,
+            "is_video": false,
+            "is_document": true,
+            "is_audio_or_video": false,
+            "language": "zh"
+        });
+        let parsed: MultimodalContext = serde_json::from_value(legacy_json).expect("legacy json deserialize");
+        assert!(parsed.structural_signals.visual_subtype_code.is_none());
+        assert!(parsed.structural_signals.headers.is_empty());
+        assert!(parsed.structural_signals.sheet_names.is_empty());
+        assert!(parsed.structural_signals.objective_entities.is_empty());
+        assert_eq!(parsed.structural_signals.syntax_trait_mask, 0);
+
+        // 含受控 Concept 与结构信号的往返序列化
+        let mut ctx = parsed;
+        ctx.structural_signals = StructuralSignals {
+            visual_subtype_code: Some(concepts::Concept::摄影照片),
+            table_banner_title: Some("2026年Q1财务预算总表".to_string()),
+            headers: vec!["部门".to_string(), "预算金额".to_string()],
+            sheet_names: vec!["汇总".to_string(), "研发部".to_string()],
+            estimated_rows: Some(128),
+            objective_entities: ObjectiveEntities {
+                date: Some("2026-03-15".to_string()),
+                org: Some("星火科技有限公司".to_string()),
+                amount: Some("¥50,000.00".to_string()),
+                doc_no: Some("HT-2026-001".to_string()),
+                doc_type: Some("采购合同".to_string()),
+                parties: vec!["星火科技有限公司".to_string()],
+            },
+            content_lang: Some("zh".to_string()),
+            visual_tagging_vec_512: Some(vec![0.25; 4]),
+            visual_encoder_id: Some("clip-v1".to_string()),
+            syntax_trait_mask: 0x0105,
+        };
+        let encoded = serde_json::to_string(&ctx).expect("serialize");
+        let decoded: MultimodalContext = serde_json::from_str(&encoded).expect("deserialize");
+        assert_eq!(decoded.structural_signals.visual_subtype_code, Some(concepts::Concept::摄影照片));
+        assert_eq!(decoded.structural_signals.table_banner_title.as_deref(), Some("2026年Q1财务预算总表"));
+        assert_eq!(decoded.structural_signals.headers, vec!["部门", "预算金额"]);
+        assert_eq!(decoded.structural_signals.sheet_names, vec!["汇总", "研发部"]);
+        assert_eq!(decoded.structural_signals.objective_entities.amount.as_deref(), Some("¥50,000.00"));
+        assert_eq!(decoded.structural_signals.syntax_trait_mask, 0x0105);
     }
 
     #[test]
