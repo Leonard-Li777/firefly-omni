@@ -2168,6 +2168,15 @@ pub mod search {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[serde(rename_all = "camelCase")]
+    pub struct ClusterConstraints {
+        #[serde(default)]
+        pub must_link: Vec<[String; 2]>,
+        #[serde(default)]
+        pub cannot_link: Vec<[String; 2]>,
+    }
+
+    #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
     pub struct ClusterGroup {
         pub fingerprints: Vec<String>,
         pub folder_name: String,
@@ -2180,6 +2189,10 @@ pub mod search {
         pub naming_tier: Option<String>,
         #[serde(default)]
         pub is_medoid_fallback: bool,
+        #[serde(default)]
+        pub cohesion: f32,
+        #[serde(default)]
+        pub top_reasons: Vec<String>,
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2250,6 +2263,9 @@ pub mod search {
         /// Phase 2：命名策略
         #[serde(default)]
         pub naming_strategy: Option<String>,
+        /// V3 §5.2：半监督 Must-Link / Cannot-Link 约束对
+        #[serde(default)]
+        pub constraints: Option<ClusterConstraints>,
     }
 
     impl Default for ClusterTreeOptions {
@@ -2270,6 +2286,7 @@ pub mod search {
                 allow_single_fallback_cluster: true,
                 enable_mean_centering: false,
                 naming_strategy: None,
+                constraints: None,
             }
         }
     }
