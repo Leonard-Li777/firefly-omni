@@ -6450,7 +6450,7 @@ pub struct SearchClusterResponse {
     pub error: Option<String>,
 }
 
-/// 生成会话级 Dendrogram 缓存键（基于档位、维度、属性开关、Jaccard 开关、提示词与排序后文档指纹）
+/// 生成会话级 Dendrogram 缓存键（V3 §3.1：SHA-256 + 显式 `\0` 字段分隔符）
 fn compute_cluster_cache_key(
     profile: &str,
     target_dim: usize,
@@ -6459,26 +6459,27 @@ fn compute_cluster_cache_key(
     prompt: Option<&str>,
     docs: &[omni_pro::search::ClusterDocument],
 ) -> String {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    let mut mix = |bytes: &[u8]| {
-        for &b in bytes {
-            hash ^= b as u64;
-            hash = hash.wrapping_mul(0x100000001b3);
-        }
-    };
-    mix(profile.as_bytes());
-    mix(&target_dim.to_le_bytes());
-    mix(&[u8::from(include_attr), u8::from(disable_keyword_jaccard)]);
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(profile.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(target_dim.to_le_bytes());
+    hasher.update(b"\0");
+    hasher.update([u8::from(include_attr), u8::from(disable_keyword_jaccard)]);
+    hasher.update(b"\0");
     if let Some(p) = prompt {
-        mix(p.trim().as_bytes());
+        hasher.update(p.trim().as_bytes());
     }
+    hasher.update(b"\0");
     let mut fps: Vec<&str> = docs.iter().map(|d| d.fingerprint.as_str()).collect();
     fps.sort_unstable();
     for fp in fps {
-        mix(fp.as_bytes());
-        mix(b"|");
+        hasher.update(fp.as_bytes());
+        hasher.update(b"\0");
     }
-    format!("dendro_{:016x}_{}", hash, docs.len())
+    let digest = hasher.finalize();
+    let hex_prefix: String = digest.iter().take(12).map(|b| format!("{:02x}", b)).collect();
+    format!("dendro_{}_{}", hex_prefix, docs.len())
 }
 
 /// 聚类后台任务结果枚举
