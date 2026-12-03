@@ -6855,7 +6855,8 @@ fn enrich_clusters_with_l1_l2_naming(
     // 统一执行相邻重名段坍缩（如 ["摄影", "摄影"] -> ["摄影"]），防止 L1/L2 富化覆写末段后与父段同名
     for cluster in &mut tree.clusters {
         if cluster.path.len() >= 2 {
-            let mut deduped: Vec<String> = Vec::with_capacity(cluster.path.len());
+            let orig_len = cluster.path.len();
+            let mut deduped: Vec<String> = Vec::with_capacity(orig_len);
             for seg in cluster.path.drain(..) {
                 if deduped.last().map(|prev| prev == &seg).unwrap_or(false) {
                     continue;
@@ -6863,9 +6864,11 @@ fn enrich_clusters_with_l1_l2_naming(
                 deduped.push(seg);
             }
             cluster.path = deduped;
-        }
-        if let Some(last) = cluster.path.last() {
-            cluster.folder_name = last.clone();
+            if cluster.path.len() < orig_len {
+                if let Some(last) = cluster.path.last() {
+                    cluster.folder_name = last.clone();
+                }
+            }
         }
     }
 }
