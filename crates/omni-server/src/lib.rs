@@ -6121,6 +6121,7 @@ async fn search_hybrid_handler(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchClusterRequest {
+    #[serde(default)]
     pub documents: Vec<omni_pro::search::ClusterDocument>,
     pub prompt: Option<String>,
     pub prompt_embedding: Option<Vec<f32>>,
@@ -6146,6 +6147,15 @@ pub struct SearchClusterRequest {
     pub similarity_step: f32,
     #[serde(default)]
     pub clustering_mode: Option<omni_pro::search::ClusteringMode>,
+    /// V3 §3.1：会话级 Dendrogram 缓存键（仅调整滑块/深度/模式时传入，可省略 documents 走 O(N) 快路径）
+    #[serde(default)]
+    pub cache_key: Option<String>,
+    /// V3 §3.2：是否显式启用视觉/物理属性标签（默认 false）
+    #[serde(default)]
+    pub include_attribute_keywords: bool,
+    /// V3 §3.3：扩展禁用命名词表
+    #[serde(default)]
+    pub banned_naming_lemmas: Vec<String>,
 }
 
 fn default_similarity_floor() -> f32 {
@@ -6333,7 +6343,43 @@ fn normalize_embedding_dim(profile: &str, requested: Option<usize>, configured_m
 pub struct SearchClusterResponse {
     pub success: bool,
     pub result: Option<omni_pro::search::ClusterTreeResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_hit: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_miss: Option<bool>,
     pub error: Option<String>,
+}
+
+/// 生成会话级 Dendrogram 缓存键（基于档位、维度、属性开关、提示词与排序后文档指纹）
+fn compute_cluster_cache_key(
+    profile: &str,
+    target_dim: usize,
+    include_attr: bool,
+    prompt: Option<&str>,
+    docs: &[omni_pro::search::ClusterDocument],
+) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    };
+    mix(profile.as_bytes());
+    mix(&target_dim.to_le_bytes());
+    mix(&[u8::from(include_attr)]);
+    if let Some(p) = prompt {
+        mix(p.trim().as_bytes());
+    }
+    let mut fps: Vec<&str> = docs.iter().map(|d| d.fingerprint.as_str()).collect();
+    fps.sort_unstable();
+    for fp in fps {
+        mix(fp.as_bytes());
+        mix(b"|");
+    }
+    format!("dendro_{:016x}_{}", hash, docs.len())
 }
 
 /// 约束层次聚类多级目录自动归档: POST /api/search/cluster
@@ -6349,6 +6395,30 @@ async fn search_cluster_handler(
         (cfg.embedding_profile.clone(), cfg.mrl_dimension)
     };
     let res = tokio::task::spawn_blocking(move || {
+        let cluster_options = omni_pro::search::ClusterTreeOptions {
+            max_depth: req.max_depth,
+            max_root_directories: req.max_root_directories,
+            max_subdirectories: req.max_subdirectories,
+            distance_threshold: req.distance_threshold,
+            max_leaf_size: req.max_leaf_size,
+            similarity_floor: req.similarity_floor,
+            similarity_step: req.similarity_step,
+            clustering_mode: req.clustering_mode.unwrap_or_default(),
+            include_attribute_keywords: req.include_attribute_keywords,
+            banned_naming_lemmas: req.banned_naming_lemmas.clone(),
+        };
+
+        // V3 §3.1 快路径：调用方携带 cacheKey 且省略 documents 时，直接从 4-slot LRU 缓存 O(N) 重切分
+        if let Some(ref key) = req.cache_key {
+            if !key.trim().is_empty() && req.documents.is_empty() {
+                return match search.try_cut_cached(key.trim(), cluster_options) {
+                    Ok(Some(outcome)) => Ok(Ok(outcome)),
+                    Ok(None) => Ok(Err("CLUSTER_CACHE_MISS".to_string())),
+                    Err(e) => Err(e),
+                };
+            }
+        }
+
         // 进程内向量补齐 (ADR-0054 / ADR-0056)：
         // 1. 先按当前嵌入档位解析目标维度 (classic_light=384d / gemma_unified=256|512|768d)；
         // 2. 若 doc.embedding 匹配目标维度，直接使用；
@@ -6569,25 +6639,21 @@ async fn search_cluster_handler(
             _ => None,
         };
 
-        let cluster_options = omni_pro::search::ClusterTreeOptions {
-            max_depth: req.max_depth,
-            max_root_directories: req.max_root_directories,
-            max_subdirectories: req.max_subdirectories,
-            distance_threshold: req.distance_threshold,
-            max_leaf_size: req.max_leaf_size,
-            similarity_floor: req.similarity_floor,
-            similarity_step: req.similarity_step,
-            clustering_mode: req.clustering_mode.unwrap_or_default(),
-        };
-        search.cluster_with_options(
+        let new_cache_key = compute_cluster_cache_key(
+            &active_profile,
+            target_dim,
+            req.include_attribute_keywords,
+            req.prompt.as_deref(),
             &docs,
-            prompt_emb.as_deref(),
-            cluster_options,
-        )
+        );
+        search
+            .cluster_and_cache(&docs, prompt_emb.as_deref(), cluster_options, new_cache_key)
+            .map(Ok)
     })
     .await;
     match res {
-        Ok(Ok(tree)) => {
+        Ok(Ok(Ok(outcome))) => {
+            let tree = outcome.result;
             // 分区粒度可观测：巨型簇（占据过半样本）是"任意提示词都只有一个大目录"的形态指纹，
             // 线上排障必须能直接从引擎日志看到是否又出现了这种分区
             let sizes: Vec<usize> = tree.clusters.iter().map(|c| c.fingerprints.len()).collect();
@@ -6606,17 +6672,34 @@ async fn search_cluster_handler(
             Json(SearchClusterResponse {
                 success: true,
                 result: Some(tree),
+                cache_key: outcome.cache_key,
+                cache_hit: Some(outcome.cache_hit),
+                cache_miss: None,
                 error: None,
             })
         }
+        Ok(Ok(Err(miss_code))) => Json(SearchClusterResponse {
+            success: false,
+            result: None,
+            cache_key: None,
+            cache_hit: Some(false),
+            cache_miss: Some(true),
+            error: Some(miss_code),
+        }),
         Ok(Err(e)) => Json(SearchClusterResponse {
             success: false,
             result: None,
+            cache_key: None,
+            cache_hit: None,
+            cache_miss: None,
             error: Some(e.to_string()),
         }),
         Err(e) => Json(SearchClusterResponse {
             success: false,
             result: None,
+            cache_key: None,
+            cache_hit: None,
+            cache_miss: None,
             error: Some(format!("Task panic: {e}")),
         }),
     }
