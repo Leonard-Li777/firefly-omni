@@ -473,7 +473,7 @@ fn test_query_tag_alias_rows_codes_fallback_to_en_us_and_concept_ssot() {
         &conn,
         "zh-CN",
         None,
-        Some("builtin.invoice,omw.03085219.n,builtin.financial_archives,omw.99999999.n"),
+        Some("builtin.invoice,omw.03085219.n,builtin.financial_archives,builtin.background,omw.99999999.n"),
         None,
     )
     .expect("codes 别名查询失败");
@@ -485,10 +485,13 @@ fn test_query_tag_alias_rows_codes_fallback_to_en_us_and_concept_ssot() {
     assert!(rows
         .iter()
         .any(|r| r.tag_code == "omw.03085219.n" && r.lemma == "computer monitor" && r.is_canonical == 1));
-    // 3. 语义包漏录但已收录于 Concept SSOT 的概念（builtin.financial_archives）返回规范中文名
+    // 3. 语义包漏录或历史别名已登记于 Concept SSOT 的概念（builtin.financial_archives / builtin.background）返回规范中文名
     assert!(rows
         .iter()
         .any(|r| r.tag_code == "builtin.financial_archives" && r.lemma == "财务档案" && r.is_canonical == 1));
+    assert!(rows
+        .iter()
+        .any(|r| r.tag_code == "builtin.background" && r.lemma == "背景" && r.is_canonical == 1));
     // 4. 真实未知码仍不返回（绝不幻觉补值）
     assert!(!rows.iter().any(|r| r.tag_code == "omw.99999999.n"));
 }

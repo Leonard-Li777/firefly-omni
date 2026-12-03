@@ -30775,6 +30775,7 @@ impl Concept {
             "dim.혼외 정욕 세분화" => Some(Concept::婚外情欲细分),
             "dim.훔쳐보기 및 노출 세분화" => Some(Concept::窥视暴露细分),
             "builtin.aspect_ratio" => Some(Concept::画幅),
+            "builtin.background" => Some(Concept::背景),
             "builtin.coding_level" => Some(Concept::打码程度),
             "builtin.content_scale" => Some(Concept::色情分级),
             "builtin.comic_segmentation" => Some(Concept::漫画细分),
