@@ -257,9 +257,12 @@ pub fn detect_file_type_deterministic(path: &Path) -> FileTypeDetection {
     }
 
     let (label, mime, group, desc) = match ext.as_str() {
-        "txt" => ("txt", "text/plain", "text", "Plain text document"),
+        "txt" | "log" | "lrc" | "srt" | "ass" | "vtt" | "ini" | "cfg" | "conf" => {
+            ("txt", "text/plain", "text", "Plain text document")
+        }
         "md" | "markdown" => ("markdown", "text/markdown", "text", "Markdown document"),
         "json" => ("json", "application/json", "code", "JSON data"),
+        "jsonl" => ("jsonl", "application/x-ndjson", "code", "JSON Lines data"),
         "xml" => ("xml", "application/xml", "code", "XML document"),
         "html" | "htm" => ("html", "text/html", "code", "HTML document"),
         "css" => ("css", "text/css", "code", "CSS stylesheet"),
@@ -268,6 +271,7 @@ pub fn detect_file_type_deterministic(path: &Path) -> FileTypeDetection {
         "rs" => ("rust", "text/x-rust", "code", "Rust source"),
         "py" => ("python", "text/x-python", "code", "Python source"),
         "csv" => ("csv", "text/csv", "text", "CSV table"),
+        "tsv" => ("tsv", "text/tab-separated-values", "text", "TSV table"),
         "yaml" | "yml" => ("yaml", "application/yaml", "code", "YAML document"),
         "toml" => ("toml", "application/toml", "code", "TOML document"),
         "svg" => ("svg", "image/svg+xml", "image", "SVG vector image"),
