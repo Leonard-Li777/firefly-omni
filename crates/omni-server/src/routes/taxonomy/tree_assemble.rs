@@ -54,7 +54,7 @@ pub(super) fn convert_trie_node_to_taxonomy_node(
     } else if !node.name.is_empty() && node.name != node.code {
         node.name.clone()
     } else {
-        omni_core::tag_identity::tag_display(&node.code, lang)
+        omni_core::tag_identity::tag_display_with_fallback(&node.code, lang)
     };
 
     let parent_code = node
