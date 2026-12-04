@@ -134,11 +134,12 @@ impl PocketCpuGenerator {
                             let ffpc_path = dir.join(active_file);
                             if ffpc_path.exists() {
                                 tracing::info!("PocketCpuGenerator: 发现加密容器 {:?}，启动纯内存解密与装载", ffpc_path);
+                                let current_version = val.get("version").and_then(|v| v.as_str()).unwrap_or("unknown");
                                 match omni_core::ffp_crypto::decrypt_ffpc_payload(
                                     &ffpc_path,
                                     "485c04b7",
                                     "ai_engine_cpu",
-                                    "1.0.0",
+                                    current_version,
                                 ) {
                                     Ok(payload) => {
                                         omni_core::ort_runtime::OmniOrtRuntime::ensure_initialized();
@@ -278,11 +279,12 @@ impl PocketCpuGenerator {
                         if active_file.ends_with(".ffpc") {
                             let ffpc_path = dir.join(active_file);
                             if ffpc_path.exists() {
+                                let current_version = val.get("version").and_then(|v| v.as_str()).unwrap_or("unknown");
                                 if let Ok(payload) = omni_core::ffp_crypto::decrypt_ffpc_payload(
                                     &ffpc_path,
                                     "485c04b7",
                                     "ai_engine_cpu",
-                                    "1.0.0",
+                                    current_version,
                                 ) {
                                     if let Some(tok_bytes) = payload.tok_slice() {
                                         if let Ok(tok) = Tokenizer::from_bytes(tok_bytes) {

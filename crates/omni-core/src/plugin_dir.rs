@@ -896,6 +896,18 @@ pub fn resolve_ffpc_single_file(dir: &Path) -> Option<PathBuf> {
     join_safe_ffpc_rel(dir, rel)
 }
 
+/// 从模型目录（或 `.ffpc` 文件所在父目录）的 `current.json` 读取 `version` 字段，缺省返回 `"unknown"`
+pub fn resolve_ffpc_version(dir_or_file: &Path) -> String {
+    let dir = if dir_or_file.is_dir() {
+        dir_or_file
+    } else {
+        dir_or_file.parent().unwrap_or(dir_or_file)
+    };
+    read_current_json(dir)
+        .and_then(|val| val.get("version").and_then(|v| v.as_str()).map(str::to_string))
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
 /// 轻量读取 `.ffpc` 头部 AAD 元数据，判断容器内是否已打包内嵌分词器（不解密整包载荷）
 pub fn ffpc_has_embedded_tokenizer(ffpc_path: &Path) -> bool {
     use std::io::Read;
