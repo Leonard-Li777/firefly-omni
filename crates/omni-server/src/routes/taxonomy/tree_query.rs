@@ -410,7 +410,7 @@ pub fn query_taxonomy_tree(
                                                         canonical.clone()
                                                     } else {
                                                         let lang = locale.split('-').next().unwrap_or("zh");
-                                                        omni_core::tag_identity::tag_display(&seg_code, lang)
+                                                        omni_core::tag_identity::tag_display_with_fallback(&seg_code, lang)
                                                     };
 
                                                     if !node_map.contains_key(&seg_code) {
@@ -448,7 +448,7 @@ pub fn query_taxonomy_tree(
                                                     .get(&tag_code)
                                                     .cloned()
                                                     .or_else(|| alias_map.get(&tag_code).map(|(c, _)| c.clone()))
-                                                    .unwrap_or_else(|| omni_core::tag_identity::tag_display(&tag_code, lang));
+                                                    .unwrap_or_else(|| omni_core::tag_identity::tag_display_with_fallback(&tag_code, lang));
                                                 node_map.insert(
                                                     tag_code.clone(),
                                                     TaxonomyNode {

@@ -590,8 +590,13 @@ pub fn tag_display(code: &str, lang: &str) -> String {
         return stripped.replace('_', " ");
     }
     if let Some(stripped) = clean_code.strip_prefix("_ext.") {
-        if let Some(slug) = stripped.split('.').next() {
-            if !slug.is_empty() {
+        // 仅针对三段式 `_ext.<slug>.<hash>` 提取人类可读 slug；
+        // 无 slug 的纯哈希 `_ext.{hash8}`（derive_ext_tag_code 对纯中文开放词的产出）
+        // 严禁切出裸哈希当作展示名，必须保持返回 clean_code 以便 tag_display_with_fallback 降级为未归类哨兵。
+        if let Some((slug, _hash)) = stripped.split_once('.') {
+            let is_pure_hex_hash =
+                slug.len() >= 8 && slug.chars().all(|c| c.is_ascii_hexdigit());
+            if !slug.is_empty() && !is_pure_hex_hash {
                 return slug.replace('_', " ");
             }
         }
@@ -2068,6 +2073,16 @@ mod tests {
 
         assert_eq!(tag_display("builtin.file_purpose", "zh"), "文件用途");
         assert_eq!(tag_display("builtin.file_purpose", "en"), "File Purpose");
+    }
+
+    #[test]
+    fn test_tag_display_pure_ext_hash_no_leak() {
+        // 纯中文开放词派生的无 slug 纯哈希 `_ext.{hash8}` 严禁被剥成裸哈希 "8c6666fa"
+        assert_eq!(tag_display("_ext.8c6666fa", "zh"), "_ext.8c6666fa");
+        assert_eq!(tag_display_with_fallback("_ext.8c6666fa", "zh"), "未归类");
+        assert_eq!(tag_display_with_fallback("_ext.8c6666fa", "en"), "Unclassified");
+        // 合法三段式 `_ext.<slug>.<hash8>` 仍正常提取人类可读 slug
+        assert_eq!(tag_display("_ext.camera_canon.12345678", "zh"), "camera canon");
     }
 
     // GH #724：依赖动态别名字典（进程级 static RwLock）的用例已移入独立集成测试
