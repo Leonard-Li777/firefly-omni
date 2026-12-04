@@ -600,6 +600,10 @@ pub struct MatchPassagesRequest {
     /// 仅 256/512/768 合法，其余值忽略并按引擎维度处理。
     #[serde(default)]
     pub dim: Option<usize>,
+    /// 服务端耗时预算（毫秒）；超出后提前返回已完成对齐的候选，防止孤儿任务长时间占锁。
+    /// 缺省 2500ms（合法范围 100..=15000ms）。
+    #[serde(default)]
+    pub budget_ms: Option<u64>,
 }
 
 /// 单文件最佳段落对齐命中结果
@@ -729,6 +733,8 @@ pub async fn match_passages_handler(
     } else {
         "classic_light|384".to_string()
     };
+    let budget_ms = req.budget_ms.unwrap_or(2500).clamp(100, 15_000);
+    let deadline = std::time::Duration::from_millis(budget_ms);
 
     let result = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<PassageMatchResult>> {
         // 按当前嵌入档位装配编码器：gemma_unified 走 EmbeddingGemma 文本塔，classic_light 走 bekko-a8m
@@ -740,9 +746,22 @@ pub async fn match_passages_handler(
         // 核心契约：query 仅单次编码
         let query_vec = encoder.encode(&req.query)?;
 
-        let mut matches = Vec::with_capacity(req.items.len());
+        let total_items = req.items.len();
+        let mut matches = Vec::with_capacity(total_items);
 
         for item in req.items {
+            // 耗时预算闸口：超出预算立即返回已完成对齐的部分结果，剩余由桌面端降级首段摘要，避免孤儿请求占满推理线程
+            if !matches.is_empty() && start.elapsed() >= deadline {
+                tracing::warn!(
+                    "[match-passages] 触发耗时预算截断 ({}ms >= {}ms)，提前返回 {}/{} 个文件对齐结果 (scope={})",
+                    start.elapsed().as_millis(),
+                    budget_ms,
+                    matches.len(),
+                    total_items,
+                    cache_scope
+                );
+                break;
+            }
             if item.passages.is_empty() {
                 matches.push(PassageMatchResult {
                     file_fingerprint: item.file_fingerprint,
@@ -758,6 +777,18 @@ pub async fn match_passages_handler(
             let mut best_text = String::new();
 
             for (idx, passage) in item.passages.iter().enumerate() {
+                if idx > 0 && start.elapsed() >= deadline {
+                    tracing::warn!(
+                        "[match-passages] 单文件段落对齐触发耗时预算截断 ({}ms >= {}ms)，已评估 {}/{} 段 (fp={}, scope={})",
+                        start.elapsed().as_millis(),
+                        budget_ms,
+                        idx,
+                        item.passages.len(),
+                        item.file_fingerprint,
+                        cache_scope
+                    );
+                    break;
+                }
                 let p_vec = embed_passage_cached(&encoder, &cache_scope, passage)?;
                 let sim = omni_pro::text::BekkoEmbedder::cosine_similarity(&query_vec, &p_vec);
                 if sim > best_sim {
