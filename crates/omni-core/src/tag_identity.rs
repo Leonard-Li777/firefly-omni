@@ -490,10 +490,23 @@ fn code_to_canonical_zh() -> &'static HashMap<String, String> {
     MAP.get_or_init(|| {
         let mut m = HashMap::new();
         for (alias, en) in BUILTIN_ALIASES {
-            // 仅当别名包含 CJK 字符时，才作为对应 code 的中文展示名 (彻底免疫英文别名字典序前置倒灌)
+            // 仅当别名包含 CJK 字符时，才作为对应 code 的中文展示名 (彻底免疫英文别名字典序前置倒灌)；
+            // 同 code 存在多个中文别名时，优先选取命中权威 Concept::from_zh 的规范词（如「图片」优先于字典序靠前的同义词「图像」）。
             if alias.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)) {
                 let code = en_builtin_code(en);
-                m.entry(code).or_insert_with(|| (*alias).to_string());
+                let is_canonical_concept = crate::concepts::Concept::from_zh(alias).is_some();
+                match m.get(&code) {
+                    None => {
+                        m.insert(code, (*alias).to_string());
+                    }
+                    Some(prev)
+                        if is_canonical_concept
+                            && crate::concepts::Concept::from_zh(prev).is_none() =>
+                    {
+                        m.insert(code, (*alias).to_string());
+                    }
+                    _ => {}
+                }
             }
         }
         m
@@ -1318,6 +1331,7 @@ pub const GATE_CODES: &[&str] = &[
     // ── 敏感内容 / 安全等级（真实枚举变体）──────────────────────────────
     crate::concepts::Concept::安全等级.code(),
     crate::concepts::Concept::全年龄.code(),
+    crate::concepts::Concept::合规.code(),
     crate::concepts::Concept::违规.code(),
     "builtin.violation", // locale-invariant-ok: 别名表 Violation 兼容
     crate::concepts::Concept::敏感内容.code(),
@@ -1370,7 +1384,6 @@ pub const GATE_CODES: &[&str] = &[
 /// 左列**仅**用于 [`is_gate_tag`] 的**词面**分支兜底（受控 code 分支不受影响）。
 /// 左列词不得出现在 `BUILTIN_ALIASES`（否则即为冗余，由 `loose_gate_aliases_are_not_in_alias_table` 冻结）。
 pub const LOOSE_GATE_ALIASES: &[(&str, &str)] = &[
-    ("合规", "安全"),      // 敏感内容维度 contextHint「合规安全检测」→ 别名表「安全 / Safe」
     ("敏感", "违规"),      // 敏感内容维度叶子「违规 / Violation」
     ("成人向", "露骨"),    // 别名表「露骨 / Explicit」（内容尺度维度的尺度词之一，非其叶子）
     ("画质高", "高质量"),
@@ -1717,7 +1730,7 @@ mod tests {
             ("builtin.hardcore_sex", "粗野性交"),
             ("builtin.img", "img"),
             ("omw.00370869.s", "蓝色"),
-            ("builtin.cyan", "青色"),
+            ("omw.04967191.n", "青色"),
             ("builtin.orgy", "群交"),
             ("builtin.maternal_uncle_and_nephew", "舅甥"),
             ("builtin.elder_brother_s_wife", "嫂嫂"),
@@ -1762,6 +1775,7 @@ mod tests {
             ("soft porn", Concept::软色情),
             ("软色情", Concept::软色情),
             ("builtin.image", Concept::图片),
+            ("omw.03234306.n", Concept::图片),
             ("Image", Concept::图片),
             ("picture", Concept::图片),
             ("图片", Concept::图片),
