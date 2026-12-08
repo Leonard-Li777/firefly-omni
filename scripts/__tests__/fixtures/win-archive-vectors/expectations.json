@@ -1,0 +1,159 @@
+{
+  "contract": "win-archive-contract",
+  "version": "v1",
+  "residualRegex": "\\.(tmp|old|orphan|probe)-[0-9a-f]{8}(\\.zip)?$",
+  "residualPositiveSamples": [
+    "extracted.tmp-a1b2c3d4",
+    "windows-x86_64.old-deadbeef",
+    "staging.orphan-00112233",
+    "dir.probe-ff00aa11",
+    "bundle.tmp-1234abcd.zip"
+  ],
+  "residualNegativeSamples": [
+    "windows-x86_64",
+    "libmupdf.lib",
+    "extracted.tmp-short",
+    "extracted.tmp-GGGGGGGG",
+    "extracted.bak-1234abcd"
+  ],
+  "zipVectors": [
+    {
+      "id": "empty-zip",
+      "description": "空 ZIP 归档（0 条目）",
+      "entries": [],
+      "expectTar": "reject",
+      "expectPs51": "reject"
+    },
+    {
+      "id": "macosx-only",
+      "description": "仅含 __MACOSX 与 AppleDouble 元数据文件",
+      "entries": [
+        { "name": "__MACOSX/._libmupdf.lib", "data": "meta" },
+        { "name": "._hidden", "data": "meta" }
+      ],
+      "expectTar": "reject",
+      "expectPs51": "reject"
+    },
+    {
+      "id": "zip-slip-posix",
+      "description": "含 ../ 路径穿越",
+      "entries": [{ "name": "../escape.txt", "data": "evil" }],
+      "expectTar": "reject",
+      "expectPs51": "reject",
+      "expectCode": "ARCHIVE_SECURITY_VIOLATION"
+    },
+    {
+      "id": "zip-slip-backslash",
+      "description": "含 ..\\ 反斜杠路径穿越",
+      "entries": [{ "name": "..\\escape.txt", "data": "evil" }],
+      "expectTar": "reject",
+      "expectPs51": "reject",
+      "expectCode": "ARCHIVE_SECURITY_VIOLATION"
+    },
+    {
+      "id": "drive-letter",
+      "description": "含 Windows 盘符路径",
+      "entries": [{ "name": "C:/evil.txt", "data": "evil" }],
+      "expectTar": "reject",
+      "expectPs51": "reject",
+      "expectCode": "ARCHIVE_SECURITY_VIOLATION"
+    },
+    {
+      "id": "unc-path",
+      "description": "含 UNC 路径",
+      "entries": [{ "name": "//server/share/evil.txt", "data": "evil" }],
+      "expectTar": "reject",
+      "expectPs51": "reject",
+      "expectCode": "ARCHIVE_SECURITY_VIOLATION"
+    },
+    {
+      "id": "reserved-conin",
+      "description": "含 Windows 保留设备名 CONIN$",
+      "entries": [{ "name": "sub/CONIN$", "data": "evil" }],
+      "expectTar": "reject",
+      "expectPs51": "reject",
+      "expectCode": "ARCHIVE_SECURITY_VIOLATION"
+    },
+    {
+      "id": "reserved-conout",
+      "description": "含 Windows 保留设备名 CONOUT$.txt",
+      "entries": [{ "name": "sub/CONOUT$.txt", "data": "evil" }],
+      "expectTar": "reject",
+      "expectPs51": "reject",
+      "expectCode": "ARCHIVE_SECURITY_VIOLATION"
+    },
+    {
+      "id": "trailing-dot",
+      "description": "含 Windows 禁止的尾随点",
+      "entries": [{ "name": "dir./file.txt", "data": "evil" }],
+      "expectTar": "reject",
+      "expectPs51": "reject",
+      "expectCode": "ARCHIVE_SECURITY_VIOLATION"
+    },
+    {
+      "id": "trailing-space",
+      "description": "含 Windows 禁止的尾随空格",
+      "entries": [{ "name": "dir /file.txt", "data": "evil" }],
+      "expectTar": "reject",
+      "expectPs51": "reject",
+      "expectCode": "ARCHIVE_SECURITY_VIOLATION"
+    },
+    {
+      "id": "ntfs-ads",
+      "description": "含 NTFS ADS 冒号",
+      "entries": [{ "name": "lib:stream.txt", "data": "evil" }],
+      "expectTar": "reject",
+      "expectPs51": "reject",
+      "expectCode": "ARCHIVE_SECURITY_VIOLATION"
+    },
+    {
+      "id": "unix-symlink-in-zip",
+      "description": "ZIP 条目带 Unix 符号链接位 (0xA000)",
+      "entries": [{ "name": "libmupdf.so", "data": "libmupdf.so.1", "unixMode": 40960 }],
+      "expectTar": "reject",
+      "expectPs51": "reject",
+      "expectCode": "ARCHIVE_SECURITY_VIOLATION"
+    },
+    {
+      "id": "case-collision",
+      "description": "Windows 大小写不敏感路径碰撞",
+      "entries": [
+        { "name": "libmupdf-out/FitZ.h", "data": "a" },
+        { "name": "libmupdf-out/fitz.h", "data": "b" }
+      ],
+      "expectTar": "reject",
+      "expectPs51": "reject",
+      "expectCode": "ARCHIVE_SECURITY_VIOLATION"
+    },
+    {
+      "id": "file-dir-prefix-collision",
+      "description": "文件与目录前缀冲突",
+      "entries": [
+        { "name": "include", "data": "file-not-dir" },
+        { "name": "include/mupdf/fitz.h", "data": "header" }
+      ],
+      "expectTar": "reject",
+      "expectPs51": "reject",
+      "expectCode": "ARCHIVE_SECURITY_VIOLATION"
+    },
+    {
+      "id": "non-ascii-entry",
+      "description": "含非 ASCII 条目名（tar.exe 允许，PS 5.1 回退拒绝）",
+      "entries": [{ "name": "libmupdf-out/中文说明.txt", "data": "hello" }],
+      "expectTar": "accept",
+      "expectPs51": "reject",
+      "expectPs51Code": "ARCHIVE_NON_ASCII_PS_FALLBACK"
+    },
+    {
+      "id": "valid-ascii-with-spaces",
+      "description": "合法 ASCII 归档（含空格文件名与 libmupdf 布局）",
+      "entries": [
+        { "name": "libmupdf-out/libmupdf.lib", "data": "STATIC_LIB_BYTES" },
+        { "name": "libmupdf-out/include/mupdf/fitz.h", "data": "#pragma once\n" },
+        { "name": "libmupdf-out/readme file.txt", "data": "ok" }
+      ],
+      "expectTar": "accept",
+      "expectPs51": "accept"
+    }
+  ]
+}

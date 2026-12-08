@@ -1,3 +1,4 @@
+// @win-archive-contract: v1
 /**
  * 下载预编译 MuPDF 静态库脚本 (download-libmupdf.js)
  * 目的：从 firefly-omni 仓库的 ci-resources Release 下载预编译好的
@@ -107,6 +108,853 @@ function hasReadyMupdf(dir) {
   )
 }
 
+/** 统一临时/旧/孤儿/探针残留正则常量（与 §3.1 全仓对齐） */
+const RESIDUAL_ARTIFACT_REGEX = /\.(tmp|old|orphan|probe)-[0-9a-f]{8}(\.zip)?$/
+const WINDOWS_RESERVED_NAME_RE = /^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9]|LPT[1-9])(\..*)?$/i
+const DEFAULT_EXTRACT_TIMEOUT_MS = 300_000
+const PS_MAX_PATH_LENGTH = 240
+
+function randomHex8() {
+  return crypto.randomBytes(4).toString('hex')
+}
+
+function createTerminalError(message, code = 'ARCHIVE_SECURITY_VIOLATION', extra = {}) {
+  const err = new Error(message)
+  err.code = code
+  err.isTerminal = true
+  Object.assign(err, extra)
+  return err
+}
+
+function resolveWinTarExe(opts = {}) {
+  const existsSync = opts.existsSync || fs.existsSync
+  const arch = opts.arch || process.arch
+  const systemRoot =
+    opts.systemRoot || process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows'
+  if (arch === 'ia32') {
+    const sysnative = path.win32.join(systemRoot, 'Sysnative', 'tar.exe')
+    if (existsSync(sysnative)) return sysnative
+  }
+  const sys32 = path.win32.join(systemRoot, 'System32', 'tar.exe')
+  if (existsSync(sys32)) return sys32
+  return null
+}
+
+function resolveWinPowerShellExe(opts = {}) {
+  const existsSync = opts.existsSync || fs.existsSync
+  const arch = opts.arch || process.arch
+  const systemRoot =
+    opts.systemRoot || process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows'
+  if (arch === 'ia32') {
+    const sysnative = path.win32.join(
+      systemRoot,
+      'Sysnative',
+      'WindowsPowerShell',
+      'v1.0',
+      'powershell.exe'
+    )
+    if (existsSync(sysnative)) return sysnative
+  }
+  const sys32 = path.win32.join(
+    systemRoot,
+    'System32',
+    'WindowsPowerShell',
+    'v1.0',
+    'powershell.exe'
+  )
+  if (existsSync(sys32)) return sys32
+  throw createTerminalError(
+    `未找到系统 PowerShell 5.1 可执行文件: ${sys32}`,
+    'ARCHIVE_POWERSHELL_NOT_FOUND'
+  )
+}
+
+function buildCleanPsEnv(baseEnv = process.env, extra = {}) {
+  const cleaned = {}
+  for (const [k, v] of Object.entries(baseEnv || {})) {
+    if (k.toLowerCase() === 'psmodulepath') continue
+    cleaned[k] = v
+  }
+  return { ...cleaned, ...extra }
+}
+
+function isMetadataEntryPath(normalizedPath) {
+  if (!normalizedPath) return false
+  const parts = normalizedPath.split('/')
+  if (parts[0] === '__MACOSX') return true
+  const base = parts[parts.length - 1]
+  return base.startsWith('._')
+}
+
+/**
+ * 唯一归档条目路径归一化与安全校验（§3.1）
+ * @param {string} rawPath 原始条目路径
+ * @param {string} [platform] 目标平台
+ * @returns {{ normalized: string, segments: string[], isDir: boolean, isRootDir: boolean }}
+ */
+function normalizeArchiveEntryPath(rawPath, platform = process.platform) {
+  if (typeof rawPath !== 'string' || rawPath.length === 0) {
+    throw createTerminalError('归档条目路径为空或非法')
+  }
+  if (/[\u0000-\u001f]/.test(rawPath)) {
+    throw createTerminalError(`归档条目包含控制字符或 NUL: ${JSON.stringify(rawPath)}`)
+  }
+  // 拒绝 UNC / Windows 设备命名空间 / 绝对路径 / Windows 根相对路径 / 盘符路径
+  if (rawPath.startsWith('\\\\?\\') || rawPath.startsWith('\\\\.\\') || rawPath.startsWith('//')) {
+    throw createTerminalError(`归档条目包含 UNC 或设备命名空间: ${rawPath}`)
+  }
+  if (rawPath.startsWith('/') || rawPath.startsWith('\\')) {
+    throw createTerminalError(`归档条目为绝对路径或根相对路径: ${rawPath}`)
+  }
+  if (/^[A-Za-z]:/.test(rawPath)) {
+    throw createTerminalError(`归档条目包含 Windows 盘符: ${rawPath}`)
+  }
+
+  let p = rawPath.replace(/\\/g, '/')
+  const isDir = p.endsWith('/')
+  if (isDir) {
+    p = p.slice(0, -1)
+  }
+  while (p.startsWith('./')) {
+    p = p.slice(2)
+  }
+  if (p === '' || p === '.') {
+    return { normalized: '', segments: [], isDir: true, isRootDir: true }
+  }
+
+  const segments = p.split('/')
+  for (const seg of segments) {
+    if (seg === '') {
+      throw createTerminalError(`归档条目包含中间空段: ${rawPath}`)
+    }
+    if (seg === '..' || seg === '.') {
+      throw createTerminalError(`归档条目包含非法相对路径段 (${seg}): ${rawPath}`)
+    }
+    if (platform === 'win32') {
+      if (seg.includes(':')) {
+        throw createTerminalError(`归档条目包含 NTFS ADS 冒号: ${rawPath}`)
+      }
+      if (/[ .]$/.test(seg)) {
+        throw createTerminalError(`归档条目包含 Windows 禁止的尾随空格或点: ${rawPath}`)
+      }
+      if (WINDOWS_RESERVED_NAME_RE.test(seg)) {
+        throw createTerminalError(`归档条目命中 Windows 保留设备名 (${seg}): ${rawPath}`)
+      }
+    }
+  }
+  return {
+    normalized: segments.join('/'),
+    segments,
+    isDir,
+    isRootDir: false
+  }
+}
+
+function resolveCanonicalPath(targetPath, platform = process.platform) {
+  const abs = path.resolve(targetPath)
+  const realpathFn =
+    platform === 'win32' && typeof fs.realpathSync.native === 'function'
+      ? fs.realpathSync.native
+      : fs.realpathSync
+  const tail = []
+  let cur = abs
+  while (true) {
+    if (fs.existsSync(cur)) {
+      const real = realpathFn(cur)
+      return tail.length > 0 ? path.join(real, ...tail.reverse()) : real
+    }
+    const parent = path.dirname(cur)
+    if (parent === cur) {
+      return abs
+    }
+    tail.push(path.basename(cur))
+    cur = parent
+  }
+}
+
+/**
+ * 边界感知根目录 containment 校验（防 root-evil 前缀绕过、8.3 短名与盘符根 C:\）
+ */
+function isWithinRoot(root, candidate, platform = process.platform) {
+  const sep = platform === 'win32' ? '\\' : '/'
+  let normRoot = resolveCanonicalPath(root, platform)
+  let normCand = resolveCanonicalPath(candidate, platform)
+  if (platform === 'win32') {
+    normRoot = normRoot.replace(/\//g, '\\')
+    normCand = normCand.replace(/\//g, '\\')
+    while (normRoot.length > 1 && normRoot.endsWith('\\') && !/^[A-Za-z]:\\$/.test(normRoot)) {
+      normRoot = normRoot.slice(0, -1)
+    }
+    while (normCand.length > 1 && normCand.endsWith('\\') && !/^[A-Za-z]:\\$/.test(normCand)) {
+      normCand = normCand.slice(0, -1)
+    }
+    const r = normRoot.toLowerCase()
+    const c = normCand.toLowerCase()
+    const prefix = r.endsWith('\\') ? r : r + sep
+    return c === r || c.startsWith(prefix)
+  }
+  while (normRoot.length > 1 && normRoot.endsWith('/')) {
+    normRoot = normRoot.slice(0, -1)
+  }
+  if (normRoot === '/') {
+    return normCand.startsWith('/')
+  }
+  return normCand === normRoot || normCand.startsWith(normRoot + sep)
+}
+
+function runSubprocessSync(cmd, args, options = {}) {
+  const spawnFn = options.spawnSync || spawnSync
+  const res = spawnFn(cmd, args, {
+    stdio: 'pipe',
+    encoding: 'utf8',
+    shell: false,
+    windowsHide: true,
+    timeout: options.timeoutMs || DEFAULT_EXTRACT_TIMEOUT_MS,
+    env: options.env || process.env,
+    maxBuffer: 64 * 1024 * 1024
+  })
+  const spawnError = res.error || null
+  const timedOut = Boolean(spawnError && spawnError.code === 'ETIMEDOUT')
+  return {
+    exitCode: typeof res.status === 'number' ? res.status : null,
+    signal: res.signal || null,
+    timedOut,
+    spawnError,
+    stdout: typeof res.stdout === 'string' ? res.stdout : (res.stdout || '').toString('utf8'),
+    stderr: typeof res.stderr === 'string' ? res.stderr : (res.stderr || '').toString('utf8')
+  }
+}
+
+function parseTarListOutput(stdout) {
+  const entries = []
+  const lines = String(stdout || '').split(/\r?\n/)
+  const bsdtarRe =
+    /^([-dlhbcps])[rwxstST-]{9}[@+.]?\s+\d+\s+\S+\s+\S+\s+(\d+)\s+(?:\S+\s+\d{1,2}|\d{1,2}\s+\S+)\s+(?:\d{2}:\d{2}|\d{4})\s+(.+)$/
+  const gnutarRe =
+    /^([-dlhbcps])[rwxstST-]{9}[@+.]?\s+\S+\s+(\d+)\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?\s+(.+)$/
+  const deviceOrSpecialRe = /^([hbcps])[rwxstST-]{9}[@+.]?\s+(.+)$/
+
+  for (const rawLine of lines) {
+    const line = rawLine.trimEnd()
+    if (!line.trim()) continue
+    let m = line.match(bsdtarRe) || line.match(gnutarRe)
+    if (m) {
+      const type = m[1]
+      const size = BigInt(m[2])
+      let namePart = m[3]
+      let linkTarget = null
+      if (type === 'l' || type === 'h') {
+        const sep = type === 'l' ? ' -> ' : ' link to '
+        const idx = namePart.indexOf(sep)
+        if (idx !== -1) {
+          linkTarget = namePart.slice(idx + sep.length)
+          namePart = namePart.slice(0, idx)
+        }
+      }
+      entries.push({ type, size, rawPath: namePart, linkTarget })
+      continue
+    }
+    const devM = line.match(deviceOrSpecialRe)
+    if (devM) {
+      entries.push({ type: devM[1], size: 0n, rawPath: devM[2], linkTarget: null })
+      continue
+    }
+    throw createTerminalError(
+      `无法解析 tar -tvf 输出行（Fail-Closed）: ${line}`,
+      'ARCHIVE_PARSE_ERROR'
+    )
+  }
+  return entries
+}
+
+function parseUnzipZOutput(stdout) {
+  const entries = []
+  const lines = String(stdout || '').split(/\r?\n/)
+  const entryRe =
+    /^([-dlhbcps])(?:[rwxstST-]{9}|[rwxahsAHS-]{6})\s+\S+\s+\S+\s+(\d+)\s+\S+\s+\S+\s+\d{2}-[A-Za-z]{3}-\d{2}\s+\d{2}:\d{2}\s+(.+)$/
+  for (const rawLine of lines) {
+    const line = rawLine.trimEnd()
+    if (!line.trim()) continue
+    if (
+      /^Archive:\s/.test(line) ||
+      /^Zip file size:\s/.test(line) ||
+      /^\d+\s+files?,\s/.test(line) ||
+      /^Empty zipfile\.?$/i.test(line)
+    ) {
+      continue
+    }
+    const m = line.match(entryRe)
+    if (!m) {
+      throw createTerminalError(
+        `无法解析 unzip -Z 输出行（Fail-Closed）: ${line}`,
+        'ARCHIVE_PARSE_ERROR'
+      )
+    }
+    entries.push({
+      type: m[1],
+      size: BigInt(m[2]),
+      rawPath: m[3],
+      linkTarget: null
+    })
+  }
+  return entries
+}
+
+function inspectArchiveEntries(archivePath, opts = {}) {
+  const platform = opts.platform || process.platform
+  const format = opts.format || (archivePath.endsWith('.zip') ? 'zip' : 'tar.gz')
+  const timeoutMs = opts.timeoutMs || DEFAULT_EXTRACT_TIMEOUT_MS
+  const env = { ...process.env, LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8' }
+
+  if (format === 'zip' && platform === 'linux') {
+    const res = runSubprocessSync('unzip', ['-Z', archivePath], {
+      ...opts,
+      env: { ...process.env, LC_ALL: 'C', LANG: 'C' },
+      timeoutMs
+    })
+    if (res.spawnError && res.spawnError.code === 'ENOENT') {
+      throw createTerminalError(
+        'Linux 缺少 unzip 命令，无法执行 .zip 安全预检',
+        'ARCHIVE_MISSING_DEPENDENCY'
+      )
+    }
+    if (res.timedOut) {
+      throw createTerminalError(`unzip -Z 预检超时: ${archivePath}`, 'ARCHIVE_TIMEOUT')
+    }
+    if (res.spawnError || res.exitCode === null || res.exitCode >= 2) {
+      throw new Error(
+        `unzip -Z 预检失败 (exit=${res.exitCode}): ${(res.stderr || res.stdout || '').trim()}`
+      )
+    }
+    return parseUnzipZOutput(res.stdout)
+  }
+
+  let tarCmd = 'tar'
+  if (platform === 'win32') {
+    tarCmd = opts.tarExe || resolveWinTarExe(opts)
+    if (!tarCmd) {
+      throw new Error('Windows 系统缺少 System32\\tar.exe')
+    }
+  }
+  const tarArgs = format === 'tar.gz' ? ['-tzvf', archivePath] : ['-tvf', archivePath]
+  const res = runSubprocessSync(tarCmd, tarArgs, { ...opts, env, timeoutMs })
+  if (res.timedOut) {
+    throw createTerminalError(`tar 预检超时: ${archivePath}`, 'ARCHIVE_TIMEOUT')
+  }
+  if (res.spawnError || res.exitCode !== 0) {
+    throw new Error(
+      `tar 预检失败 (exit=${res.exitCode}): ${(res.stderr || res.stdout || (res.spawnError && res.spawnError.message) || '').trim()}`
+    )
+  }
+  return parseTarListOutput(res.stdout)
+}
+
+function isAllowedPosixSharedLibSymlink(normalizedPath, linkTarget) {
+  const base = path.posix.basename(normalizedPath)
+  if (!/(\.so(\.\d+)*|\.dylib)$/i.test(base)) return false
+  if (!linkTarget || linkTarget.startsWith('/') || linkTarget.startsWith('\\')) return false
+  const dir = path.posix.dirname(normalizedPath)
+  const resolved = path.posix.normalize(dir === '.' ? linkTarget : path.posix.join(dir, linkTarget))
+  if (resolved === '..' || resolved.startsWith('../') || resolved.startsWith('/')) return false
+  return true
+}
+
+/**
+ * 校验归档条目安全性并计算预期非目录非元数据条目总数与展开总大小
+ */
+function assertSafeArchiveEntries(entries, opts = {}) {
+  const platform = opts.platform || process.platform
+  const format = opts.format || 'zip'
+  const seenFiles = new Set()
+  const seenDirs = new Set()
+  const seenCaseInsensitive = new Map()
+  let expectedEntryCount = 0
+  let declaredTotalBytes = 0n
+
+  for (const entry of entries) {
+    if (!['-', 'd', 'l'].includes(entry.type)) {
+      throw createTerminalError(
+        `归档包含禁止条目类型 (${entry.type}): ${entry.rawPath}`,
+        'ARCHIVE_SECURITY_VIOLATION'
+      )
+    }
+    const norm = normalizeArchiveEntryPath(entry.rawPath, platform)
+    if (norm.isRootDir) continue
+
+    if (entry.type === 'l') {
+      if (platform === 'win32' || format === 'zip') {
+        throw createTerminalError(
+          `拒绝归档符号链接条目: ${entry.rawPath}`,
+          'ARCHIVE_SECURITY_VIOLATION'
+        )
+      }
+      if (!isAllowedPosixSharedLibSymlink(norm.normalized, entry.linkTarget)) {
+        throw createTerminalError(
+          `拒绝非版本化共享库或越界符号链接: ${entry.rawPath} -> ${entry.linkTarget}`,
+          'ARCHIVE_SECURITY_VIOLATION'
+        )
+      }
+    }
+
+    const isDirEntry = entry.type === 'd' || norm.isDir
+    const p = norm.normalized
+
+    // 校验同归档文件/目录前缀冲突
+    if (isDirEntry) {
+      if (seenFiles.has(p)) {
+        throw createTerminalError(`归档存在文件与目录同名冲突: ${p}`, 'ARCHIVE_SECURITY_VIOLATION')
+      }
+      seenDirs.add(p)
+    } else {
+      if (seenDirs.has(p)) {
+        throw createTerminalError(`归档存在文件与目录同名冲突: ${p}`, 'ARCHIVE_SECURITY_VIOLATION')
+      }
+      seenFiles.add(p)
+    }
+
+    // 校验祖先段不能与已记录文件冲突
+    for (let i = 1; i < norm.segments.length; i++) {
+      const ancestor = norm.segments.slice(0, i).join('/')
+      if (seenFiles.has(ancestor)) {
+        throw createTerminalError(
+          `归档存在文件/目录前缀冲突: ${ancestor} 与 ${p}`,
+          'ARCHIVE_SECURITY_VIOLATION'
+        )
+      }
+      seenDirs.add(ancestor)
+    }
+
+    if (platform === 'win32') {
+      const lower = p.toLowerCase()
+      const prev = seenCaseInsensitive.get(lower)
+      if (prev && prev !== p) {
+        throw createTerminalError(
+          `归档存在 Windows 大小写不敏感路径碰撞: ${prev} 与 ${p}`,
+          'ARCHIVE_SECURITY_VIOLATION'
+        )
+      }
+      seenCaseInsensitive.set(lower, p)
+    }
+
+    if (!isDirEntry && !isMetadataEntryPath(p)) {
+      expectedEntryCount += 1
+      if (typeof entry.size === 'bigint' && entry.size > 0n) {
+        declaredTotalBytes += entry.size
+      }
+    }
+  }
+
+  return { expectedEntryCount, declaredTotalBytes }
+}
+
+function runWriteProbe(probeBasePath) {
+  const probePath = `${probeBasePath}.probe-${randomHex8()}`
+  try {
+    fs.writeFileSync(probePath, '1')
+  } catch (err) {
+    throw createTerminalError(
+      `解压前同卷写探针失败 (${err.code || err.message}): ${probePath}`,
+      err.code || 'ARCHIVE_PROBE_FAILED'
+    )
+  } finally {
+    try {
+      fs.rmSync(probePath, { force: true })
+    } catch {
+      // 忽略探针清理失败
+    }
+  }
+}
+
+function assertSufficientDiskSpace(dirPath, declaredTotalBytes, opts = {}) {
+  if (!declaredTotalBytes || declaredTotalBytes <= 0n) return
+  const statfsFn = opts.statfsSync || fs.statfsSync
+  if (typeof statfsFn !== 'function') return
+  let st
+  try {
+    st = statfsFn(dirPath)
+  } catch {
+    return
+  }
+  const available = BigInt(st.bavail) * BigInt(st.bsize)
+  const required = (declaredTotalBytes * 11n + 9n) / 10n
+  if (available < required) {
+    throw createTerminalError(
+      `磁盘可用空间不足: 需要 ${required} bytes，可用 ${available} bytes`,
+      'ENOSPC'
+    )
+  }
+}
+
+function makeWritableRecursive(targetPath) {
+  if (!fs.existsSync(targetPath)) return
+  let lst
+  try {
+    lst = fs.lstatSync(targetPath)
+  } catch {
+    return
+  }
+  if (lst.isSymbolicLink()) return
+  if (lst.isDirectory()) {
+    try {
+      fs.chmodSync(targetPath, 0o777)
+    } catch {
+      // ignore
+    }
+    let children = []
+    try {
+      children = fs.readdirSync(targetPath)
+    } catch {
+      children = []
+    }
+    for (const child of children) {
+      makeWritableRecursive(path.join(targetPath, child))
+    }
+  } else {
+    try {
+      fs.chmodSync(targetPath, 0o666)
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function removeDirSafe(dirPath) {
+  if (!dirPath || !fs.existsSync(dirPath)) return
+  makeWritableRecursive(dirPath)
+  fs.rmSync(dirPath, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+}
+
+function renameWithAvRetry(src, dst, opts = {}) {
+  const renameFn = opts.renameSync || fs.renameSync
+  const maxAttempts = opts.maxAttempts || 5
+  const baseDelayMs = opts.baseDelayMs || 100
+  let lastErr
+  for (let i = 0; i < maxAttempts; i++) {
+    try {
+      renameFn(src, dst)
+      return
+    } catch (err) {
+      lastErr = err
+      if (!['EPERM', 'EBUSY', 'EACCES'].includes(err.code) || i === maxAttempts - 1) {
+        throw err
+      }
+      const until = Date.now() + baseDelayMs * (i + 1)
+      while (Date.now() < until) {
+        // 同步退避等待 AV 释放句柄
+      }
+    }
+  }
+  throw lastErr
+}
+
+function installNewDirectory(tempDir, targetDir, opts = {}) {
+  ensureDir(path.dirname(targetDir))
+  try {
+    renameWithAvRetry(tempDir, targetDir, opts)
+  } catch (err) {
+    if (err.code !== 'EXDEV') throw err
+    try {
+      fs.cpSync(tempDir, targetDir, { recursive: true })
+    } catch (cpErr) {
+      try {
+        removeDirSafe(targetDir)
+      } catch {
+        // ignore
+      }
+      throw cpErr
+    }
+    try {
+      removeDirSafe(tempDir)
+    } catch {
+      // ignore
+    }
+  }
+}
+
+/**
+ * 替换既有目录：三步交换 + 失败回滚 + 回滚失败保护唯一恢复副本 oldPath
+ */
+function replaceDirectory(tempDir, targetDir, opts = {}) {
+  if (!fs.existsSync(targetDir)) {
+    installNewDirectory(tempDir, targetDir, opts)
+    return
+  }
+  const oldPath = `${targetDir}.old-${randomHex8()}`
+  let canDeleteOld = true
+  let movedOld = false
+  try {
+    renameWithAvRetry(targetDir, oldPath, opts)
+    movedOld = true
+    try {
+      installNewDirectory(tempDir, targetDir, opts)
+    } catch (swapErr) {
+      try {
+        removeDirSafe(targetDir)
+      } catch {
+        // ignore partial target cleanup error
+      }
+      try {
+        renameWithAvRetry(oldPath, targetDir, opts)
+        movedOld = false
+      } catch (rollbackErr) {
+        canDeleteOld = false
+        const fatal = new Error(
+          `[FATAL] 目录替换失败且回滚失败，已保留唯一恢复副本 ${oldPath}: ${rollbackErr.message}`
+        )
+        fatal.code = rollbackErr.code || 'ARCHIVE_ROLLBACK_FAILED'
+        fatal.oldPath = oldPath
+        fatal.targetPath = targetDir
+        fatal.cause = swapErr
+        throw fatal
+      }
+      throw swapErr
+    }
+  } finally {
+    if (movedOld && canDeleteOld) {
+      try {
+        removeDirSafe(oldPath)
+      } catch (cleanErr) {
+        log(`ERROR: 清理旧目录失败（不影响主流程）: ${oldPath}: ${cleanErr.message}`)
+      }
+    }
+  }
+}
+
+function collectBusinessFiles(dir) {
+  const files = []
+  function walk(cur) {
+    for (const name of fs.readdirSync(cur)) {
+      if (
+        name === '__MACOSX' ||
+        name === 'Thumbs.db' ||
+        name === 'desktop.ini' ||
+        name.startsWith('.')
+      ) {
+        continue
+      }
+      const full = path.join(cur, name)
+      const lst = fs.lstatSync(full)
+      if (lst.isSymbolicLink()) continue
+      if (lst.isDirectory()) {
+        walk(full)
+      } else if (lst.isFile() && lst.size > 0) {
+        files.push(full)
+      }
+    }
+  }
+  if (fs.existsSync(dir)) walk(dir)
+  return files
+}
+
+function verifyExtractedFiles(tempDir, expectedEntryCount, opts = {}) {
+  const platform = opts.platform || process.platform
+  const format = opts.format || 'zip'
+  let actualCount = 0
+
+  function walk(cur) {
+    for (const name of fs.readdirSync(cur)) {
+      const full = path.join(cur, name)
+      const relPosix = path.relative(tempDir, full).replace(/\\/g, '/')
+      const lst = fs.lstatSync(full)
+
+      if (lst.isSymbolicLink()) {
+        if (platform === 'win32' || format === 'zip') {
+          throw createTerminalError(`解压后发现禁止的符号链接/重解析点: ${relPosix}`)
+        }
+        const linkTarget = fs.readlinkSync(full)
+        if (!isAllowedPosixSharedLibSymlink(relPosix, linkTarget)) {
+          throw createTerminalError(
+            `解压后发现越界或非版本化共享库软链: ${relPosix} -> ${linkTarget}`
+          )
+        }
+        let targetStat
+        try {
+          const realTarget = fs.realpathSync(full)
+          if (!isWithinRoot(tempDir, realTarget, platform)) {
+            throw createTerminalError(`软链目标逃逸临时根: ${relPosix} -> ${realTarget}`)
+          }
+          targetStat = fs.statSync(realTarget)
+        } catch (err) {
+          if (err.isTerminal) throw err
+          throw createTerminalError(`解压后发现悬空或循环软链: ${relPosix}`)
+        }
+        if (!targetStat.isFile()) {
+          throw createTerminalError(`软链目标非常规文件: ${relPosix}`)
+        }
+        if (!isMetadataEntryPath(relPosix)) {
+          actualCount += 1
+        }
+        continue
+      }
+
+      if (!isWithinRoot(tempDir, full, platform)) {
+        throw createTerminalError(`落盘路径越界临时根: ${full}`)
+      }
+
+      if (lst.isDirectory()) {
+        walk(full)
+      } else if (lst.isFile()) {
+        if (!isMetadataEntryPath(relPosix)) {
+          actualCount += 1
+        }
+      } else {
+        throw createTerminalError(`落盘非常规文件类型: ${relPosix}`)
+      }
+    }
+  }
+
+  walk(tempDir)
+
+  if (typeof expectedEntryCount === 'number' && actualCount !== expectedEntryCount) {
+    throw new Error(
+      `解压条目数不闭合: 预期 ${expectedEntryCount}，实际落盘 ${actualCount} (${tempDir})`
+    )
+  }
+  const businessFiles = collectBusinessFiles(tempDir)
+  if (businessFiles.length === 0) {
+    throw new Error(`归档解压后无有效非空业务文件: ${tempDir}`)
+  }
+  return { actualCount, businessFiles }
+}
+
+function buildPs51ExtractScript() {
+  return [
+    '$OutputEncoding = [Text.Encoding]::UTF8',
+    '[Console]::OutputEncoding = [Text.Encoding]::UTF8',
+    "$ErrorActionPreference = 'Stop'",
+    'try {',
+    '  Add-Type -AssemblyName System.IO.Compression.FileSystem',
+    '  $archive = $env:FF_ARCHIVE',
+    '  $dest = $env:FF_DEST',
+    '  $destRaw = [IO.Path]::GetFullPath($dest)',
+    "  $destFull = if ($destRaw -match '^[A-Za-z]:\\\\$') { $destRaw } else { $destRaw.TrimEnd('\\') }",
+    "  $destPrefix = if ($destFull.EndsWith('\\')) { $destFull } else { $destFull + '\\' }",
+    "  $reservedRe = '^(CON|PRN|AUX|NUL|CONIN\\$|CONOUT\\$|COM[1-9]|LPT[1-9])(\\..*)?$'",
+    "  $seenFiles = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)",
+    "  $seenDirs = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)",
+    "  $seenLower = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::OrdinalIgnoreCase)",
+    '  [Int64]$declaredTotal = 0',
+    '  [int]$expectedCount = 0',
+    '  $zip = [System.IO.Compression.ZipFile]::OpenRead($archive)',
+    '  try {',
+    '    foreach ($e in $zip.Entries) {',
+    "      if ($null -eq $e.PSObject.Properties['ExternalAttributes']) {",
+    "        throw 'ARCHIVE_PS_EXTERNAL_ATTRIBUTES_MISSING: ZipArchiveEntry 缺少 ExternalAttributes 属性'",
+    '      }',
+    '      $raw = $e.FullName',
+    "      if ([string]::IsNullOrEmpty($raw)) { throw 'ARCHIVE_SECURITY_VIOLATION: 空条目名' }",
+    "      if ($raw -match '[^\\x00-\\x7F]') { throw ('ARCHIVE_NON_ASCII_PS_FALLBACK: ' + $raw) }",
+    "      if ($raw -match '[\\x00-\\x1F]') { throw ('ARCHIVE_SECURITY_VIOLATION: 控制字符 ' + $raw) }",
+    '      $unixMode = (([int]($e.ExternalAttributes -shr 16)) -band 0xF000)',
+    "      if ($unixMode -ne 0 -and $unixMode -ne 0x8000 -and $unixMode -ne 0x4000) { throw ('ARCHIVE_SECURITY_VIOLATION: 拒绝软链或特殊文件 ' + $raw) }",
+    "      if ($raw.StartsWith('/') -or $raw.StartsWith('\\') -or $raw -match '^[A-Za-z]:') {",
+    "        throw ('ARCHIVE_SECURITY_VIOLATION: 绝对路径或盘符 ' + $raw)",
+    '      }',
+    "      $p = $raw.Replace('\\', '/')",
+    "      $isDir = $p.EndsWith('/')",
+    '      if ($isDir) { $p = $p.Substring(0, $p.Length - 1) }',
+    "      while ($p.StartsWith('./')) { $p = $p.Substring(2) }",
+    "      if ($p -eq '' -or $p -eq '.') { continue }",
+    "      $segs = $p.Split('/')",
+    '      foreach ($s in $segs) {',
+    "        if ($s -eq '' -or $s -eq '..' -or $s -eq '.') { throw ('ARCHIVE_SECURITY_VIOLATION: 非法路径段 ' + $raw) }",
+    "        if ($s.Contains(':')) { throw ('ARCHIVE_SECURITY_VIOLATION: 禁止 ADS 冒号 ' + $raw) }",
+    "        if ($s -match '[ .]$') { throw ('ARCHIVE_SECURITY_VIOLATION: 禁止尾随空格或点 ' + $raw) }",
+    "        if ($s -imatch $reservedRe) { throw ('ARCHIVE_SECURITY_VIOLATION: 保留设备名 ' + $raw) }",
+    '      }',
+    "      $norm = ($segs -join '/')",
+    "      $relWin = ($segs -join '\\')",
+    '      $fullTarget = [IO.Path]::GetFullPath([IO.Path]::Combine($destFull, $relWin))',
+    '      if (-not ($fullTarget.Equals($destFull, [StringComparison]::OrdinalIgnoreCase) -or $fullTarget.StartsWith($destPrefix, [StringComparison]::OrdinalIgnoreCase))) {',
+    "        throw ('ARCHIVE_SECURITY_VIOLATION: 目标越界 ' + $raw)",
+    '      }',
+    '      if ($fullTarget.Length -gt ' + PS_MAX_PATH_LENGTH + ') {',
+    "        throw ('ARCHIVE_PATH_TOO_LONG: ' + $fullTarget.Length + ' > " +
+      PS_MAX_PATH_LENGTH +
+      " (' + $raw + ')')",
+    '      }',
+    '      if ($isDir) {',
+    "        if ($seenFiles.Contains($norm)) { throw ('ARCHIVE_SECURITY_VIOLATION: 文件目录冲突 ' + $norm) }",
+    '        [void]$seenDirs.Add($norm)',
+    '      } else {',
+    "        if ($seenDirs.Contains($norm)) { throw ('ARCHIVE_SECURITY_VIOLATION: 文件目录冲突 ' + $norm) }",
+    '        [void]$seenFiles.Add($norm)',
+    '      }',
+    '      for ($i = 1; $i -lt $segs.Length; $i++) {',
+    "        $anc = ($segs[0..($i-1)] -join '/')",
+    "        if ($seenFiles.Contains($anc)) { throw ('ARCHIVE_SECURITY_VIOLATION: 前缀冲突 ' + $anc) }",
+    '        [void]$seenDirs.Add($anc)',
+    '      }',
+    '      if ($seenLower.ContainsKey($norm) -and $seenLower[$norm] -cne $norm) {',
+    "        throw ('ARCHIVE_SECURITY_VIOLATION: 大小写碰撞 ' + $seenLower[$norm] + ' vs ' + $norm)",
+    '      }',
+    '      $seenLower[$norm] = $norm',
+    "      $isMeta = ($segs[0] -eq '__MACOSX' -or $segs[$segs.Length - 1].StartsWith('._'))",
+    '      if (-not $isDir -and -not $isMeta) {',
+    '        $expectedCount++',
+    '        $declaredTotal += [Int64]$e.Length',
+    '      }',
+    '    }',
+    '  } finally {',
+    '    if ($null -ne $zip) { $zip.Dispose() }',
+    '  }',
+    '  if ($declaredTotal -gt 0) {',
+    '    $rootDrive = [IO.Path]::GetPathRoot($destFull)',
+    "    if ($rootDrive -and $rootDrive.Length -ge 2 -and $rootDrive[1] -eq ':') {",
+    '      $freeBytes = ([IO.DriveInfo]::new($rootDrive)).AvailableFreeSpace',
+    '      $needBytes = [Int64][Math]::Floor(([decimal]$declaredTotal * 11 + 9) / 10)',
+    "      if ($freeBytes -lt $needBytes) { throw ('ENOSPC: 空间不足 need=' + $needBytes + ' free=' + $freeBytes) }",
+    '    }',
+    '  }',
+    '  [System.IO.Compression.ZipFile]::ExtractToDirectory($archive, $dest)',
+    "  Write-Output ('FF_PS_EXPECTED_COUNT=' + $expectedCount)",
+    '  exit 0',
+    '} catch {',
+    '  [Console]::Error.WriteLine($_.Exception.ToString())',
+    '  exit 1',
+    '}'
+  ].join('\n')
+}
+
+function extractZipWithPs51(archivePath, tempDir, opts = {}) {
+  const psExe = opts.psExe || resolveWinPowerShellExe(opts)
+  const psScript = buildPs51ExtractScript()
+  const psEnv = buildCleanPsEnv(opts.env || process.env, {
+    FF_ARCHIVE: path.resolve(archivePath),
+    FF_DEST: path.resolve(tempDir)
+  })
+  const res = runSubprocessSync(
+    psExe,
+    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', psScript],
+    { ...opts, env: psEnv }
+  )
+  if (res.timedOut) {
+    throw createTerminalError(`PowerShell 5.1 解压超时: ${archivePath}`, 'ARCHIVE_TIMEOUT')
+  }
+  if (res.spawnError || res.exitCode !== 0) {
+    const detail = (
+      res.stderr ||
+      res.stdout ||
+      (res.spawnError && res.spawnError.message) ||
+      ''
+    ).trim()
+    let code = 'ARCHIVE_PS_EXTRACT_FAILED'
+    if (detail.includes('ARCHIVE_NON_ASCII_PS_FALLBACK')) code = 'ARCHIVE_NON_ASCII_PS_FALLBACK'
+    else if (detail.includes('ARCHIVE_PATH_TOO_LONG')) code = 'ARCHIVE_PATH_TOO_LONG'
+    else if (detail.includes('ARCHIVE_SECURITY_VIOLATION')) code = 'ARCHIVE_SECURITY_VIOLATION'
+    else if (detail.includes('ENOSPC')) code = 'ENOSPC'
+    const err = new Error(`PowerShell 5.1 安全解压失败: ${detail}`)
+    err.code = code
+    err.isTerminal = code !== 'ARCHIVE_PS_EXTRACT_FAILED'
+    throw err
+  }
+  const m = res.stdout.match(/FF_PS_EXPECTED_COUNT=(\d+)/)
+  if (!m) {
+    throw new Error('PowerShell 5.1 解压未返回预期条目数计数')
+  }
+  return Number(m[1])
+}
+
 /**
  * 递归复制目录内容（保持相对结构）
  * @param {string} src 源目录
@@ -126,123 +974,184 @@ function copyDirSync(src, dest) {
 }
 
 /**
- * 解压压缩包
+ * 安全解压压缩包（§3.1 统一归档安全契约）
  * @param {string} archive 压缩包路径
  * @param {string} destDir 解压目标
+ * @param {object} [opts] 可选注入参数（测试与平台覆盖）
  */
-function extractArchive(archive, destDir) {
-  ensureDir(destDir)
-  const isTarGz = archive.endsWith('.tar.gz')
-  const isZip = archive.endsWith('.zip')
-  let res = null
-  if (isTarGz) {
-    res = spawnSync('tar', ['-xzf', archive, '-C', destDir], { stdio: 'pipe' })
-    if (res.status === 0) {
-      log(`解压成功 (tar.gz): ${path.basename(archive)}`)
-      return
-    }
-    // 备用 7z 解压 tar.gz
-    const res7z = spawnSync('7z', ['x', archive, `-so`], { stdio: ['pipe', 'pipe', 'pipe'] })
-    if (res7z.status === 0 && res7z.stdout) {
-      const resTar = spawnSync('tar', ['-xf', '-', '-C', destDir], {
-        input: res7z.stdout,
-        stdio: ['pipe', 'pipe', 'pipe']
+function extractArchive(archive, destDir, opts = {}) {
+  const platform = opts.platform || process.platform
+  const lower = archive.toLowerCase()
+  const isTarGz = lower.endsWith('.tar.gz') || lower.endsWith('.tgz')
+  const isZip = lower.endsWith('.zip')
+  if (!isTarGz && !isZip) {
+    throw createTerminalError(`不支持的压缩包格式: ${archive}`, 'ARCHIVE_UNSUPPORTED_FORMAT')
+  }
+  if (!fs.existsSync(archive)) {
+    throw createTerminalError(`归档文件不存在: ${archive}`, 'ENOENT')
+  }
+
+  const beforeStat = fs.statSync(archive)
+  const resolvedDest = path.resolve(destDir)
+  ensureDir(path.dirname(resolvedDest))
+
+  let tempDir = `${resolvedDest}.tmp-${randomHex8()}`
+  fs.mkdirSync(tempDir, { recursive: false })
+
+  try {
+    // 前置外置写探针（绝不污染 tempDir 计数）
+    runWriteProbe(tempDir)
+
+    if (isTarGz) {
+      let tarCmd = 'tar'
+      if (platform === 'win32') {
+        tarCmd = opts.tarExe !== undefined ? opts.tarExe : resolveWinTarExe(opts)
+        if (!tarCmd) {
+          throw createTerminalError(
+            'Windows 缺少 System32\\tar.exe，拒绝回退裸 tar 解压 .tar.gz',
+            'ARCHIVE_TAR_NOT_FOUND'
+          )
+        }
+      }
+      const entries = inspectArchiveEntries(archive, {
+        ...opts,
+        platform,
+        format: 'tar.gz',
+        tarExe: tarCmd
       })
-      if (resTar.status === 0) {
-        log(`解压成功 (tar.gz, 7z+tar): ${path.basename(archive)}`)
-        return
+      const { expectedEntryCount } = assertSafeArchiveEntries(entries, {
+        platform,
+        format: 'tar.gz'
+      })
+      const res = runSubprocessSync(tarCmd, ['-xf', archive, '-C', tempDir], {
+        ...opts,
+        env: { ...process.env, LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8' }
+      })
+      if (res.timedOut) {
+        throw createTerminalError(`tar.gz 解压超时: ${archive}`, 'ARCHIVE_TIMEOUT')
       }
-    }
-    throw new Error(
-      `tar 解压失败: ${archive}（${(res.stderr || res.stdout || '').toString().trim()}）`
-    )
-  }
-  if (isZip) {
-    if (process.platform === 'win32') {
-      // 1. 尝试 7z（查找常见安装路径）
-      const possible7z = [
-        '7z',
-        'C:\\Program Files\\7-Zip\\7z.exe',
-        'C:\\Program Files (x86)\\7-Zip\\7z.exe',
-        'C:\\ProgramData\\chocolatey\\bin\\7z.exe'
-      ]
-      for (const cmd7z of possible7z) {
+      if (res.spawnError || res.exitCode !== 0) {
+        throw new Error(
+          `tar.gz 解压失败 (exit=${res.exitCode}): ${(res.stderr || res.stdout || (res.spawnError && res.spawnError.message) || '').trim()}`
+        )
+      }
+      verifyExtractedFiles(tempDir, expectedEntryCount, { platform, format: 'tar.gz' })
+      log(`解压成功 (tar.gz): ${path.basename(archive)}`)
+    } else if (platform === 'win32') {
+      const tarExe = opts.tarExe !== undefined ? opts.tarExe : resolveWinTarExe(opts)
+      let extracted = false
+
+      if (tarExe) {
         try {
-          res = spawnSync(cmd7z, ['x', archive, `-o${destDir}`, '-y'], { stdio: 'pipe' })
-          if (res.status === 0) {
-            log(`解压成功 (zip, ${cmd7z}): ${path.basename(archive)}`)
-            return
+          const entries = inspectArchiveEntries(archive, {
+            ...opts,
+            platform,
+            format: 'zip',
+            tarExe
+          })
+          const { expectedEntryCount, declaredTotalBytes } = assertSafeArchiveEntries(entries, {
+            platform,
+            format: 'zip'
+          })
+          assertSufficientDiskSpace(path.dirname(tempDir), declaredTotalBytes, opts)
+
+          const res = runSubprocessSync(tarExe, ['-xf', archive, '-C', tempDir], {
+            ...opts,
+            env: { ...process.env, LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8' }
+          })
+          if (res.timedOut) {
+            throw createTerminalError(`tar.exe 解压超时: ${archive}`, 'ARCHIVE_TIMEOUT')
           }
-        } catch (e) {
-          // 继续尝试下一个
+          if (!res.spawnError && res.exitCode === 0) {
+            verifyExtractedFiles(tempDir, expectedEntryCount, { platform, format: 'zip' })
+            extracted = true
+            log(`解压成功 (zip, System32\\tar.exe): ${path.basename(archive)}`)
+          }
+        } catch (tarErr) {
+          // 安全违规、空间不足、超时等终态错误严禁跨工具重试；其余非终态失败允许回退 PS 5.1 独立预检+解压
+          if (tarErr && tarErr.isTerminal) throw tarErr
         }
       }
 
-      // 2. 尝试系统 tar
+      if (!extracted) {
+        // 清空临时目录；清理失败则改名隔离并另建新空目录
+        try {
+          removeDirSafe(tempDir)
+          fs.mkdirSync(tempDir, { recursive: false })
+        } catch {
+          const orphanDir = `${tempDir}.orphan-${randomHex8()}`
+          try {
+            renameWithAvRetry(tempDir, orphanDir)
+          } catch {
+            // ignore
+          }
+          tempDir = `${resolvedDest}.tmp-${randomHex8()}`
+          fs.mkdirSync(tempDir, { recursive: false })
+        }
+
+        const psExpectedCount = extractZipWithPs51(archive, tempDir, opts)
+        verifyExtractedFiles(tempDir, psExpectedCount, { platform, format: 'zip' })
+        log(`解压成功 (zip, PowerShell 5.1 .NET ZipFile): ${path.basename(archive)}`)
+      }
+    } else {
+      // POSIX .zip：macOS 走系统 bsdtar，Linux 走 unzip（含 LC_ALL=C unzip -Z 预检）
+      const entries = inspectArchiveEntries(archive, { ...opts, platform, format: 'zip' })
+      const { expectedEntryCount, declaredTotalBytes } = assertSafeArchiveEntries(entries, {
+        platform,
+        format: 'zip'
+      })
+      assertSufficientDiskSpace(path.dirname(tempDir), declaredTotalBytes, opts)
+
+      if (platform === 'linux') {
+        const res = runSubprocessSync('unzip', ['-q', '-o', archive, '-d', tempDir], {
+          ...opts,
+          env: { ...process.env, LC_ALL: 'C', LANG: 'C' }
+        })
+        if (res.spawnError && res.spawnError.code === 'ENOENT') {
+          throw createTerminalError('Linux 缺少 unzip 命令', 'ARCHIVE_MISSING_DEPENDENCY')
+        }
+        if (res.timedOut) {
+          throw createTerminalError(`unzip 解压超时: ${archive}`, 'ARCHIVE_TIMEOUT')
+        }
+        if (res.spawnError || res.exitCode === null || res.exitCode >= 2) {
+          throw new Error(
+            `unzip 解压失败 (exit=${res.exitCode}): ${(res.stderr || res.stdout || '').trim()}`
+          )
+        }
+      } else {
+        const res = runSubprocessSync('tar', ['-xf', archive, '-C', tempDir], {
+          ...opts,
+          env: { ...process.env, LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8' }
+        })
+        if (res.timedOut) {
+          throw createTerminalError(`tar 解压超时: ${archive}`, 'ARCHIVE_TIMEOUT')
+        }
+        if (res.spawnError || res.exitCode !== 0) {
+          throw new Error(
+            `tar 解压失败 (exit=${res.exitCode}): ${(res.stderr || res.stdout || '').trim()}`
+          )
+        }
+      }
+      verifyExtractedFiles(tempDir, expectedEntryCount, { platform, format: 'zip' })
+      log(`解压成功 (zip, ${platform}): ${path.basename(archive)}`)
+    }
+
+    // 解压前后校验归档不可变
+    const afterStat = fs.statSync(archive)
+    if (afterStat.size !== beforeStat.size || afterStat.mtimeMs !== beforeStat.mtimeMs) {
+      throw createTerminalError(`归档在解压期间发生变更: ${archive}`, 'ARCHIVE_MUTATED')
+    }
+
+    replaceDirectory(tempDir, resolvedDest, opts)
+  } finally {
+    if (fs.existsSync(tempDir)) {
       try {
-        res = spawnSync('tar', ['-xf', archive, '-C', destDir], { stdio: 'pipe' })
-        if (res.status === 0) {
-          log(`解压成功 (zip, 系统 tar): ${path.basename(archive)}`)
-          return
-        }
-      } catch (e) {
-        // 继续尝试下一个
+        removeDirSafe(tempDir)
+      } catch (cleanErr) {
+        log(`ERROR: 清理临时解压目录失败: ${tempDir}: ${cleanErr.message}`)
       }
-
-      // 3. 尝试 PowerShell 原生 .NET ZipFile 解压（最稳定、无第三方依赖）
-      const safeArchive = archive.replace(/'/g, "''").replace(/\\/g, '/')
-      const safeDest = destDir.replace(/'/g, "''").replace(/\\/g, '/')
-      const psScript = `
-        Add-Type -AssemblyName System.IO.Compression.FileSystem
-        $dest = '${safeDest}'
-        if (!(Test-Path $dest)) { New-Item -ItemType Directory -Path $dest -Force | Out-Null }
-        $zip = [System.IO.Compression.ZipFile]::OpenRead('${safeArchive}')
-        foreach ($entry in $zip.Entries) {
-          $targetPath = [System.IO.Path]::Combine($dest, $entry.FullName)
-          if ($entry.FullName.EndsWith('/') -or $entry.FullName.EndsWith('\\')) {
-            New-Item -ItemType Directory -Path $targetPath -Force | Out-Null
-          } else {
-            $parentDir = [System.IO.Path]::GetDirectoryName($targetPath)
-            if (!(Test-Path $parentDir)) { New-Item -ItemType Directory -Path $parentDir -Force | Out-Null }
-            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $targetPath, $true)
-          }
-        }
-        $zip.Dispose()
-      `
-      res = spawnSync('powershell', ['-NoProfile', '-Command', psScript], { stdio: 'pipe' })
-      if (res.status === 0) {
-        log(`解压成功 (zip, PowerShell .NET ZipFile): ${path.basename(archive)}`)
-        return
-      }
-
-      const errMsg = (res.stderr || res.stdout || (res.error ? res.error.message : '') || '')
-        .toString()
-        .trim()
-      throw new Error(`zip 解压失败: ${archive}（${errMsg}）`)
     }
-
-    // 非 Windows 优先尝试 unzip，其次 7z / tar
-    res = spawnSync('unzip', ['-q', '-o', archive, '-d', destDir], { stdio: 'pipe' })
-    if (res.status === 0) {
-      log(`解压成功 (zip, unzip): ${path.basename(archive)}`)
-      return
-    }
-    res = spawnSync('7z', ['x', archive, `-o${destDir}`, '-y'], { stdio: 'pipe' })
-    if (res.status === 0) {
-      log(`解压成功 (zip, 7z): ${path.basename(archive)}`)
-      return
-    }
-    res = spawnSync('tar', ['-xf', archive, '-C', destDir], { stdio: 'pipe' })
-    if (res.status === 0) {
-      log(`解压成功 (zip, tar): ${path.basename(archive)}`)
-      return
-    }
-    const errMsg = (res.stderr || res.stdout || (res.error ? res.error.message : '') || '')
-      .toString()
-      .trim()
-    throw new Error(`zip 解压失败: ${archive}（${errMsg}）`)
   }
-  throw new Error(`不支持的压缩包格式: ${archive}`)
 }
 
 /**
@@ -268,14 +1177,28 @@ function flattenLibRoot(extractRoot) {
 }
 
 /**
- * 部署解析后的静态库目录到指定 suffix
+ * 部署解析后的静态库目录到指定 suffix（原子暂存替换，防止半成品落盘）
  * @param {string} libRoot 静态库实际目录
  * @param {string} suffix 目标后缀（如 linux-x86_64）
+ * @param {string} [cacheRoot] 可选覆盖缓存根（用于单测）
  * @returns {string[]} 部署的库文件列表
  */
-function deployTo(libRoot, suffix) {
-  const target = path.join(MUPDF_CACHE_ROOT, suffix)
-  copyDirSync(libRoot, target)
+function deployTo(libRoot, suffix, cacheRoot = MUPDF_CACHE_ROOT) {
+  const target = path.join(cacheRoot, suffix)
+  ensureDir(path.dirname(target))
+  const staging = `${target}.tmp-${randomHex8()}`
+  try {
+    copyDirSync(libRoot, staging)
+    replaceDirectory(staging, target)
+  } finally {
+    if (fs.existsSync(staging)) {
+      try {
+        removeDirSafe(staging)
+      } catch {
+        // ignore
+      }
+    }
+  }
   const libs = fs.readdirSync(target).filter(f => /\.(a|lib)$/.test(f))
   log(`✅ 已部署 ${suffix}/（${libs.join(', ') || '仅头文件'}）`)
   return libs
@@ -553,14 +1476,45 @@ async function main() {
     process.exit(1)
   } finally {
     try {
-      fs.rmSync(tmpRoot, { recursive: true, force: true })
+      removeDirSafe(tmpRoot)
     } catch (e) {
       /* 临时目录清理失败不影响主流程 */
     }
   }
 }
 
-main().catch(err => {
-  log(`执行失败: ${err.stack || err.message}`)
-  process.exit(1)
-})
+module.exports = {
+  RESIDUAL_ARTIFACT_REGEX,
+  SUFFIX_MAP,
+  resolveWinTarExe,
+  resolveWinPowerShellExe,
+  buildCleanPsEnv,
+  normalizeArchiveEntryPath,
+  isWithinRoot,
+  parseTarListOutput,
+  parseUnzipZOutput,
+  inspectArchiveEntries,
+  assertSafeArchiveEntries,
+  runWriteProbe,
+  assertSufficientDiskSpace,
+  makeWritableRecursive,
+  removeDirSafe,
+  renameWithAvRetry,
+  installNewDirectory,
+  replaceDirectory,
+  collectBusinessFiles,
+  verifyExtractedFiles,
+  extractZipWithPs51,
+  extractArchive,
+  flattenLibRoot,
+  deployTo,
+  hasStaticLib,
+  hasReadyMupdf
+}
+
+if (require.main === module) {
+  main().catch(err => {
+    log(`执行失败: ${err.stack || err.message}`)
+    process.exit(1)
+  })
+}
