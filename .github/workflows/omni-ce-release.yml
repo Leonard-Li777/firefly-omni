@@ -321,7 +321,20 @@ jobs:
               if (!st.isFile() || st.size <= 0) {
                 throw new Error("Omni CE 交叉编译产物缺失或为空: " + bin);
               }
-              console.log(`ℹ️ 跳过跨架构执行校验 (${targetTriple} on ${process.arch})，二进制大小 ${(st.size / (1024 * 1024)).toFixed(2)} MB`);
+              const exiftoolExe = path.join(bundleRoot, "resources", "bin", "exiftool", "exiftool.exe");
+              let exifSt;
+              try {
+                exifSt = fs.lstatSync(exiftoolExe);
+              } catch (err) {
+                if (err && err.code === "ENOENT") {
+                  throw new Error("Omni CE ARM64 缺失必需静态资源: resources/bin/exiftool/exiftool.exe");
+                }
+                throw err;
+              }
+              if (!exifSt.isFile() || exifSt.size <= 0) {
+                throw new Error("Omni CE ARM64 必需静态资源非有效非空常规文件: resources/bin/exiftool/exiftool.exe");
+              }
+              console.log(`ℹ️ 跳过跨架构执行校验 (${targetTriple} on ${process.arch})，二进制大小 ${(st.size / (1024 * 1024)).toFixed(2)} MB，exiftool.exe 大小 ${(exifSt.size / (1024 * 1024)).toFixed(2)} MB`);
             } else {
               const contract = JSON.parse(execFileSync(bin, ["contract", "--json"], { encoding: "utf8" }));
               edition = contract.edition;

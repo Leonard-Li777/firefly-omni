@@ -169,6 +169,10 @@ impl ResourceLayout {
         self.static_root.join("semantic").join("semantic.pack")
     }
 
+    pub fn configs_dir(&self) -> PathBuf {
+        self.static_root.join("configs")
+    }
+
     pub fn taxonomy_dir(&self) -> PathBuf {
         self.static_root.join("taxonomy")
     }
@@ -191,6 +195,13 @@ impl ResourceLayout {
 
     pub fn magika_dir(&self) -> PathBuf {
         self.static_root.join("models").join("magika")
+    }
+
+    pub fn nsfw_model_file(&self) -> PathBuf {
+        self.static_root
+            .join("models")
+            .join("nsfw")
+            .join("nsfw_text.ftz")
     }
 
     pub fn text_taxonomy_embeddings_file(&self) -> PathBuf {
@@ -356,6 +367,13 @@ impl BinaryContract {
         ];
 
         if is_pro {
+            let mut pro_forbidden = common_forbidden;
+            pro_forbidden.extend([
+                "models/audio/silero-vad".to_string(),
+                "models/audio/gtcrn".to_string(),
+                "models/audio/ced-mini".to_string(),
+            ]);
+
             let mut runtime_libs = BTreeMap::new();
             runtime_libs.insert(
                 "win32".to_string(),
@@ -390,16 +408,21 @@ impl BinaryContract {
                 bootstrap_schema: BOOTSTRAP_SCHEMA_VERSION,
                 required_static_paths: vec![
                     "semantic/semantic.pack".to_string(),
+                    "configs/text-nsfw-config.json".to_string(),
+                    "configs/text-nsfw-rules.json".to_string(),
                     "taxonomy/tag-admissibility.json".to_string(),
                     "taxonomy/domain_tag_matrix.json".to_string(),
                     "geo/geonames-compact.json".to_string(),
                     "models/PP-OCRv6".to_string(),
                     "models/magika".to_string(),
+                    "models/audio/vad".to_string(),
+                    "models/audio/denoise".to_string(),
+                    "models/audio/ced".to_string(),
                     "models/tags_text_embeddings.bin".to_string(),
                     "bin/exiftool".to_string(),
                 ],
                 required_runtime_libs: runtime_libs,
-                forbidden_paths: common_forbidden,
+                forbidden_paths: pro_forbidden,
             }
         } else {
             let mut ce_forbidden = common_forbidden;
@@ -408,6 +431,7 @@ impl BinaryContract {
                 "taxonomy".to_string(),
                 "geo".to_string(),
                 "models".to_string(),
+                "models/audio".to_string(),
                 "bin/omni/onnxruntime.dll".to_string(),
                 "bin/omni/onnxruntime_dml.dll".to_string(),
                 "bin/omni/DirectML.dll".to_string(),
@@ -446,9 +470,14 @@ mod tests {
         let root = PathBuf::from("/opt/firefly/resources");
         let layout = ResourceLayout::from_root(root.clone());
         assert_eq!(layout.semantic_pack_file(), root.join("semantic/semantic.pack"));
+        assert_eq!(layout.configs_dir(), root.join("configs"));
         assert_eq!(layout.tag_admissibility_file(), root.join("taxonomy/tag-admissibility.json"));
         assert_eq!(layout.domain_tag_matrix_file(), root.join("taxonomy/domain_tag_matrix.json"));
         assert_eq!(layout.magika_dir(), root.join("models/magika"));
+        assert_eq!(
+            layout.nsfw_model_file(),
+            root.join("models/nsfw/nsfw_text.ftz")
+        );
         assert_eq!(
             layout.text_taxonomy_embeddings_file(),
             root.join("models/tags_text_embeddings.bin")
@@ -461,14 +490,83 @@ mod tests {
         let pro = BinaryContract::for_edition(true, "0.1.9", "abc123");
         assert_eq!(pro.edition, "pro");
         assert!(pro.required_static_paths.contains(&"semantic/semantic.pack".to_string()));
+        assert!(pro
+            .required_static_paths
+            .contains(&"configs/text-nsfw-config.json".to_string()));
+        assert!(pro
+            .required_static_paths
+            .contains(&"configs/text-nsfw-rules.json".to_string()));
         assert!(pro.required_runtime_libs.contains_key("win32"));
         assert!(pro.forbidden_paths.contains(&"models/tagger".to_string()));
 
         let ce = BinaryContract::for_edition(false, "0.1.9", "abc123");
         assert_eq!(ce.edition, "ce");
         assert_eq!(ce.required_static_paths, vec!["bin/exiftool".to_string()]);
+        assert!(!ce
+            .required_static_paths
+            .contains(&"configs/text-nsfw-config.json".to_string()));
+        assert!(!ce
+            .required_static_paths
+            .contains(&"configs/text-nsfw-rules.json".to_string()));
         assert!(ce.required_runtime_libs.is_empty());
         assert!(ce.forbidden_paths.contains(&"semantic".to_string()));
+    }
+
+    #[test]
+    fn pro_contract_includes_canonical_audio_dirs_and_forbids_old_audio_dirs() {
+        let pro = BinaryContract::for_edition(true, "0.1.9", "abc123");
+        assert_eq!(pro.edition, "pro");
+        for canonical in ["models/audio/vad", "models/audio/denoise", "models/audio/ced"] {
+            assert!(
+                pro.required_static_paths.contains(&canonical.to_string()),
+                "Pro required_static_paths 应包含 {canonical}"
+            );
+            assert!(
+                !pro.forbidden_paths.contains(&canonical.to_string()),
+                "Pro forbidden_paths 不应误伤 {canonical}"
+            );
+        }
+        for old_dir in [
+            "models/audio/silero-vad",
+            "models/audio/gtcrn",
+            "models/audio/ced-mini",
+        ] {
+            assert!(
+                pro.forbidden_paths.contains(&old_dir.to_string()),
+                "Pro forbidden_paths 应封杀旧音频目录 {old_dir}"
+            );
+            assert!(
+                !pro.required_static_paths.contains(&old_dir.to_string()),
+                "Pro required_static_paths 不应包含旧音频目录 {old_dir}"
+            );
+        }
+        assert!(!pro.forbidden_paths.contains(&"models".to_string()));
+        assert!(!pro.forbidden_paths.contains(&"models/audio".to_string()));
+
+        // 校验必需路径与禁入路径各自无重复且全局互斥
+        let req_set: std::collections::BTreeSet<&str> =
+            pro.required_static_paths.iter().map(String::as_str).collect();
+        let forb_set: std::collections::BTreeSet<&str> =
+            pro.forbidden_paths.iter().map(String::as_str).collect();
+        assert_eq!(req_set.len(), pro.required_static_paths.len());
+        assert_eq!(forb_set.len(), pro.forbidden_paths.len());
+        assert!(req_set.is_disjoint(&forb_set));
+    }
+
+    #[test]
+    fn ce_contract_enforces_zero_models_redline() {
+        let ce = BinaryContract::for_edition(false, "0.1.9", "abc123");
+        assert_eq!(ce.edition, "ce");
+        assert_eq!(ce.required_static_paths, vec!["bin/exiftool".to_string()]);
+        assert!(
+            !ce.required_static_paths
+                .iter()
+                .any(|p| p.starts_with("models")),
+            "CE required_static_paths 严禁包含任何模型路径"
+        );
+        assert!(ce.required_runtime_libs.is_empty());
+        assert!(ce.forbidden_paths.contains(&"models".to_string()));
+        assert!(ce.forbidden_paths.contains(&"models/audio".to_string()));
     }
 
     #[test]
