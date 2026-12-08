@@ -897,6 +897,9 @@ pub struct OmniVideoChunk {
     /// 代表帧/选美峰值帧精确物理时间戳（秒）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rep_pts_sec: Option<f32>,
+    /// 切片级附加元数据（含 4,333 视觉受控词表零额外前向命中的 `visual_tags` 时间轴标签，#93）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<serde_json::Value>,
 }
 
 /// 级联提示词候选假设项 (用于 CLIP 文本向量仲裁)
@@ -1570,11 +1573,16 @@ mod tests {
             asr_text: Some("sample".to_string()),
             sampling_interval_seconds: 1.0,
             rep_pts_sec: Some(12.5),
+            meta: Some(serde_json::json!({
+                "visual_tags": [{ "code": "omw.05751707.n", "name": "美食", "confidence": 0.88 }]
+            })),
         };
         let json = serde_json::to_string(&chunk_with_rep).expect("serialize chunk");
         assert!(json.contains("\"rep_pts_sec\":12.5"));
+        assert!(json.contains("\"visual_tags\""));
         let de: OmniVideoChunk = serde_json::from_str(&json).expect("deserialize chunk");
         assert_eq!(de.rep_pts_sec, Some(12.5));
+        assert!(de.meta.is_some());
 
         // When rep_pts_sec is None, it should skip serialization
         let chunk_without_rep = OmniVideoChunk {
@@ -1586,6 +1594,7 @@ mod tests {
             asr_text: None,
             sampling_interval_seconds: 1.0,
             rep_pts_sec: None,
+            meta: None,
         };
         let json_none = serde_json::to_string(&chunk_without_rep).expect("serialize none");
         assert!(!json_none.contains("rep_pts_sec"));
