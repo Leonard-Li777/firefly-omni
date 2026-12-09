@@ -5634,8 +5634,11 @@ async fn perceive_file_handler(
             }
         }
 
-        // 2. 切片向量打包
+        // 2. 切片向量打包（跳过空向量、degenerate_blank 全黑占位片及零范数/非有限向量）
         for c in result.video_chunks.iter() {
+            if is_skippable_video_chunk_vector(c) {
+                continue;
+            }
             batch_items.push(omni_pro::vector_engine::VectorUpsertItem {
                 file_fingerprint: format!("{}:c{}", fp, c.chunk_index),
                 vector: c.vector.clone(),
@@ -5685,6 +5688,13 @@ async fn perceive_file_handler(
                     text_ms,
                     t_zvec.as_millis()
                 );
+            }
+        } else {
+            // 即使全部切片被跳过（如全黑占位视频 degenerate_blank），仍清空残留零范数/异常向量，避免污染 IPC
+            for c in result.video_chunks.iter_mut() {
+                if is_skippable_video_chunk_vector(c) {
+                    c.vector.clear();
+                }
             }
         }
     }
@@ -9881,4 +9891,69 @@ Page Fault 异常处理
             "JIT 向量维度 512d 无法对齐到目标 768d"
         )));
     }
+
+    #[test]
+    fn test_is_skippable_video_chunk_vector() {
+        let mut valid = omni_core::OmniVideoChunk {
+            chunk_index: 0,
+            start_sec: 0.0,
+            end_sec: 10.0,
+            vector: vec![0.6, 0.8],
+            encoder_id: 4,
+            ..Default::default()
+        };
+        assert!(!is_skippable_video_chunk_vector(&valid));
+
+        // 1. 空向量 -> 跳过
+        let mut empty_vec = valid.clone();
+        empty_vec.vector.clear();
+        assert!(is_skippable_video_chunk_vector(&empty_vec));
+
+        // 2. degenerate_blank 全黑占位片 -> 即使携带非空向量也必须跳过
+        let mut blank = valid.clone();
+        blank.meta = Some(serde_json::json!({ "degenerate_blank": true }));
+        assert!(is_skippable_video_chunk_vector(&blank));
+
+        // 3. 零范数 / 极小范数 -> 跳过
+        let mut zero_norm = valid.clone();
+        zero_norm.vector = vec![0.0, 0.0, 0.0];
+        assert!(is_skippable_video_chunk_vector(&zero_norm));
+
+        let mut tiny_norm = valid.clone();
+        tiny_norm.vector = vec![1e-7, 0.0];
+        assert!(is_skippable_video_chunk_vector(&tiny_norm));
+
+        // 4. NaN / Inf 非有限分量 -> 跳过
+        let mut nan_vec = valid.clone();
+        nan_vec.vector = vec![f32::NAN, 1.0];
+        assert!(is_skippable_video_chunk_vector(&nan_vec));
+
+        valid.vector = vec![f32::INFINITY, 1.0];
+        assert!(is_skippable_video_chunk_vector(&valid));
+    }
+}
+
+/// 判断视频切片向量是否应跳过 zvec 持久化：
+/// 空向量、`meta.degenerate_blank == true` 全黑占位片、含 NaN/Inf 或 L2 范数 `<= 1e-6` 的退化向量均不得入库。
+fn is_skippable_video_chunk_vector(chunk: &omni_core::OmniVideoChunk) -> bool {
+    if chunk.vector.is_empty() {
+        return true;
+    }
+    let is_degenerate_blank = chunk
+        .meta
+        .as_ref()
+        .and_then(|m| m.get("degenerate_blank"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if is_degenerate_blank {
+        return true;
+    }
+    let mut norm_sq: f64 = 0.0;
+    for &v in &chunk.vector {
+        if !v.is_finite() {
+            return true;
+        }
+        norm_sq += (v as f64) * (v as f64);
+    }
+    !norm_sq.is_finite() || norm_sq.sqrt() <= 1e-6
 }
