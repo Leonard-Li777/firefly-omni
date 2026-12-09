@@ -1141,6 +1141,9 @@ pub struct AudioTranscribeResponse {
     /// 本次实际解码送入 ASR 的真实音频时长（秒，受 duration_seconds 截断窗口约束；解码失败或 <1ms 时为 None）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_duration_sec: Option<f64>,
+    /// 本次音频转录是否因 duration_seconds 上限被截断（旧版 JSON 缺省反序列化为 false）
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 /// 音频转标准格式请求 (16kHz Mono PCM WAV + 降噪): POST /api/audio/convert
@@ -1363,6 +1366,40 @@ pub fn to_native_path_str<P: AsRef<std::path::Path>>(path: P) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_audio_transcribe_response_truncated_serde_default() {
+        // 1. 旧版 JSON 缺少 truncated 字段时默认反序列化为 false
+        let legacy_json = r#"{
+            "file_path": "/tmp/sample.wav",
+            "transcript": "hello world",
+            "events": ["speech"],
+            "language": "en",
+            "duration_ms": 120
+        }"#;
+        let parsed_legacy: AudioTranscribeResponse =
+            serde_json::from_str(legacy_json).expect("legacy AudioTranscribeResponse json");
+        assert!(!parsed_legacy.truncated);
+
+        // 2. 新版 JSON 显式传入 truncated = true 可正确还原
+        let truncated_json = r#"{
+            "file_path": "/tmp/long.mp3",
+            "transcript": "trimmed",
+            "events": [],
+            "language": "zh",
+            "duration_ms": 340,
+            "audio_duration_sec": 60.0,
+            "truncated": true
+        }"#;
+        let parsed_truncated: AudioTranscribeResponse =
+            serde_json::from_str(truncated_json).expect("truncated AudioTranscribeResponse json");
+        assert!(parsed_truncated.truncated);
+        assert_eq!(parsed_truncated.audio_duration_sec, Some(60.0));
+
+        // 3. 序列化输出必须包含 truncated 布尔字段
+        let serialized = serde_json::to_value(&parsed_truncated).expect("serialize response");
+        assert_eq!(serialized.get("truncated"), Some(&serde_json::Value::Bool(true)));
+    }
 
     #[test]
     fn test_max_content_bytes_unlimited_and_overflow_safe() {

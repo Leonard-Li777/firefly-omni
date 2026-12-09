@@ -51,8 +51,9 @@ pub use service_discovery::{
 };
 
 pub use omni_pro::audio::{
-    decode_audio_to_16k_mono, decode_audio_to_16k_mono_bandpass, normalize_ced_audio_event,
-    scale_wav_speed, CancellationToken, M5TtsManager, MossTtsManager, SherpaManager,
+    decode_audio_to_16k_mono, decode_audio_to_16k_mono_bandpass,
+    decode_audio_to_16k_mono_detailed, normalize_ced_audio_event, scale_wav_speed,
+    CancellationToken, DecodedAudio16k, M5TtsManager, MossTtsManager, SherpaManager,
     SingleSessionCoordinator, M5_DEFAULT_VOICE_ID,
 };
 pub mod moss_tts {
@@ -7506,23 +7507,32 @@ async fn audio_transcribe_handler(
     let sherpa_engine = state.sherpa.clone();
 
     // Step 1: 优先通过 SherpaManager 进程内转录 (纯内存解码 -> GTCRN 降噪 -> VAD -> SenseVoice ASR + CED-mini 打标)
-    let (sv_opt, mut events, audio_duration_sec) = tokio::task::spawn_blocking(move || -> Result<(Option<omni_pro::audio::SenseVoiceResult>, Vec<String>, Option<f64>), String> {
+    let (sv_opt, mut events, audio_duration_sec, mut truncated) = tokio::task::spawn_blocking(move || -> Result<(Option<omni_pro::audio::SenseVoiceResult>, Vec<String>, Option<f64>, bool), String> {
         let path = std::path::Path::new(&file_path_c);
-        if let Some(samples) = decode_audio_to_16k_mono(path, Some(duration_seconds)) {
+        if let Some(decoded) = decode_audio_to_16k_mono_detailed(path, Some(duration_seconds)) {
+            let samples = decoded.samples;
+            if samples.is_empty() {
+                tracing::info!(
+                    file_path = %file_path_c,
+                    degraded = true,
+                    "[audio_transcribe_handler] 解码输出空样本，统一置 truncated=false"
+                );
+                return Ok((None, Vec::new(), None, false));
+            }
             let ms = (samples.len() as u64 * 1000) / 16000;
             let dur_sec = if ms > 0 { Some(ms as f64 / 1000.0) } else { None };
             // 超短音频 (<0.1s) 无需进入 ASR 模型推理，安全返回空文本与真实时长
             if samples.len() < 1600 {
-                return Ok((None, Vec::new(), dur_sec));
+                return Ok((None, Vec::new(), dur_sec, decoded.truncated));
             }
             // 模型未就绪或加载失败时显式报错（映射 HTTP 500），严禁伪装为「真静音 200」
             if !sherpa_engine.is_asr_ready() && !sherpa_engine.ensure_recognizer() {
                 return Err("ASR model not ready or failed to initialize".to_string());
             }
             let (sv, evs) = sherpa_engine.process_audio_pipeline_full(&samples, 16000);
-            Ok((sv, evs, dur_sec))
+            Ok((sv, evs, dur_sec, decoded.truncated))
         } else {
-            Ok((None, Vec::new(), None))
+            Ok((None, Vec::new(), None, false))
         }
     })
     .await
@@ -7551,6 +7561,13 @@ async fn audio_transcribe_handler(
 
     // Step 2: 降级：从 OmniExtractor 元数据中取 asr（若已有提取结果）
     if transcript.is_none() {
+        // 降级分支统一置 truncated=false 并显式记 degraded=true
+        truncated = false;
+        tracing::info!(
+            file_path = %file_path,
+            degraded = true,
+            "[audio_transcribe_handler] Step 2 降级走 OmniExtractor::extract，统一置 truncated=false"
+        );
         if let Ok(res) = OmniExtractor::extract(&file_path, &cfg).await {
             if let Some(t) = res.metadata.get("asr").and_then(|v| v.as_str()) {
                 if omni_core::is_meaningful_asr_text(t) {
@@ -7590,6 +7607,7 @@ async fn audio_transcribe_handler(
         emotion: detected_emotion,
         duration_ms,
         audio_duration_sec,
+        truncated,
     }))
 }
 
