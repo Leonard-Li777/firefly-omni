@@ -3087,11 +3087,27 @@ pub mod audio {
         String::new()
     }
 
-    pub fn decode_audio_to_16k_mono<P: AsRef<Path>>(
-        _path: P,
+    /// 纯内存 16kHz 单声道音频解码详细结果（CE 桩：恒返回 `truncated: false`）
+    #[derive(Debug, Clone, Default, PartialEq)]
+    pub struct DecodedAudio16k {
+        pub samples: Vec<f32>,
+        pub truncated: bool,
+    }
+
+    /// CE 桩函数：开源模式无本地音频解码管线，恒返回 `None`（默认结果 `truncated` 恒为 `false`）
+    pub fn decode_audio_to_16k_mono_detailed(
+        _file_path: &Path,
         _duration_seconds: Option<u32>,
-    ) -> Option<Vec<f32>> {
+    ) -> Option<DecodedAudio16k> {
         None
+    }
+
+    /// 保留原函数签名为 `decode_audio_to_16k_mono_detailed` 薄包装（CE 桩恒返回 `None`）
+    pub fn decode_audio_to_16k_mono<P: AsRef<Path>>(
+        path: P,
+        duration_seconds: Option<u32>,
+    ) -> Option<Vec<f32>> {
+        decode_audio_to_16k_mono_detailed(path.as_ref(), duration_seconds).map(|d| d.samples)
     }
 
     pub fn decode_audio_to_16k_mono_bandpass<P: AsRef<Path>>(
