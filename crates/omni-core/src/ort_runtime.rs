@@ -1153,7 +1153,7 @@ impl OmniOrtRuntime {
     /// 注：`is_available()` 仅作**候选判定**，能力落点以 warmup 实跑为准（SPEC §3.8）；
     /// 且该探针在纯 CPU DLL 上存在假阳性历史，故还必须叠加预探阶段的 DML 符号结论。
     #[cfg(target_os = "windows")]
-    fn directml_probe_ok() -> bool {
+    pub fn directml_probe_ok() -> bool {
         if directml_disabled() {
             return false;
         }
@@ -1174,7 +1174,7 @@ impl OmniOrtRuntime {
 
     /// 非 Windows 平台无 DirectML 阶梯（本期只治理 Windows DML 分档）
     #[cfg(not(target_os = "windows"))]
-    fn directml_probe_ok() -> bool {
+    pub fn directml_probe_ok() -> bool {
         false
     }
 
@@ -1346,15 +1346,22 @@ impl OmniOrtRuntime {
     /// 因此 `used_dml` 恒为 false（warmup 失败按模型损坏语义上抛，不置 DML 闸）。
     /// DML 白名单策略校验：仅允许明确列入白名单的视觉/音频模型走 DirectML
     fn normalize_ep_policy(path: &Path, mut policy: EpPolicy) -> EpPolicy {
-        // 【工单 04/05/06 缝合门禁：DML 白名单强校验】
-        // 任何声明 DmlAllowlist 的模型路径必须属于 DML_ALLOWLIST_MODELS 事实源规范
-        // （v1 仅 gemma.vision_encoder，匹配 vision_encoder*.onnx、vision_model*.onnx 与加密 visual.*.ffpc）。
+        // 【工单 04/05/06 & P2 扩档门禁：DML 白名单强校验】
+        // 任何声明 DmlAllowlist 的模型路径必须属于 DML_ALLOWLIST_MODELS 事实源规范：
+        // - v1 视觉塔：vision_encoder*.onnx、vision_model*.onnx、加密 visual.*.ffpc
+        // - v1 音频解码：moss_audio_tokenizer_decode*
+        // - P2 多模态文本投影塔（经 SPEC §3.2 实测 seq144 加速 1.81x~1.95x、max_abs=1e-6，
+        //   仅用于 EmbeddingGemma 独立多模态投影看门狗；短文本检索塔仍严格走 EpPolicy::CpuOnly）：
+        //   加密 text.*.ffpc、model_q4.onnx、model.onnx
         // 违规非白名单模型严禁走 DML，强制降级为 CpuOnly 并打印警告。
         if policy == EpPolicy::DmlAllowlist {
             let file_name = path.file_name().and_then(|f| f.to_str()).unwrap_or("");
             let is_allowed = file_name.starts_with("vision_encoder")
                 || file_name.starts_with("vision_model")
                 || (file_name.starts_with("visual.") && file_name.ends_with(".ffpc"))
+                || (file_name.starts_with("text.") && file_name.ends_with(".ffpc"))
+                || file_name == "model_q4.onnx"
+                || file_name == "model.onnx"
                 || file_name.starts_with("moss_audio_tokenizer_decode");
             if !is_allowed {
                 tracing::warn!(
@@ -1756,6 +1763,73 @@ impl OmniOrtRuntime {
             },
             model_label,
         )
+    }
+
+    /// 仅尝试构建并 warmup 一个 DirectML Session（不降级创建重复 CPU Session）。
+    ///
+    /// 适用于「调用方已常驻一个纯 CPU Session（如短文本检索塔），仅在 DirectML 可用且通过
+    /// 生产形状 warmup 时按需挂载独立 DML 加速会话，否则直接返回 `Ok(None)` 复用既有 CPU Session」
+    /// 的场景，避免双份 CPU 权重常驻内存。
+    pub fn try_build_dml_session_verified_from_loader<L, B, W>(
+        load_bytes: L,
+        model_label: &Path,
+        warmup: W,
+    ) -> Result<Option<ort::session::Session>, String>
+    where
+        L: Fn() -> Result<B, String>,
+        B: AsRef<[u8]>,
+        W: Fn(&ort::session::Session) -> Result<(), ort::Error>,
+    {
+        if !cfg!(target_os = "windows")
+            || !Self::directml_probe_ok()
+            || directml_disabled()
+            || Self::normalize_ep_policy(model_label, EpPolicy::DmlAllowlist)
+                != EpPolicy::DmlAllowlist
+        {
+            return Ok(None);
+        }
+
+        Self::ensure_bound_for_session().map_err(|e| format!("{e}"))?;
+
+        let session = {
+            let bytes = load_bytes()?;
+            let _guard = Self::mem_load_lock().lock().unwrap_or_else(|p| p.into_inner());
+            match Self::apply_dml_builder_options(1)
+                .and_then(|b| b.commit_from_memory(bytes.as_ref()))
+            {
+                Ok(s) => s,
+                Err(err) => {
+                    tracing::warn!(
+                        "OmniOrtRuntime: 独立 DirectML 加速 Session 构建失败，将复用常驻 CPU Session (model={}, error={:?})",
+                        model_label.display(),
+                        err
+                    );
+                    return Ok(None);
+                }
+            }
+        };
+
+        match warmup(&session) {
+            Ok(()) => {
+                tracing::info!(
+                    "OmniOrtRuntime: 独立 DirectML 加速 Session 构建并 warmup 定标通过 (model={})",
+                    model_label.display()
+                );
+                Ok(Some(session))
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "OmniOrtRuntime: 独立 DirectML 加速 Session warmup 失败，置 DML 全局闸并复用常驻 CPU Session (model={}, error={:?})",
+                    model_label.display(),
+                    err
+                );
+                disable_directml(&format!(
+                    "独立 DirectML Session warmup 失败 ({}): {err}",
+                    model_label.display()
+                ));
+                Ok(None)
+            }
+        }
     }
 
     fn build_with_policy_from_memory(
