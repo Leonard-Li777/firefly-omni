@@ -1685,6 +1685,9 @@ async fn start_server_inner(
     let instance_id = service_discovery::generate_uuid_v4();
     let resolved_user_data_dir =
         service_discovery::resolve_discovery_user_data_dir(discovery_dir.as_ref(), db_path.as_ref());
+    if let Some(ref ud_dir) = resolved_user_data_dir {
+        omni_pro::perceive::init_frame_cost_ema_cache(ud_dir.join("omni_video_frame_ema.json"));
+    }
     let (status_broadcast, _) = tokio::sync::broadcast::channel::<OmniStatusEvent>(32);
     let (shutdown_tx, _) = tokio::sync::watch::channel::<bool>(false);
 
@@ -3593,6 +3596,15 @@ async fn perceive_file_handler(
             // [V12-E11] 视频逐帧预算仅在明确开启视觉分析时进入；false 时彻底跳过抽帧与代表帧视觉感知，
             // 绝不被 perceive.rs 内部的 `.clamp(5, 240)` 强行重开为 5 帧。ASR 分支在本块之外独立执行。
             if is_video && is_pro && enable_video_visual {
+                // 单视频视觉管线互斥门控：全局仅允许 1 个视频同时占用 FFmpeg + ONNX 视觉推理通道，
+                // 防止主队列视频与正在取消收尾的后台补全切片并发争抢 DML/CPU；等待期间若客户端中止连接则自动释放。
+                static VIDEO_VISUAL_PIPELINE_SEMAPHORE: std::sync::OnceLock<tokio::sync::Semaphore> =
+                    std::sync::OnceLock::new();
+                let _video_visual_permit = VIDEO_VISUAL_PIPELINE_SEMAPHORE
+                    .get_or_init(|| tokio::sync::Semaphore::new(1))
+                    .acquire()
+                    .await
+                    .ok();
                 let file_path_for_video = file_path.clone();
                 // 抽帧间隔已从 UI 移除，这里只是求解器的**下限**：真正取值由
                 // `solve_video_analysis_budget_with_asr` 按预算反解（只会放大、不会更密）。

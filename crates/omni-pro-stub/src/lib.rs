@@ -360,6 +360,8 @@ pub mod perceive {
         false
     }
 
+    pub fn init_frame_cost_ema_cache(_path: std::path::PathBuf) {}
+
     pub fn process_video_time_chunks(
         _video_path: &Path,
         _sampling_interval_seconds: f32,
