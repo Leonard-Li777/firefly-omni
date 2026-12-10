@@ -274,6 +274,9 @@ pub mod perceive {
         pub has_audio_stream: Option<bool>,
         pub probed_total_duration_sec: Option<f64>,
         pub slice_nsfw_evaluated_frames: usize,
+        pub rep_frame_raw_vector: Option<Vec<f32>>,
+        pub watermark_level: Option<u8>,
+        pub watermark_status: Option<&'static str>,
     }
 
     #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -1367,6 +1370,21 @@ pub mod vision {
             _target_retrieval_dim: usize,
             _closure_opt: Option<&SemanticClosureSnapshot>,
         ) -> Result<(std::sync::Arc<VisualRuntimeSnapshot>, SingleForwardVectors, TaggerSource), PipelineError> {
+            Err(PipelineError::MissingAsset("Open-core mode: visual perception requires omni-pro".to_string()))
+        }
+
+        pub fn prepare_visual_pipeline_from_gemma_raw_vec(
+            _raw_vec: &[f32],
+            _target_retrieval_dim: usize,
+            _closure_opt: Option<&SemanticClosureSnapshot>,
+        ) -> Result<(std::sync::Arc<VisualRuntimeSnapshot>, SingleForwardVectors, TaggerSource), PipelineError> {
+            Err(PipelineError::MissingAsset("Open-core mode: visual perception requires omni-pro".to_string()))
+        }
+
+        pub fn project_gemma_raw_vec_to_retrieval(
+            _raw_vec: &[f32],
+            _target_retrieval_dim: usize,
+        ) -> Result<(Vec<f32>, u8), PipelineError> {
             Err(PipelineError::MissingAsset("Open-core mode: visual perception requires omni-pro".to_string()))
         }
 

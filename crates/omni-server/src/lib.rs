@@ -2208,6 +2208,36 @@ pub fn run_vision_pipeline_on_image_with_context(
     file_name: &str,
     closure_opt: Option<&omni_pro::vision::SemanticClosureSnapshot>,
 ) -> Result<VisionComputed, omni_pro::PipelineError> {
+    run_vision_pipeline_on_image_inner(
+        inspect_img,
+        exif_orient,
+        enable_visual_tags,
+        lang,
+        embedding_profile,
+        enable_nsfw,
+        enable_image_ocr,
+        ocr_model_size,
+        media_domain,
+        file_name,
+        closure_opt,
+        None,
+    )
+}
+
+fn run_vision_pipeline_on_image_inner(
+    inspect_img: &image::DynamicImage,
+    exif_orient: Option<&str>,
+    enable_visual_tags: bool,
+    lang: Option<&str>,
+    embedding_profile: &str,
+    enable_nsfw: bool,
+    enable_image_ocr: bool,
+    ocr_model_size: Option<&str>,
+    media_domain: omni_pro::vision::MediaDomain,
+    file_name: &str,
+    closure_opt: Option<&omni_pro::vision::SemanticClosureSnapshot>,
+    precomputed_gemma_raw_vec: Option<&[f32]>,
+) -> Result<VisionComputed, omni_pro::PipelineError> {
     let t_vision = std::time::Instant::now();
     let mut out = VisionComputed::default();
 
@@ -2276,14 +2306,25 @@ pub fn run_vision_pipeline_on_image_with_context(
         // 7. 单次视觉前向 Stage 1（并发执行 ONNX 编码，待真实 text_detect join 后再运行 Stage 2 域裁决）/ 纯嵌入提取
         let h_visual = omni_core::timed_spawn!(s, {
             if enable_visual_tags {
-                omni_pro::OmniVisionEngine::encode_for_visual_pipeline(
-                    img_ref,
-                    embedding_profile,
-                    lang,
-                    ret_dim,
-                    closure_opt,
-                )
-                .map(Some)
+                if let (true, Some(raw_vec)) =
+                    (embedding_profile == "gemma_unified", precomputed_gemma_raw_vec)
+                {
+                    omni_pro::OmniVisionEngine::prepare_visual_pipeline_from_gemma_raw_vec(
+                        raw_vec,
+                        ret_dim,
+                        closure_opt,
+                    )
+                    .map(Some)
+                } else {
+                    omni_pro::OmniVisionEngine::encode_for_visual_pipeline(
+                        img_ref,
+                        embedding_profile,
+                        lang,
+                        ret_dim,
+                        closure_opt,
+                    )
+                    .map(Some)
+                }
             } else {
                 Ok(None)
             }
@@ -2293,13 +2334,21 @@ pub fn run_vision_pipeline_on_image_with_context(
         let h_embed_only = omni_core::timed_spawn!(s, {
             if !enable_visual_tags {
                 if embedding_profile == "gemma_unified" {
-                    omni_pro::OmniVisionEngine::encode_single_forward_for_profile(
-                        img_ref,
-                        embedding_profile,
-                        lang,
-                        ret_dim,
-                    )
-                    .map(|(v, _)| Some((v.retrieval_vec, v.encoder_id)))
+                    if let Some(raw_vec) = precomputed_gemma_raw_vec {
+                        omni_pro::OmniVisionEngine::project_gemma_raw_vec_to_retrieval(
+                            raw_vec,
+                            ret_dim,
+                        )
+                        .map(Some)
+                    } else {
+                        omni_pro::OmniVisionEngine::encode_single_forward_for_profile(
+                            img_ref,
+                            embedding_profile,
+                            lang,
+                            ret_dim,
+                        )
+                        .map(|(v, _)| Some((v.retrieval_vec, v.encoder_id)))
+                    }
                 } else {
                     Ok(omni_pro::OmniVisionEngine::extract_clip_image_embedding(img_ref, lang))
                 }
@@ -3544,17 +3593,6 @@ async fn perceive_file_handler(
             // [V12-E11] 视频逐帧预算仅在明确开启视觉分析时进入；false 时彻底跳过抽帧与代表帧视觉感知，
             // 绝不被 perceive.rs 内部的 `.clamp(5, 240)` 强行重开为 5 帧。ASR 分支在本块之外独立执行。
             if is_video && is_pro && enable_video_visual {
-                let fp_wm = file_path.clone();
-                let (v_wm_lvl, v_wm_status) = tokio::task::spawn_blocking(move || {
-                    let (lvl, status) = omni_pro::perceive::detect_video_dynamic_watermark(std::path::Path::new(&fp_wm));
-                    (lvl, status.to_string())
-                })
-                .await
-                .unwrap_or_else(|_| (0, "none".to_string()));
-                v.watermark_level = Some(v_wm_lvl);
-                v.has_watermark = Some(v_wm_lvl > 0);
-                v.watermark_status = Some(v_wm_status);
-
                 let file_path_for_video = file_path.clone();
                 // 抽帧间隔已从 UI 移除，这里只是求解器的**下限**：真正取值由
                 // `solve_video_analysis_budget_with_asr` 按预算反解（只会放大、不会更密）。
@@ -3614,9 +3652,18 @@ async fn perceive_file_handler(
                 };
                 video_chunks = chunks;
                 video_timings = timings;
+                // 复用切片阶段在内存中顺带检出的动态水印结果（仅 seg_0 / start_sec <= 0.0 时填充），
+                // 彻底消除每次视频/切片前置 3 次 FFmpeg 写盘开销。
+                if let Some(v_wm_lvl) = video_timings.watermark_level {
+                    v.watermark_level = Some(v_wm_lvl);
+                    v.has_watermark = Some(v_wm_lvl > 0);
+                    v.watermark_status = video_timings.watermark_status.map(|s| s.to_string());
+                }
                 if let Some(ref rep_rgb) = rep_frame {
-                    // 1 & 2. 代表帧 WebP 封面直出 + 纯内存视觉感知打标与特征提取（整体迁入 spawn_blocking）
+                    // 1 & 2. 代表帧 WebP 封面直出（按需）+ 纯内存视觉感知打标与特征提取（复用切片阶段已算出的 Gemma 向量，零二次前向）
                     let rep_rgb_owned = rep_rgb.clone();
+                    let need_video_thumbnail = req.generate_thumbnail != Some(false);
+                    let rep_raw_vec_opt = video_timings.rep_frame_raw_vector.take();
                     let enable_vis_tags = req.enable_visual_tags.unwrap_or(true);
                     let rep_lang = req.language.clone();
                     let rep_profile = cfg.embedding_profile.clone();
@@ -3626,20 +3673,24 @@ async fn perceive_file_handler(
                     let omw_for_vid = state.omw.clone();
                     let vid_fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
                     let (webp_b64_opt, rep_vision_res, dyn_img) = tokio::task::spawn_blocking(move || {
-                        let webp_b64 = match omni_pro::cover::raw_to_webp(
-                            rep_rgb_owned.as_raw(),
-                            rep_rgb_owned.width(),
-                            rep_rgb_owned.height(),
-                            3,
-                        ) {
-                            Ok(webp_bytes) => {
-                                use base64::Engine;
-                                Some(base64::engine::general_purpose::STANDARD.encode(&webp_bytes))
+                        let webp_b64 = if need_video_thumbnail {
+                            match omni_pro::cover::raw_to_webp(
+                                rep_rgb_owned.as_raw(),
+                                rep_rgb_owned.width(),
+                                rep_rgb_owned.height(),
+                                3,
+                            ) {
+                                Ok(webp_bytes) => {
+                                    use base64::Engine;
+                                    Some(base64::engine::general_purpose::STANDARD.encode(&webp_bytes))
+                                }
+                                Err(e) => {
+                                    tracing::warn!("[OmniServer] 视频代表帧转换为 WebP 封面失败: {:?}", e);
+                                    None
+                                }
                             }
-                            Err(e) => {
-                                tracing::warn!("[OmniServer] 视频代表帧转换为 WebP 封面失败: {:?}", e);
-                                None
-                            }
+                        } else {
+                            None
                         };
                         let dyn_img = image::DynamicImage::ImageRgb8(rep_rgb_owned);
                         let closure_opt = if enable_vis_tags
@@ -3650,7 +3701,7 @@ async fn perceive_file_handler(
                         } else {
                             None
                         };
-                        let rep_res = run_vision_pipeline_on_image_with_context(
+                        let rep_res = run_vision_pipeline_on_image_inner(
                             &dyn_img,
                             None,
                             enable_vis_tags,
@@ -3662,6 +3713,7 @@ async fn perceive_file_handler(
                             omni_pro::vision::MediaDomain::Video,
                             &vid_fname,
                             closure_opt.as_ref(),
+                            rep_raw_vec_opt.as_deref(),
                         );
                         (webp_b64, rep_res, dyn_img)
                     })
