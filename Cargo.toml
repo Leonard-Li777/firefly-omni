@@ -88,6 +88,13 @@ debug = false
 [profile.dev.package."*"]
 opt-level = 2
 
+# 开发态热路径 crate 同样开启 opt-level = 2，避免图像缩放/4333x512 点积/水印打码算子在 debug 下拖慢数倍
+[profile.dev.package.omni-vision]
+opt-level = 2
+
+[profile.dev.package.omni-pro]
+opt-level = 2
+
 # 快速 release 测试 profile：保留优化，使用 thin LTO 与 16 并行 codegen 大幅缩短生成 exe 耗时
 [profile.quick-release]
 inherits = "release"
