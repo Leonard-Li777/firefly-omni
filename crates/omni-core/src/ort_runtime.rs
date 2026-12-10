@@ -1445,8 +1445,10 @@ impl OmniOrtRuntime {
                 "DirectML EP 不可用（运行时无 DML 支持或驱动缺失）",
             ));
         }
+        // DML 算子 99%+ 在 GPU 执行，限制 CPU fallback intra_threads <= 2，避免多线程池争抢视频预处理/NSFW 物理核
+        let dml_cpu_threads = intra_threads.clamp(1, 2);
         ort::session::Session::builder()?
-            .with_intra_threads(intra_threads)?
+            .with_intra_threads(dml_cpu_threads)?
             .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Level3)?
             .with_memory_pattern(false)?
             .with_parallel_execution(false)?
@@ -1794,9 +1796,7 @@ impl OmniOrtRuntime {
         let session = {
             let bytes = load_bytes()?;
             let _guard = Self::mem_load_lock().lock().unwrap_or_else(|p| p.into_inner());
-            match Self::apply_dml_builder_options(1)
-                .and_then(|b| b.commit_from_memory(bytes.as_ref()))
-            {
+            match Self::commit_dml_from_memory(bytes.as_ref(), 1, model_label) {
                 Ok(s) => s,
                 Err(err) => {
                     tracing::warn!(
@@ -1875,9 +1875,7 @@ impl OmniOrtRuntime {
         for kind in resolve_ep_candidates(policy, Self::directml_probe_ok(), directml_disabled()) {
             match kind {
                 EpKind::Cpu => break,
-                EpKind::DirectMl => match Self::apply_dml_builder_options(intra_threads)
-                    .and_then(|b| b.commit_from_memory(model_bytes))
-                {
+                EpKind::DirectMl => match Self::commit_dml_from_memory(model_bytes, intra_threads, model_label) {
                     Ok(session) => {
                         tracing::debug!(
                             "OmniOrtRuntime: 成功从内存构建 DirectML Session (model={}, policy={:?}, bytes={})",
@@ -1908,11 +1906,264 @@ impl OmniOrtRuntime {
         Ok((session, false))
     }
 
+    /// DirectML 内存构建统一入口：在提交给 ORT 前，对已导入 `com.microsoft` opset 的模型
+    /// 执行零依赖内联图改写 `ai.onnx::Gelu(approximate="tanh") -> com.microsoft::FastGelu`，
+    /// 消除 DirectML EP 因不支持 opset 20 `Gelu(tanh)` 导致的每层 GPU↔CPU 同步拷贝回退。
+    fn commit_dml_from_memory(
+        model_bytes: &[u8],
+        intra_threads: usize,
+        model_label: &Path,
+    ) -> Result<ort::session::Session, ort::Error> {
+        let patched = patch_onnx_gelu_to_fastgelu(model_bytes);
+        let bytes_to_commit: &[u8] = if let Some((ref buf, count)) = patched {
+            tracing::info!(
+                "OmniOrtRuntime: DirectML 图内联改写 {} 个 ai.onnx::Gelu(tanh) -> com.microsoft::FastGelu (model={})",
+                count,
+                model_label.display()
+            );
+            buf.as_slice()
+        } else {
+            model_bytes
+        };
+        Self::apply_dml_builder_options(intra_threads)?.commit_from_memory(bytes_to_commit)
+    }
+
     fn build_cpu_session_from_memory(
         model_bytes: &[u8],
         intra_threads: usize,
     ) -> Result<ort::session::Session, ort::Error> {
         Self::apply_cpu_builder_options(intra_threads)?.commit_from_memory(model_bytes)
+    }
+}
+
+fn pb_read_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut val = 0u64;
+    let mut shift = 0u32;
+    while *pos < buf.len() && shift < 64 {
+        let b = buf[*pos];
+        *pos += 1;
+        val |= ((b & 0x7f) as u64) << shift;
+        if (b & 0x80) == 0 {
+            return Some(val);
+        }
+        shift += 7;
+    }
+    None
+}
+
+fn pb_write_varint(out: &mut Vec<u8>, mut val: u64) {
+    loop {
+        let mut b = (val & 0x7f) as u8;
+        val >>= 7;
+        if val != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if val == 0 {
+            break;
+        }
+    }
+}
+
+fn pb_skip_field(buf: &[u8], pos: &mut usize, wire: u64) -> Option<usize> {
+    let start = *pos;
+    match wire {
+        0 => {
+            pb_read_varint(buf, pos)?;
+        }
+        1 => {
+            *pos = (*pos).checked_add(8)?;
+        }
+        2 => {
+            let len = pb_read_varint(buf, pos)? as usize;
+            *pos = (*pos).checked_add(len)?;
+        }
+        5 => {
+            *pos = (*pos).checked_add(4)?;
+        }
+        _ => return None,
+    }
+    if *pos <= buf.len() {
+        Some(start)
+    } else {
+        None
+    }
+}
+
+fn pb_opset_imports_com_microsoft(model_bytes: &[u8]) -> bool {
+    let mut pos = 0usize;
+    while pos < model_bytes.len() {
+        let Some(tag) = pb_read_varint(model_bytes, &mut pos) else {
+            return false;
+        };
+        let field_num = tag >> 3;
+        let wire = tag & 7;
+        if field_num == 8 && wire == 2 {
+            let Some(len) = pb_read_varint(model_bytes, &mut pos) else {
+                return false;
+            };
+            let Some(end) = pos.checked_add(len as usize) else {
+                return false;
+            };
+            if end > model_bytes.len() {
+                return false;
+            }
+            let slice = &model_bytes[pos..end];
+            pos = end;
+            // OperatorSetIdProto.domain is field 1 (string)
+            let mut opos = 0usize;
+            while opos < slice.len() {
+                let Some(otag) = pb_read_varint(slice, &mut opos) else {
+                    break;
+                };
+                let ofield = otag >> 3;
+                let owire = otag & 7;
+                if ofield == 1 && owire == 2 {
+                    let Some(olen) = pb_read_varint(slice, &mut opos) else {
+                        break;
+                    };
+                    let Some(oend) = opos.checked_add(olen as usize) else {
+                        break;
+                    };
+                    if oend <= slice.len() && &slice[opos..oend] == b"com.microsoft" {
+                        return true;
+                    }
+                    opos = oend;
+                } else if pb_skip_field(slice, &mut opos, owire).is_none() {
+                    break;
+                }
+            }
+        } else if pb_skip_field(model_bytes, &mut pos, wire).is_none() {
+            return false;
+        }
+    }
+    false
+}
+
+fn pb_rewrite_node_gelu_to_fastgelu(node_bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut pos = 0usize;
+    let mut op_type: Option<&[u8]> = None;
+    let mut domain: Option<&[u8]> = None;
+    let mut is_tanh_attr = false;
+    let mut kept_fields: Vec<&[u8]> = Vec::new();
+    while pos < node_bytes.len() {
+        let field_start = pos;
+        let tag = pb_read_varint(node_bytes, &mut pos)?;
+        let field_num = tag >> 3;
+        let wire = tag & 7;
+        if wire == 2 {
+            let len = pb_read_varint(node_bytes, &mut pos)? as usize;
+            let data_start = pos;
+            let data_end = pos.checked_add(len)?;
+            if data_end > node_bytes.len() {
+                return None;
+            }
+            let slice = &node_bytes[data_start..data_end];
+            pos = data_end;
+            match field_num {
+                4 => op_type = Some(slice),
+                7 => domain = Some(slice),
+                5 => {
+                    if slice.windows(11).any(|w| w == b"approximate")
+                        && slice.windows(4).any(|w| w == b"tanh")
+                    {
+                        is_tanh_attr = true;
+                        continue;
+                    }
+                    kept_fields.push(&node_bytes[field_start..pos]);
+                }
+                _ => kept_fields.push(&node_bytes[field_start..pos]),
+            }
+        } else {
+            pb_skip_field(node_bytes, &mut pos, wire)?;
+            kept_fields.push(&node_bytes[field_start..pos]);
+        }
+    }
+    let domain_empty = domain.map(|d| d.is_empty()).unwrap_or(true);
+    if op_type == Some(b"Gelu") && domain_empty && is_tanh_attr {
+        let mut out = Vec::with_capacity(node_bytes.len() + 20);
+        for f in kept_fields {
+            out.extend_from_slice(f);
+        }
+        // field 4: op_type = "FastGelu"
+        out.push((4 << 3) | 2);
+        pb_write_varint(&mut out, 8);
+        out.extend_from_slice(b"FastGelu");
+        // field 7: domain = "com.microsoft"
+        out.push((7 << 3) | 2);
+        pb_write_varint(&mut out, 13);
+        out.extend_from_slice(b"com.microsoft");
+        return Some(out);
+    }
+    None
+}
+
+/// 将 ONNX `ModelProto` 字节流中的 `ai.onnx::Gelu(approximate="tanh")` 内联改写为
+/// `com.microsoft::FastGelu`（两者数学公式完全一致：`0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))`）。
+///
+/// 仅当模型已声明 `com.microsoft` opset 且实际命中至少 1 个节点时返回 `Some((patched_bytes, count))`；
+/// 否则返回 `None`（零拷贝跳过）。
+pub fn patch_onnx_gelu_to_fastgelu(model_bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
+    if !pb_opset_imports_com_microsoft(model_bytes) {
+        return None;
+    }
+    let mut pos = 0usize;
+    let mut out = Vec::with_capacity(model_bytes.len() + 1024);
+    let mut patched_count = 0usize;
+    while pos < model_bytes.len() {
+        let field_start = pos;
+        let tag = pb_read_varint(model_bytes, &mut pos)?;
+        let field_num = tag >> 3;
+        let wire = tag & 7;
+        if field_num == 7 && wire == 2 {
+            let glen = pb_read_varint(model_bytes, &mut pos)? as usize;
+            let g_end = pos.checked_add(glen)?;
+            if g_end > model_bytes.len() {
+                return None;
+            }
+            let graph = &model_bytes[pos..g_end];
+            pos = g_end;
+
+            let mut gpos = 0usize;
+            let mut gout = Vec::with_capacity(graph.len() + 512);
+            while gpos < graph.len() {
+                let nf_start = gpos;
+                let ntag = pb_read_varint(graph, &mut gpos)?;
+                let nfield = ntag >> 3;
+                let nwire = ntag & 7;
+                if nfield == 1 && nwire == 2 {
+                    let nlen = pb_read_varint(graph, &mut gpos)? as usize;
+                    let n_end = gpos.checked_add(nlen)?;
+                    if n_end > graph.len() {
+                        return None;
+                    }
+                    let nslice = &graph[gpos..n_end];
+                    gpos = n_end;
+                    if let Some(new_node) = pb_rewrite_node_gelu_to_fastgelu(nslice) {
+                        patched_count += 1;
+                        pb_write_varint(&mut gout, ntag);
+                        pb_write_varint(&mut gout, new_node.len() as u64);
+                        gout.extend_from_slice(&new_node);
+                    } else {
+                        gout.extend_from_slice(&graph[nf_start..gpos]);
+                    }
+                } else {
+                    pb_skip_field(graph, &mut gpos, nwire)?;
+                    gout.extend_from_slice(&graph[nf_start..gpos]);
+                }
+            }
+            pb_write_varint(&mut out, tag);
+            pb_write_varint(&mut out, gout.len() as u64);
+            out.extend_from_slice(&gout);
+        } else {
+            pb_skip_field(model_bytes, &mut pos, wire)?;
+            out.extend_from_slice(&model_bytes[field_start..pos]);
+        }
+    }
+    if patched_count > 0 {
+        Some((out, patched_count))
+    } else {
+        None
     }
 }
 
@@ -3457,5 +3708,48 @@ mod binder_tests {
         let custom = PathBuf::from("/tmp/custom_omni_libs");
         let cands = OmniOrtRuntime::discover_onnx_dll_candidates_with_dir(Some(&custom));
         assert!(cands.first().unwrap().starts_with(&custom));
+    }
+
+    #[test]
+    fn patch_onnx_gelu_to_fastgelu_rewrites_tanh_only_when_com_microsoft_present() {
+        fn enc_len(field: u8, payload: &[u8]) -> Vec<u8> {
+            let mut v = vec![(field << 3) | 2];
+            pb_write_varint(&mut v, payload.len() as u64);
+            v.extend_from_slice(payload);
+            v
+        }
+        // Build AttributeProto { name: "approximate", s: "tanh" }
+        let mut attr_tanh = enc_len(1, b"approximate");
+        attr_tanh.extend(enc_len(4, b"tanh"));
+        // Build NodeProto { input: "x", output: "y", op_type: "Gelu", attribute: attr_tanh }
+        let mut node_tanh = enc_len(1, b"x");
+        node_tanh.extend(enc_len(2, b"y"));
+        node_tanh.extend(enc_len(4, b"Gelu"));
+        node_tanh.extend(enc_len(5, &attr_tanh));
+
+        // Build NodeProto with exact Gelu (no tanh attr) -> must NOT be rewritten
+        let mut node_exact = enc_len(1, b"a");
+        node_exact.extend(enc_len(2, b"b"));
+        node_exact.extend(enc_len(4, b"Gelu"));
+
+        // GraphProto { node: [node_tanh, node_exact] }
+        let mut graph = enc_len(1, &node_tanh);
+        graph.extend(enc_len(1, &node_exact));
+
+        // ModelProto without com.microsoft opset -> None
+        let model_no_ms = enc_len(7, &graph);
+        assert!(patch_onnx_gelu_to_fastgelu(&model_no_ms).is_none());
+
+        // ModelProto with com.microsoft opset -> rewrites exactly 1 node
+        let opset_ms = enc_len(1, b"com.microsoft");
+        let mut model_with_ms = enc_len(7, &graph);
+        model_with_ms.extend(enc_len(8, &opset_ms));
+
+        let (patched, cnt) = patch_onnx_gelu_to_fastgelu(&model_with_ms).expect("should patch");
+        assert_eq!(cnt, 1);
+        assert!(patched.windows(8).any(|w| w == b"FastGelu"));
+        assert!(!patched.windows(11).any(|w| w == b"approximate"));
+        // Idempotent: second pass finds 0 remaining tanh Gelu nodes
+        assert!(patch_onnx_gelu_to_fastgelu(&patched).is_none());
     }
 }
