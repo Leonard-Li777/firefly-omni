@@ -443,6 +443,42 @@ pub mod perceive {
         Ok((Vec::new(), VideoProcessTimings::default(), None))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_video_time_chunks_with_parallel_options(
+        _video_path: &Path,
+        _sampling_interval_seconds: f32,
+        _asr_text: Option<&str>,
+        _soft_token_budget: usize,
+        _audio_analysis_duration_sec: Option<f64>,
+        _frame_quota_max: Option<usize>,
+        _cut_sensitivity: Option<VideoCutSensitivity>,
+        _max_analyze_sec: Option<f64>,
+        _analyze_start_sec: Option<f64>,
+        _perceive_timeout_sec: Option<f64>,
+        _elapsed_before_visual_sec: f64,
+        _cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        _enable_nsfw: bool,
+        _asr_runs_in_parallel: bool,
+    ) -> Result<(Vec<omni_core::OmniVideoChunk>, VideoProcessTimings, Option<image::RgbImage>), super::PipelineError> {
+        Ok((Vec::new(), VideoProcessTimings::default(), None))
+    }
+
+    pub fn resolve_prejoin_video_asr_duration_sec(
+        requested_asr_duration: u32,
+        video_max_analyze_sec: Option<f64>,
+    ) -> u32 {
+        if requested_asr_duration == 0 {
+            return 0;
+        }
+        let ceiling = (max_audio_analysis_duration_sec().floor().max(1.0)) as u32;
+        let mut effective_cap = requested_asr_duration.min(ceiling);
+        if let Some(window_sec) = video_max_analyze_sec.filter(|v| v.is_finite() && *v > 0.0) {
+            let window_cap = window_sec.round().max(1.0).min(u32::MAX as f64) as u32;
+            effective_cap = effective_cap.min(window_cap);
+        }
+        effective_cap
+    }
+
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum ShotDetectDegrade {
         FilterUnavailable,
@@ -3128,6 +3164,15 @@ pub mod audio {
         None
     }
 
+    /// CE 桩函数：可取消音频解码镜像（恒返回 `None`）
+    pub fn decode_audio_to_16k_mono_detailed_cancellable(
+        _file_path: &Path,
+        _duration_seconds: Option<u32>,
+        _cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Option<DecodedAudio16k> {
+        None
+    }
+
     /// 保留原函数签名为 `decode_audio_to_16k_mono_detailed` 薄包装（CE 桩恒返回 `None`）
     pub fn decode_audio_to_16k_mono<P: AsRef<Path>>(
         path: P,
@@ -3160,6 +3205,14 @@ pub mod audio {
         pub fn transcribe_full(&self, _samples: &[f32], _sample_rate: i32) -> Option<SenseVoiceResult> {
             None
         }
+        pub fn transcribe_full_cancellable(
+            &self,
+            _samples: &[f32],
+            _sample_rate: i32,
+            _cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+        ) -> Option<SenseVoiceResult> {
+            None
+        }
         pub fn transcribe(&self, _samples: &[f32], _sample_rate: i32) -> Option<String> {
             None
         }
@@ -3167,6 +3220,14 @@ pub mod audio {
             &self,
             _samples: &[f32],
             _sample_rate: i32,
+        ) -> (Option<SenseVoiceResult>, Vec<String>) {
+            (None, Vec::new())
+        }
+        pub fn process_audio_pipeline_full_cancellable(
+            &self,
+            _samples: &[f32],
+            _sample_rate: i32,
+            _cancel_flag: Option<&std::sync::atomic::AtomicBool>,
         ) -> (Option<SenseVoiceResult>, Vec<String>) {
             (None, Vec::new())
         }

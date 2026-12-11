@@ -52,7 +52,8 @@ pub use service_discovery::{
 
 pub use omni_pro::audio::{
     decode_audio_to_16k_mono, decode_audio_to_16k_mono_bandpass,
-    decode_audio_to_16k_mono_detailed, normalize_ced_audio_event, scale_wav_speed,
+    decode_audio_to_16k_mono_detailed, decode_audio_to_16k_mono_detailed_cancellable,
+    normalize_ced_audio_event, scale_wav_speed,
     CancellationToken, DecodedAudio16k, M5TtsManager, MossTtsManager, SherpaManager,
     SingleSessionCoordinator, M5_DEFAULT_VOICE_ID,
 };
@@ -1501,6 +1502,10 @@ async fn start_server_inner(
     discovery_dir: Option<PathBuf>,
     bootstrap: Option<omni_core::OmniBootstrapConfig>,
 ) -> anyhow::Result<()> {
+    tracing::info!(
+        "[OmniServer] 启动构建态: build_profile={}",
+        if cfg!(debug_assertions) { "debug" } else { "release" }
+    );
     if let Some(ref cfg) = bootstrap {
         // 一旦通过 --bootstrap 启动，即便 plugin_mounts_file 为 None（如宿主写盘失败），
         // 仍锁定 strict=true 以强制进入 strict_missing_manifest (Fail-Closed)，严禁退化至 legacy_env_fallback
@@ -3255,15 +3260,24 @@ async fn perceive_file_handler(
     let t_start = std::time::Instant::now();
     let file_path = req.file_path.clone();
 
-    // 协作式取消令牌 Drop Guard（spec §2.4）：客户端超时断开时 Axum drop Future，自动置位终止视频帧循环
-    struct CancelOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    // 协作式取消令牌 Drop Guard（spec §2.4 + 并行流水线级联）：客户端超时断开时 Axum drop Future，
+    // 自动同步置位视觉帧循环取消标志与 ASR 协作取消句柄。
+    struct CancelOnDrop {
+        visual_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        asr_cancel: AsrCancelHandle,
+    }
     impl Drop for CancelOnDrop {
         fn drop(&mut self) {
-            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.visual_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.asr_cancel.cancel();
         }
     }
     let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let _cancel_guard = CancelOnDrop(std::sync::Arc::clone(&cancel_flag));
+    let asr_cancel = AsrCancelHandle::new();
+    let _cancel_guard = CancelOnDrop {
+        visual_flag: std::sync::Arc::clone(&cancel_flag),
+        asr_cancel: asr_cancel.clone(),
+    };
 
     let mut benchmark = OmniPerceptionBenchmark::default();
 
@@ -3586,249 +3600,9 @@ async fn perceive_file_handler(
             };
             let extract_ms = t_extract.elapsed().as_millis() as u64;
 
-            let mut v = VisionComputed::default();
-            let mut vision_err: Option<omni_pro::PipelineError> = None;
-            let mut video_chunks: Vec<omni_core::OmniVideoChunk> = Vec::new();
-            let mut video_timings = omni_pro::perceive::VideoProcessTimings::default();
-            let mut video_cover_webp_base64: Option<String> = None;
-            let mut video_rep_ocr: Option<String> = None;
-            let mut video_ocr_ms: Option<u64> = None;
-            // [V12-E11] 视频逐帧预算仅在明确开启视觉分析时进入；false 时彻底跳过抽帧与代表帧视觉感知，
-            // 绝不被 perceive.rs 内部的 `.clamp(5, 240)` 强行重开为 5 帧。ASR 分支在本块之外独立执行。
-            if is_video && is_pro && enable_video_visual {
-                // 单视频视觉管线互斥门控：全局仅允许 1 个视频同时占用 FFmpeg + ONNX 视觉推理通道，
-                // 防止主队列视频与正在取消收尾的后台补全切片并发争抢 DML/CPU；等待期间若客户端中止连接则自动释放。
-                static VIDEO_VISUAL_PIPELINE_SEMAPHORE: std::sync::OnceLock<tokio::sync::Semaphore> =
-                    std::sync::OnceLock::new();
-                let _video_visual_permit = VIDEO_VISUAL_PIPELINE_SEMAPHORE
-                    .get_or_init(|| tokio::sync::Semaphore::new(1))
-                    .acquire()
-                    .await
-                    .ok();
-                let file_path_for_video = file_path.clone();
-                // 抽帧间隔已从 UI 移除，这里只是求解器的**下限**：真正取值由
-                // `solve_video_analysis_budget_with_asr` 按预算反解（只会放大、不会更密）。
-                // 故下限取引擎最密的 1.0s —— 短视频因此更密，长视频结果不变（求解器本就选到 60s）。
-                let video_interval = req.video_frame_interval_seconds.unwrap_or(1.0);
-                let video_soft_token_budget = req
-                    .video_soft_token_budget
-                    .unwrap_or(omni_pro::perceive::VIDEO_SOFT_TOKEN_BUDGET_DEFAULT);
-                // 预算模型必须知道 ASR 真实会跑多久：ASR 成本是 min(A, D)·r，不是 D·r。
-                // 这里与下方 ASR 分支取同一个上限（请求值 → 全局配置），保证两边同源。
-                // 视频伴音 ASR 预算优先读逐请求 `video_asr_duration_sec`（enable_asr == Some(false) 或 0 恒传 0.0），
-                // 未传才回退 audio_analysis_duration / 全局配置；绝不再写死 425s。
-                let audio_cap_for_budget = if req.enable_asr == Some(false) {
-                    0.0
-                } else {
-                    req.video_asr_duration_sec
-                        .or(req.audio_analysis_duration)
-                        .unwrap_or(cfg.audio_analysis_duration) as f64
-                };
-                let quota_opt = req.video_frame_quota_max;
-                let cut_sens_opt = req.video_cut_sensitivity.as_deref().map(|s| omni_pro::perceive::VideoCutSensitivity::from_str_opt(Some(s)));
-                let max_analyze_sec_opt = req.video_max_analyze_sec;
-                let analyze_start_sec_opt = req.video_analyze_start_sec;
-                let perceive_timeout_sec_opt = req.perceive_timeout_sec;
-                let elapsed_before_visual_sec = t_start.elapsed().as_secs_f64();
-                let cancel_flag_for_video = std::sync::Arc::clone(&cancel_flag);
-                let counters_for_video = std::sync::Arc::clone(&req_vision_counters);
-                let chunk_res = tokio::task::spawn_blocking(move || {
-                    let _vc_guard = omni_core::runtime_asset::attach_request_vision_counters(counters_for_video);
-                    omni_pro::perceive::process_video_time_chunks_with_safety_options(
-                        std::path::Path::new(&file_path_for_video),
-                        video_interval,
-                        None,
-                        video_soft_token_budget,
-                        Some(audio_cap_for_budget),
-                        quota_opt,
-                        cut_sens_opt,
-                        max_analyze_sec_opt,
-                        analyze_start_sec_opt,
-                        perceive_timeout_sec_opt,
-                        elapsed_before_visual_sec,
-                        Some(cancel_flag_for_video),
-                        enable_video_slice_nsfw,
-                    )
-                })
-                .await;
-                let (chunks, timings, rep_frame) = match chunk_res {
-                    Ok(Ok(res)) => res,
-                    Ok(Err(e)) => {
-                        vision_err = Some(e);
-                        (Vec::new(), Default::default(), None)
-                    }
-                    Err(e) => {
-                        vision_err = Some(omni_pro::PipelineError::InferenceFailed(format!("视频切片任务异常: {e}")));
-                        (Vec::new(), Default::default(), None)
-                    }
-                };
-                video_chunks = chunks;
-                video_timings = timings;
-                // 复用切片阶段在内存中顺带检出的动态水印结果（仅 seg_0 / start_sec <= 0.0 时填充），
-                // 彻底消除每次视频/切片前置 3 次 FFmpeg 写盘开销。
-                if let Some(v_wm_lvl) = video_timings.watermark_level {
-                    v.watermark_level = Some(v_wm_lvl);
-                    v.has_watermark = Some(v_wm_lvl > 0);
-                    v.watermark_status = video_timings.watermark_status.map(|s| s.to_string());
-                }
-                if let Some(ref rep_rgb) = rep_frame {
-                    // 1 & 2. 代表帧 WebP 封面直出（按需）+ 纯内存视觉感知打标与特征提取（复用切片阶段已算出的 Gemma 向量，零二次前向）
-                    let rep_rgb_owned = rep_rgb.clone();
-                    let need_video_thumbnail = req.generate_thumbnail != Some(false);
-                    let rep_raw_vec_opt = video_timings.rep_frame_raw_vector.take();
-                    let enable_vis_tags = req.enable_visual_tags.unwrap_or(true);
-                    let rep_lang = req.language.clone();
-                    let rep_profile = cfg.embedding_profile.clone();
-                    let rep_nsfw = cfg.enable_nsfw_perception;
-                    let rep_ocr_en = cfg.enable_image_ocr;
-                    let rep_ocr_size = cfg.ocr_model_size.clone();
-                    let omw_for_vid = state.omw.clone();
-                    let vid_fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
-                    let (webp_b64_opt, rep_vision_res, dyn_img) = tokio::task::spawn_blocking(move || {
-                        let webp_b64 = if need_video_thumbnail {
-                            match omni_pro::cover::raw_to_webp(
-                                rep_rgb_owned.as_raw(),
-                                rep_rgb_owned.width(),
-                                rep_rgb_owned.height(),
-                                3,
-                            ) {
-                                Ok(webp_bytes) => {
-                                    use base64::Engine;
-                                    Some(base64::engine::general_purpose::STANDARD.encode(&webp_bytes))
-                                }
-                                Err(e) => {
-                                    tracing::warn!("[OmniServer] 视频代表帧转换为 WebP 封面失败: {:?}", e);
-                                    None
-                                }
-                            }
-                        } else {
-                            None
-                        };
-                        let dyn_img = image::DynamicImage::ImageRgb8(rep_rgb_owned);
-                        let closure_opt = if enable_vis_tags
-                            && omni_pro::vision::current_runtime_snapshot().is_none()
-                            && omw_for_vid.is_available()
-                        {
-                            omw_for_vid.build_visual_semantic_closure().ok()
-                        } else {
-                            None
-                        };
-                        let rep_res = run_vision_pipeline_on_image_inner(
-                            &dyn_img,
-                            None,
-                            enable_vis_tags,
-                            rep_lang.as_deref(),
-                            &rep_profile,
-                            rep_nsfw,
-                            rep_ocr_en,
-                            Some(rep_ocr_size.as_str()),
-                            omni_pro::vision::MediaDomain::Video,
-                            &vid_fname,
-                            closure_opt.as_ref(),
-                            rep_raw_vec_opt.as_deref(),
-                        );
-                        (webp_b64, rep_res, dyn_img)
-                    })
-                    .await
-                    .unwrap_or_else(|e| {
-                        (
-                            None,
-                            Err(omni_pro::PipelineError::InferenceFailed(format!("视频代表帧视觉感知任务异常: {e}"))),
-                            image::DynamicImage::ImageRgb8(rep_rgb.clone()),
-                        )
-                    });
-                    video_cover_webp_base64 = webp_b64_opt;
-
-                    match rep_vision_res {
-                        Ok(mut rep_vision) => {
-                            // 视频领域排他门禁：严格剔除截图细分、摄影照片细分等图片专有维度
-                            filter_video_visual_tags(&mut rep_vision.clip_tags);
-                            filter_video_visual_tags(&mut rep_vision.clip_high_confidence_tags);
-                            filter_video_visual_tags(&mut rep_vision.morphology_tags);
-                            filter_video_visual_tags(&mut rep_vision.morphology_high_confidence_tags);
-
-                            // 视频代表帧门禁：严禁保留图片专有互斥组（截图场景细分、摄影题材细分）及专有概念
-                            rep_vision.clip_mutual_tags.retain(|(tag, _, group)| {
-                                if *group == GROUP_SCREENSHOT_SUB || *group == GROUP_PHOTO_SUB {
-                                    return false;
-                                }
-                                if omni_core::is_image_exclusive_tag(tag) {
-                                    return false;
-                                }
-                                true
-                            });
-
-                            rep_vision.photo_type = None;
-                            rep_vision.visual_pipeline_tags.retain(|t| {
-                                !omni_core::is_image_exclusive_tag(&t.code)
-                                    && !omni_core::is_image_exclusive_tag(&t.name)
-                            });
-
-                            v.clip_tags = rep_vision.clip_tags;
-                            v.clip_tag_confs = rep_vision.clip_tag_confs;
-                            v.clip_high_confidence_tags = rep_vision.clip_high_confidence_tags;
-                            v.clip_mutual_tags = rep_vision.clip_mutual_tags;
-                            v.visual_pipeline_tags = rep_vision.visual_pipeline_tags;
-                            v.aesthetic_score = rep_vision.aesthetic_score;
-                            v.quality_score = rep_vision.quality_score;
-                            v.quality_issues = rep_vision.quality_issues;
-                            v.has_text = rep_vision.has_text;
-                            v.nsfw_probs = rep_vision.nsfw_probs;
-                            v.morphology_tags = rep_vision.morphology_tags;
-                            v.morphology_high_confidence_tags = rep_vision.morphology_high_confidence_tags;
-                            if v.image_embedding.is_none() {
-                                v.image_embedding = rep_vision.image_embedding;
-                                v.image_encoder_id = rep_vision.image_encoder_id;
-                            }
-                        }
-                        Err(err) => {
-                            tracing::error!("[OmniServer] 视频代表帧视觉感知打标失败: {}", err);
-                            vision_err = Some(err);
-                        }
-                    }
-
-                    // 3. 视频代表帧 OCR 文本提取 (当画面检测出文字且开启文本分析且视觉感知未失败时)
-                    if cfg.enable_image_ocr && vision_err.is_none() && v.has_text == Some(true) && req.enable_text_analysis.unwrap_or(cfg.enable_text_analysis) {
-                        let t_ocr = std::time::Instant::now();
-                        let dyn_img_for_ocr = dyn_img.clone();
-                        let ocr_size = cfg.ocr_model_size.clone();
-                        let ocr_res = tokio::task::spawn_blocking(move || {
-                            omni_pro::OmniVisionEngine::recognize_ocr_dynamic_image(&dyn_img_for_ocr, &ocr_size)
-                        })
-                        .await
-                        .ok()
-                        .and_then(|r| r.ok())
-                        .unwrap_or_default();
-                        let ocr_duration = t_ocr.elapsed().as_millis() as u64;
-                        video_ocr_ms = Some(ocr_duration);
-                        if !ocr_res.trim().is_empty() {
-                            video_rep_ocr = Some(ocr_res);
-                        }
-                    }
-                }
-
-                // 合并切片编码帧马赛克检测与代表帧马赛克检测（取全片最严等级 max）
-                if let Some(slice_ml) = video_timings.slice_mosaic_level {
-                    let merged_ml = v.mosaic_level.map_or(slice_ml, |cur| cur.max(slice_ml));
-                    v.mosaic_level = Some(merged_ml);
-                    v.has_mosaic = Some(merged_ml > 0);
-                    v.mosaic_status = Some(
-                        match merged_ml {
-                            2 => "heavy",
-                            1 => "thin",
-                            _ => "none",
-                        }
-                        .to_string(),
-                    );
-                }
-            }
-
-            // 音频/视频文件: 纯内存解码 (16kHz 单声道) → GTCRN 降噪 + Silero VAD + SenseVoice 转录 + CED-mini 声学打标
+            // 音视频判定与 ASR 准入前移至视觉/音频分支分叉点之前，使单视频视觉与伴音 ASR 可在 tokio::join! 中真并行。
             let is_audio = mime_type.starts_with("audio/") || omni_core::is_audio_ext(&ext);
             let is_audio_or_video = is_audio || is_video;
-            let mut audio_ms: Option<u64> = None;
-
-            // 仅在音视频文件且 enable_asr 未显式关闭时执行纯内存声学流水线
             // 纯乐谱格式（mid/midi）无语音波形且缺乏音色库，显式排除在 ASR 之外
             let is_not_pure_midi = !matches!(ext.as_str(), "mid" | "midi");
             // 逐请求时长：视频取 video_asr_duration_sec，纯音频取 audio_analysis_duration；
@@ -3845,6 +3619,535 @@ async fn perceive_file_handler(
                 && is_not_pure_midi
                 && req.enable_asr.unwrap_or(true)
                 && requested_asr_duration > 0;
+            let enable_visual_branch = is_video && is_pro && enable_video_visual;
+            // 仅主段视频（start_sec <= 0）且视觉与 ASR 同时开启时启用真并行；续扫切片沿用串行预算逻辑。
+            let parallel_enabled = enable_visual_branch
+                && should_transcribe
+                && req.video_analyze_start_sec.unwrap_or(0.0) <= 0.0;
+
+            let run_visual_branch = |asr_runs_in_parallel: bool| {
+                let file_path = file_path.clone();
+                let req = req.clone();
+                let cfg = cfg.clone();
+                let state = state.clone();
+                let cancel_flag = std::sync::Arc::clone(&cancel_flag);
+                let req_vision_counters = std::sync::Arc::clone(&req_vision_counters);
+                let vid_fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+                async move {
+                    let mut out = VideoVisualBranchOutput::default();
+                    // 单视频视觉管线互斥门控：全局仅允许 1 个视频同时占用 FFmpeg + ONNX 视觉推理通道，
+                    // 防止主队列视频与正在取消收尾的后台补全切片并发争抢 DML/CPU；等待期间若客户端中止连接则自动释放。
+                    static VIDEO_VISUAL_PIPELINE_SEMAPHORE: std::sync::OnceLock<tokio::sync::Semaphore> =
+                        std::sync::OnceLock::new();
+                    let t_vis_q = std::time::Instant::now();
+                    let _video_visual_permit = VIDEO_VISUAL_PIPELINE_SEMAPHORE
+                        .get_or_init(|| tokio::sync::Semaphore::new(1))
+                        .acquire()
+                        .await
+                        .ok();
+                    out.queue_wait_ms = Some(t_vis_q.elapsed().as_millis() as u64);
+                    let t_vis_branch = std::time::Instant::now();
+
+                    let file_path_for_video = file_path.clone();
+                    // 抽帧间隔已从 UI 移除，这里只是求解器的**下限**：真正取值由
+                    // `solve_video_analysis_budget_with_asr` 按预算反解（只会放大、不会更密）。
+                    let video_interval = req.video_frame_interval_seconds.unwrap_or(1.0);
+                    let video_soft_token_budget = req
+                        .video_soft_token_budget
+                        .unwrap_or(omni_pro::perceive::VIDEO_SOFT_TOKEN_BUDGET_DEFAULT);
+                    // 视频伴音 ASR 预算优先读逐请求 `video_asr_duration_sec`（enable_asr == Some(false) 或 0 恒传 0.0），
+                    // 未传才回退 audio_analysis_duration / 全局配置；绝不再写死 425s。
+                    let audio_cap_for_budget = if req.enable_asr == Some(false) {
+                        0.0
+                    } else {
+                        req.video_asr_duration_sec
+                            .or(req.audio_analysis_duration)
+                            .unwrap_or(cfg.audio_analysis_duration) as f64
+                    };
+                    let quota_opt = req.video_frame_quota_max;
+                    let cut_sens_opt = req
+                        .video_cut_sensitivity
+                        .as_deref()
+                        .map(|s| omni_pro::perceive::VideoCutSensitivity::from_str_opt(Some(s)));
+                    let max_analyze_sec_opt = req.video_max_analyze_sec;
+                    let analyze_start_sec_opt = req.video_analyze_start_sec;
+                    let perceive_timeout_sec_opt = req.perceive_timeout_sec;
+                    let elapsed_before_visual_sec = t_start.elapsed().as_secs_f64();
+                    let cancel_flag_for_video = std::sync::Arc::clone(&cancel_flag);
+                    let counters_for_video = std::sync::Arc::clone(&req_vision_counters);
+                    let chunk_res = tokio::task::spawn_blocking(move || {
+                        let _vc_guard = omni_core::runtime_asset::attach_request_vision_counters(counters_for_video);
+                        omni_pro::perceive::process_video_time_chunks_with_parallel_options(
+                            std::path::Path::new(&file_path_for_video),
+                            video_interval,
+                            None,
+                            video_soft_token_budget,
+                            Some(audio_cap_for_budget),
+                            quota_opt,
+                            cut_sens_opt,
+                            max_analyze_sec_opt,
+                            analyze_start_sec_opt,
+                            perceive_timeout_sec_opt,
+                            elapsed_before_visual_sec,
+                            Some(cancel_flag_for_video),
+                            enable_video_slice_nsfw,
+                            asr_runs_in_parallel,
+                        )
+                    })
+                    .await;
+                    let (chunks, timings, rep_frame) = match chunk_res {
+                        Ok(Ok(res)) => res,
+                        Ok(Err(e)) => {
+                            out.vision_err = Some(e);
+                            (Vec::new(), Default::default(), None)
+                        }
+                        Err(e) => {
+                            out.vision_err = Some(omni_pro::PipelineError::InferenceFailed(format!("视频切片任务异常: {e}")));
+                            (Vec::new(), Default::default(), None)
+                        }
+                    };
+                    out.video_chunks = chunks;
+                    out.video_timings = timings;
+                    // 复用切片阶段在内存中顺带检出的动态水印结果（仅 seg_0 / start_sec <= 0.0 时填充），
+                    // 彻底消除每次视频/切片前置 3 次 FFmpeg 写盘开销。
+                    if let Some(v_wm_lvl) = out.video_timings.watermark_level {
+                        out.v.watermark_level = Some(v_wm_lvl);
+                        out.v.has_watermark = Some(v_wm_lvl > 0);
+                        out.v.watermark_status = out.video_timings.watermark_status.map(|s| s.to_string());
+                    }
+                    if let Some(ref rep_rgb) = rep_frame {
+                        // 1 & 2. 代表帧 WebP 封面直出（按需）+ 纯内存视觉感知打标与特征提取（复用切片阶段已算出的 Gemma 向量，零二次前向）
+                        let rep_rgb_owned = rep_rgb.clone();
+                        let need_video_thumbnail = req.generate_thumbnail != Some(false);
+                        let rep_raw_vec_opt = out.video_timings.rep_frame_raw_vector.take();
+                        let enable_vis_tags = req.enable_visual_tags.unwrap_or(true);
+                        let rep_lang = req.language.clone();
+                        let rep_profile = cfg.embedding_profile.clone();
+                        let rep_nsfw = cfg.enable_nsfw_perception;
+                        let rep_ocr_en = cfg.enable_image_ocr;
+                        let rep_ocr_size = cfg.ocr_model_size.clone();
+                        let omw_for_vid = state.omw.clone();
+                        let vid_fname_owned = vid_fname.clone();
+                        let (webp_b64_opt, rep_vision_res, dyn_img) = tokio::task::spawn_blocking(move || {
+                            let webp_b64 = if need_video_thumbnail {
+                                match omni_pro::cover::raw_to_webp(
+                                    rep_rgb_owned.as_raw(),
+                                    rep_rgb_owned.width(),
+                                    rep_rgb_owned.height(),
+                                    3,
+                                ) {
+                                    Ok(webp_bytes) => {
+                                        use base64::Engine;
+                                        Some(base64::engine::general_purpose::STANDARD.encode(&webp_bytes))
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!("[OmniServer] 视频代表帧转换为 WebP 封面失败: {:?}", e);
+                                        None
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+                            let dyn_img = image::DynamicImage::ImageRgb8(rep_rgb_owned);
+                            let closure_opt = if enable_vis_tags
+                                && omni_pro::vision::current_runtime_snapshot().is_none()
+                                && omw_for_vid.is_available()
+                            {
+                                omw_for_vid.build_visual_semantic_closure().ok()
+                            } else {
+                                None
+                            };
+                            let rep_res = run_vision_pipeline_on_image_inner(
+                                &dyn_img,
+                                None,
+                                enable_vis_tags,
+                                rep_lang.as_deref(),
+                                &rep_profile,
+                                rep_nsfw,
+                                rep_ocr_en,
+                                Some(rep_ocr_size.as_str()),
+                                omni_pro::vision::MediaDomain::Video,
+                                &vid_fname_owned,
+                                closure_opt.as_ref(),
+                                rep_raw_vec_opt.as_deref(),
+                            );
+                            (webp_b64, rep_res, dyn_img)
+                        })
+                        .await
+                        .unwrap_or_else(|e| {
+                            (
+                                None,
+                                Err(omni_pro::PipelineError::InferenceFailed(format!("视频代表帧视觉感知任务异常: {e}"))),
+                                image::DynamicImage::ImageRgb8(rep_rgb.clone()),
+                            )
+                        });
+                        out.video_cover_webp_base64 = webp_b64_opt;
+
+                        match rep_vision_res {
+                            Ok(mut rep_vision) => {
+                                // 视频领域排他门禁：严格剔除截图细分、摄影照片细分等图片专有维度
+                                filter_video_visual_tags(&mut rep_vision.clip_tags);
+                                filter_video_visual_tags(&mut rep_vision.clip_high_confidence_tags);
+                                filter_video_visual_tags(&mut rep_vision.morphology_tags);
+                                filter_video_visual_tags(&mut rep_vision.morphology_high_confidence_tags);
+
+                                // 视频代表帧门禁：严禁保留图片专有互斥组（截图场景细分、摄影题材细分）及专有概念
+                                rep_vision.clip_mutual_tags.retain(|(tag, _, group)| {
+                                    if *group == GROUP_SCREENSHOT_SUB || *group == GROUP_PHOTO_SUB {
+                                        return false;
+                                    }
+                                    if omni_core::is_image_exclusive_tag(tag) {
+                                        return false;
+                                    }
+                                    true
+                                });
+
+                                rep_vision.photo_type = None;
+                                rep_vision.visual_pipeline_tags.retain(|t| {
+                                    !omni_core::is_image_exclusive_tag(&t.code)
+                                        && !omni_core::is_image_exclusive_tag(&t.name)
+                                });
+
+                                out.v.clip_tags = rep_vision.clip_tags;
+                                out.v.clip_tag_confs = rep_vision.clip_tag_confs;
+                                out.v.clip_high_confidence_tags = rep_vision.clip_high_confidence_tags;
+                                out.v.clip_mutual_tags = rep_vision.clip_mutual_tags;
+                                out.v.visual_pipeline_tags = rep_vision.visual_pipeline_tags;
+                                out.v.aesthetic_score = rep_vision.aesthetic_score;
+                                out.v.quality_score = rep_vision.quality_score;
+                                out.v.quality_issues = rep_vision.quality_issues;
+                                out.v.has_text = rep_vision.has_text;
+                                out.v.nsfw_probs = rep_vision.nsfw_probs;
+                                out.v.morphology_tags = rep_vision.morphology_tags;
+                                out.v.morphology_high_confidence_tags = rep_vision.morphology_high_confidence_tags;
+                                if out.v.image_embedding.is_none() {
+                                    out.v.image_embedding = rep_vision.image_embedding;
+                                    out.v.image_encoder_id = rep_vision.image_encoder_id;
+                                }
+                            }
+                            Err(err) => {
+                                tracing::error!("[OmniServer] 视频代表帧视觉感知打标失败: {}", err);
+                                out.vision_err = Some(err);
+                            }
+                        }
+
+                        // 3. 视频代表帧 OCR 文本提取 (当画面检测出文字且开启文本分析且视觉感知未失败时)
+                        if cfg.enable_image_ocr
+                            && out.vision_err.is_none()
+                            && out.v.has_text == Some(true)
+                            && req.enable_text_analysis.unwrap_or(cfg.enable_text_analysis)
+                        {
+                            let t_ocr = std::time::Instant::now();
+                            let dyn_img_for_ocr = dyn_img.clone();
+                            let ocr_size = cfg.ocr_model_size.clone();
+                            let ocr_res = tokio::task::spawn_blocking(move || {
+                                omni_pro::OmniVisionEngine::recognize_ocr_dynamic_image(&dyn_img_for_ocr, &ocr_size)
+                            })
+                            .await
+                            .ok()
+                            .and_then(|r| r.ok())
+                            .unwrap_or_default();
+                            let ocr_duration = t_ocr.elapsed().as_millis() as u64;
+                            out.video_ocr_ms = Some(ocr_duration);
+                            if !ocr_res.trim().is_empty() {
+                                out.video_rep_ocr = Some(ocr_res);
+                            }
+                        }
+                    }
+
+                    // 合并切片编码帧马赛克检测与代表帧马赛克检测（取全片最严等级 max）
+                    if let Some(slice_ml) = out.video_timings.slice_mosaic_level {
+                        let merged_ml = out.v.mosaic_level.map_or(slice_ml, |cur| cur.max(slice_ml));
+                        out.v.mosaic_level = Some(merged_ml);
+                        out.v.has_mosaic = Some(merged_ml > 0);
+                        out.v.mosaic_status = Some(
+                            match merged_ml {
+                                2 => "heavy",
+                                1 => "thin",
+                                _ => "none",
+                            }
+                            .to_string(),
+                        );
+                    }
+                    out.branch_wall_ms = Some(t_vis_branch.elapsed().as_millis() as u64);
+                    out
+                }
+            };
+
+            let ext_audio_total_dur = ext_res
+                .metadata
+                .get("audio")
+                .and_then(|am| am.get("duration_seconds"))
+                .and_then(|d| d.as_f64());
+
+            let run_audio_branch = |duration_seconds: u32, need_probe_audio_meta: bool| {
+                let file_path_for_audio = file_path.clone();
+                let sherpa_engine = state.sherpa.clone();
+                let asr_cancel = asr_cancel.clone();
+                let perceive_timeout_sec = req.perceive_timeout_sec;
+                async move {
+                    if duration_seconds == 0 {
+                        return AudioAsrBranchOutput {
+                            audio_ms: Some(0),
+                            disabled_by_zero_duration: true,
+                            ..Default::default()
+                        };
+                    }
+                    if asr_cancel.is_cancelled() {
+                        return AudioAsrBranchOutput {
+                            cancelled: true,
+                            ..Default::default()
+                        };
+                    }
+                    let deadline = match resolve_asr_deadline_remaining_sec(
+                        perceive_timeout_sec,
+                        t_start.elapsed().as_secs_f64(),
+                    ) {
+                        Some(rem) if !rem.is_finite() || rem <= 0.0 => {
+                            asr_cancel.cancel();
+                            return AudioAsrBranchOutput {
+                                cancelled: true,
+                                ..Default::default()
+                            };
+                        }
+                        Some(rem) => std::time::Duration::try_from_secs_f64(rem)
+                            .ok()
+                            .and_then(|d| tokio::time::Instant::now().checked_add(d)),
+                        None => None,
+                    };
+
+                    // 音频 ASR 独立单席门控（与 VIDEO_VISUAL_PIPELINE_SEMAPHORE 彻底物理隔离），
+                    // OwnedSemaphorePermit 移入 spawn_blocking 闭包直至后台线程自然退出，严禁提前释放导致双跑。
+                    static AUDIO_ASR_PIPELINE_SEMAPHORE: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+                        std::sync::OnceLock::new();
+                    let sem = std::sync::Arc::clone(
+                        AUDIO_ASR_PIPELINE_SEMAPHORE
+                            .get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1))),
+                    );
+                    let t_q = std::time::Instant::now();
+                    let permit = tokio::select! {
+                        biased;
+                        _ = asr_cancel.cancelled_async() => {
+                            return AudioAsrBranchOutput {
+                                queue_wait_ms: Some(t_q.elapsed().as_millis() as u64),
+                                cancelled: true,
+                                ..Default::default()
+                            };
+                        }
+                        _ = async {
+                            match deadline {
+                                Some(dl) => tokio::time::sleep_until(dl).await,
+                                None => std::future::pending::<()>().await,
+                            }
+                        } => {
+                            asr_cancel.cancel();
+                            return AudioAsrBranchOutput {
+                                queue_wait_ms: Some(t_q.elapsed().as_millis() as u64),
+                                cancelled: true,
+                                ..Default::default()
+                            };
+                        }
+                        res = sem.acquire_owned() => match res {
+                            Ok(p) => p,
+                            Err(_) => {
+                                return AudioAsrBranchOutput {
+                                    queue_wait_ms: Some(t_q.elapsed().as_millis() as u64),
+                                    cancelled: true,
+                                    ..Default::default()
+                                };
+                            }
+                        }
+                    };
+                    let queue_wait_ms = t_q.elapsed().as_millis() as u64;
+
+                    let t_audio = std::time::Instant::now();
+                    let cancel_flag_for_asr = asr_cancel.flag();
+                    // spawn_blocking: 纯内存管道解码 + 纯内存 GTCRN 降噪 + VAD + SenseVoice ASR (带语言/情感解析) + CED-mini 打标
+                    let mut handle = tokio::task::spawn_blocking(move || {
+                        let _audio_permit = permit;
+                        if cancel_flag_for_asr.load(std::sync::atomic::Ordering::Relaxed) {
+                            return (None, Vec::new(), false, false, None, None, true);
+                        }
+                        let path = std::path::Path::new(&file_path_for_audio);
+                        let probe = if need_probe_audio_meta {
+                            omni_core::resolve_ffmpeg_with_layout(omni_core::global_resource_layout().as_ref())
+                                .map(|ff| omni_pro::perceive::probe_media_info(&ff, path))
+                        } else {
+                            None
+                        };
+                        if cancel_flag_for_asr.load(std::sync::atomic::Ordering::Relaxed) {
+                            return (None, Vec::new(), false, false, None, probe, true);
+                        }
+                        let model_ready = sherpa_engine.ensure_recognizer();
+                        if cancel_flag_for_asr.load(std::sync::atomic::Ordering::Relaxed) {
+                            return (None, Vec::new(), model_ready, false, None, probe, true);
+                        }
+                        if let Some(decoded) = decode_audio_to_16k_mono_detailed_cancellable(
+                            path,
+                            Some(duration_seconds),
+                            Some(&cancel_flag_for_asr),
+                        ) {
+                            if cancel_flag_for_asr.load(std::sync::atomic::Ordering::Relaxed) {
+                                return (None, Vec::new(), model_ready, false, None, probe, true);
+                            }
+                            let analyzed_sec = decoded.samples.len() as f32 / 16000.0;
+                            let (sv, ev) = sherpa_engine.process_audio_pipeline_full_cancellable(
+                                &decoded.samples,
+                                16000,
+                                Some(&cancel_flag_for_asr),
+                            );
+                            let was_cancelled = cancel_flag_for_asr.load(std::sync::atomic::Ordering::Relaxed);
+                            if was_cancelled {
+                                (None, Vec::new(), model_ready, false, None, probe, true)
+                            } else {
+                                (sv, ev, model_ready, true, Some(analyzed_sec), probe, false)
+                            }
+                        } else {
+                            let was_cancelled = cancel_flag_for_asr.load(std::sync::atomic::Ordering::Relaxed);
+                            (None, Vec::new(), model_ready, false, None, probe, was_cancelled)
+                        }
+                    });
+
+                    tokio::select! {
+                        biased;
+                        _ = asr_cancel.cancelled_async() => {
+                            AudioAsrBranchOutput {
+                                audio_ms: Some(t_audio.elapsed().as_millis() as u64),
+                                queue_wait_ms: Some(queue_wait_ms),
+                                cancelled: true,
+                                ..Default::default()
+                            }
+                        }
+                        _ = async {
+                            match deadline {
+                                Some(dl) => tokio::time::sleep_until(dl).await,
+                                None => std::future::pending::<()>().await,
+                            }
+                        } => {
+                            asr_cancel.cancel();
+                            AudioAsrBranchOutput {
+                                audio_ms: Some(t_audio.elapsed().as_millis() as u64),
+                                queue_wait_ms: Some(queue_wait_ms),
+                                cancelled: true,
+                                ..Default::default()
+                            }
+                        }
+                        res = &mut handle => {
+                            let elapsed_ms = t_audio.elapsed().as_millis() as u64;
+                            match res {
+                                Ok((sv, ev, model_ready, decoded_ok, analyzed_sec, probe, was_cancelled)) => {
+                                    AudioAsrBranchOutput {
+                                        audio_ms: Some(elapsed_ms),
+                                        queue_wait_ms: Some(queue_wait_ms),
+                                        sense_voice_result: if was_cancelled { None } else { sv },
+                                        events_result: if was_cancelled { Vec::new() } else { ev },
+                                        model_ready,
+                                        decoded_ok: if was_cancelled { false } else { decoded_ok },
+                                        analyzed_duration_sec: if was_cancelled { None } else { analyzed_sec },
+                                        fallback_probe: probe,
+                                        cancelled: was_cancelled,
+                                        disabled_by_zero_duration: false,
+                                    }
+                                }
+                                Err(_) => AudioAsrBranchOutput {
+                                    audio_ms: Some(elapsed_ms),
+                                    queue_wait_ms: Some(queue_wait_ms),
+                                    cancelled: asr_cancel.is_cancelled(),
+                                    ..Default::default()
+                                },
+                            }
+                        }
+                    }
+                }
+            };
+
+            let (vis_out, asr_out, visual_asr_wall_ms) = if parallel_enabled {
+                let prejoin_asr_dur = omni_pro::perceive::resolve_prejoin_video_asr_duration_sec(
+                    requested_asr_duration,
+                    req.video_max_analyze_sec,
+                );
+                let (v_out, a_out, wall_ms) = run_video_visual_and_asr_parallel(
+                    run_visual_branch(true),
+                    run_audio_branch(prejoin_asr_dur, false),
+                    asr_cancel.clone(),
+                )
+                .await;
+                (v_out, a_out, Some(wall_ms))
+            } else {
+                let v_out = if enable_visual_branch {
+                    run_visual_branch(false).await
+                } else {
+                    VideoVisualBranchOutput::default()
+                };
+                let a_out = if should_transcribe && v_out.vision_err.is_none() && !cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    let duration_seconds = if is_audio && !is_video {
+                        requested_asr_duration.min(omni_pro::perceive::max_audio_analysis_duration_sec() as u32)
+                    } else {
+                        match v_out.video_timings.audio_analysis_duration_sec.or(v_out.video_timings.analysis_duration_sec) {
+                            Some(limit) if limit.is_finite() && limit > 0.0 => {
+                                requested_asr_duration.min(limit.round().max(1.0) as u32)
+                            }
+                            _ => omni_pro::perceive::resolve_prejoin_video_asr_duration_sec(
+                                requested_asr_duration,
+                                req.video_max_analyze_sec,
+                            ),
+                        }
+                    };
+                    let need_probe_in_audio = !is_video && ext_audio_total_dur.is_none();
+                    run_audio_branch(duration_seconds, need_probe_in_audio).await
+                } else {
+                    AudioAsrBranchOutput::default()
+                };
+                (v_out, a_out, None)
+            };
+
+            let visual_branch_ms = vis_out.branch_wall_ms;
+            let visual_queue_wait_ms = vis_out.queue_wait_ms;
+            let audio_queue_wait_ms = asr_out.queue_wait_ms;
+            let audio_ms = asr_out.audio_ms;
+            let parallel_saved_ms = if parallel_enabled
+                && vis_out.vision_err.is_none()
+                && !asr_out.cancelled
+            {
+                match (visual_branch_ms, audio_ms, visual_asr_wall_ms) {
+                    (Some(vb), Some(am), Some(wall)) => Some(vb.saturating_add(am).saturating_sub(wall)),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+
+            // Post-Join 顺序 1：若视觉分支失败或请求已被客户端取消，立即跳过一切回退探测与元数据写入
+            if vis_out.vision_err.is_some() || cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                let empty_cov = AudioProbeCoverage {
+                    has_audio_stream: None,
+                    total_duration_sec: None,
+                    analyzed_duration_sec: None,
+                    asr_enabled: should_transcribe,
+                    asr_model_ready: asr_out.model_ready,
+                    audio_decoded_ok: false,
+                };
+                return (
+                    extract_ms,
+                    ext_res,
+                    vis_out.v,
+                    vis_out.vision_err,
+                    audio_ms,
+                    vis_out.video_chunks,
+                    vis_out.video_timings,
+                    vis_out.video_cover_webp_base64,
+                    vis_out.video_rep_ocr,
+                    vis_out.video_ocr_ms,
+                    empty_cov,
+                    visual_branch_ms,
+                    visual_asr_wall_ms,
+                    parallel_saved_ms,
+                    visual_queue_wait_ms,
+                    audio_queue_wait_ms,
+                );
+            }
+
+            // Post-Join 顺序 2：skip_content_extraction 复用 pre_extracted_asr
             if skip_content_extraction && is_audio_or_video {
                 if let Some(reused_asr) = req
                     .pre_extracted_asr
@@ -3860,16 +4163,18 @@ async fn perceive_file_handler(
                 }
             }
 
+            // Post-Join 顺序 3：确定性合并 AudioProbeCoverage（视频最多补探 1 次；ASR 超时且剩余预算 < 1.5s 时跳过）
             let mut audio_cov = AudioProbeCoverage {
-                has_audio_stream: if is_audio {
+                has_audio_stream: if is_audio && !is_video {
                     Some(true)
                 } else if is_video {
-                    video_timings.has_audio_stream
+                    vis_out.video_timings.has_audio_stream
                 } else {
                     None
                 },
                 total_duration_sec: if is_video {
-                    video_timings
+                    vis_out
+                        .video_timings
                         .probed_total_duration_sec
                         .or_else(|| {
                             ext_res
@@ -3880,83 +4185,64 @@ async fn perceive_file_handler(
                         })
                         .map(|d| d as f32)
                 } else if is_audio {
-                    ext_res
-                        .metadata
-                        .get("audio")
-                        .and_then(|am| am.get("duration_seconds"))
-                        .and_then(|d| d.as_f64())
-                        .map(|d| d as f32)
+                    ext_audio_total_dur.map(|d| d as f32)
                 } else {
                     None
                 },
-                analyzed_duration_sec: None,
-                asr_enabled: should_transcribe,
-                asr_model_ready: false,
-                audio_decoded_ok: false,
+                analyzed_duration_sec: if asr_out.cancelled {
+                    None
+                } else {
+                    asr_out.analyzed_duration_sec
+                },
+                asr_enabled: should_transcribe && !asr_out.disabled_by_zero_duration,
+                asr_model_ready: asr_out.model_ready,
+                audio_decoded_ok: if asr_out.cancelled {
+                    false
+                } else {
+                    asr_out.decoded_ok
+                },
             };
 
-            if should_transcribe {
-                let t_audio = std::time::Instant::now();
-                // 纯音频按请求 `audio_analysis_duration` 截断（上限为预算求解给出的 425s），
-                // 彻底废除"纯音频无视请求写死吃满 425s"的历史缺陷。
-                let duration_seconds = if is_audio {
-                    requested_asr_duration.min(omni_pro::perceive::max_audio_analysis_duration_sec() as u32)
-                } else {
-                    // D2 联动（2026-10-24 裁决）：视频侧已按 90s 向量预算截断时，ASR 必须收敛到同一上限。
-                    // 否则视频截在 3531s、ASR 却跑完整 2h（7200 × 0.112 = 806s），85s 可用预算被直接打穿。
-                    match video_timings.audio_analysis_duration_sec.or(video_timings.analysis_duration_sec) {
-                        Some(limit) if limit.is_finite() && limit > 0.0 => {
-                            requested_asr_duration.min(limit.round().max(1.0) as u32)
-                        }
-                        _ => requested_asr_duration,
-                    }
-                };
-                // 双保险：预算求解恒不为 0，为 0 时直接跳过，杜绝空跑 `ffmpeg -t 0`。
-                if duration_seconds == 0 {
-                    audio_ms = Some(0);
-                    audio_cov.asr_enabled = false;
-                } else {
-                let file_path_for_audio = file_path.clone();
-                let sherpa_engine = state.sherpa.clone();
-                let need_probe_audio_meta = audio_cov.has_audio_stream.is_none() || audio_cov.total_duration_sec.is_none();
+            if let Some(probe) = asr_out.fallback_probe {
+                if audio_cov.has_audio_stream.is_none() {
+                    audio_cov.has_audio_stream = probe.has_audio_stream;
+                }
+                if audio_cov.total_duration_sec.is_none() {
+                    audio_cov.total_duration_sec = probe.duration_sec.map(|d| d as f32);
+                }
+            }
 
-                // spawn_blocking: 纯内存管道解码 + 纯内存 GTCRN 降噪 + VAD + SenseVoice ASR (带语言/情感解析) + CED-mini 打标
-                let (sense_voice_result, events_result, model_ready, decoded_ok, decoded_sec, fallback_probe) = tokio::task::spawn_blocking(move || {
-                    let path = std::path::Path::new(&file_path_for_audio);
-                    let probe = if need_probe_audio_meta {
+            if is_video && (audio_cov.has_audio_stream.is_none() || audio_cov.total_duration_sec.is_none()) {
+                let skip_probe_for_tight_budget = asr_out.cancelled
+                    && req
+                        .perceive_timeout_sec
+                        .map(|t| {
+                            let rem = t - t_start.elapsed().as_secs_f64();
+                            !rem.is_finite() || rem < 1.5
+                        })
+                        .unwrap_or(false);
+                if !skip_probe_for_tight_budget {
+                    let fp_probe = file_path.clone();
+                    if let Ok(Some(probe)) = tokio::task::spawn_blocking(move || {
                         omni_core::resolve_ffmpeg_with_layout(omni_core::global_resource_layout().as_ref())
-                            .map(|ff| omni_pro::perceive::probe_media_info(&ff, path))
-                    } else {
-                        None
-                    };
-                    let model_ready = sherpa_engine.ensure_recognizer();
-                    if let Some(samples) = decode_audio_to_16k_mono(path, Some(duration_seconds)) {
-                        let analyzed_sec = samples.len() as f32 / 16000.0;
-                        let (sv, ev) = sherpa_engine.process_audio_pipeline_full(&samples, 16000);
-                        (sv, ev, model_ready, true, Some(analyzed_sec), probe)
-                    } else {
-                        (None, Vec::new(), model_ready, false, None, probe)
-                    }
-                })
-                .await
-                .unwrap_or((None, Vec::new(), false, false, None, None));
-
-                if let Some(probe) = fallback_probe {
-                    if audio_cov.has_audio_stream.is_none() {
-                        audio_cov.has_audio_stream = probe.has_audio_stream;
-                    }
-                    if audio_cov.total_duration_sec.is_none() {
-                        audio_cov.total_duration_sec = probe.duration_sec.map(|d| d as f32);
+                            .map(|ff| omni_pro::perceive::probe_media_info(&ff, std::path::Path::new(&fp_probe)))
+                    })
+                    .await
+                    {
+                        if audio_cov.has_audio_stream.is_none() {
+                            audio_cov.has_audio_stream = probe.has_audio_stream;
+                        }
+                        if audio_cov.total_duration_sec.is_none() {
+                            audio_cov.total_duration_sec = probe.duration_sec.map(|d| d as f32);
+                        }
                     }
                 }
-                audio_cov.asr_model_ready = model_ready;
-                audio_cov.audio_decoded_ok = decoded_ok;
-                audio_cov.analyzed_duration_sec = decoded_sec;
+            }
 
-                audio_ms = Some(t_audio.elapsed().as_millis() as u64);
-
+            // Post-Join 顺序 4：仅在 ASR 未取消且有效执行时写入 ext_res.metadata
+            if should_transcribe && !asr_out.disabled_by_zero_duration && !asr_out.cancelled {
                 if let serde_json::Value::Object(ref mut map) = ext_res.metadata {
-                    if let Some(sv) = sense_voice_result {
+                    if let Some(sv) = asr_out.sense_voice_result {
                         if omni_core::is_meaningful_asr_text(&sv.text) {
                             tracing::debug!(
                                 "[OmniServer] 音频转录完成: file={}, len={}, lang={:?}, emotion={:?}, audio_ms={:?}",
@@ -3982,44 +4268,72 @@ async fn perceive_file_handler(
                         tracing::debug!("[OmniServer] 音频转录无语音内容或模型未就绪: file={}", file_path);
                     }
 
-                    if !events_result.is_empty() {
+                    if !asr_out.events_result.is_empty() {
                         tracing::debug!(
                             "[OmniServer] 声学事件打标完成: file={}, events={:?}",
-                            file_path, events_result
+                            file_path, asr_out.events_result
                         );
-                        let events_json: Vec<serde_json::Value> = events_result
+                        let events_json: Vec<serde_json::Value> = asr_out
+                            .events_result
                             .into_iter()
                             .map(serde_json::Value::String)
                             .collect();
                         map.insert("audio_events".to_string(), serde_json::Value::Array(events_json));
                     }
                 }
-                } // duration_seconds != 0：真实解码与转录分支
-            } else if is_video && audio_cov.has_audio_stream.is_none() {
-                // 当视频跳过视觉抽帧且跳过 ASR 时，仍探测一次容器是否存在音频轨（区分无声录屏与未跑 ASR 的有声视频）
-                let fp_probe = file_path.clone();
-                if let Ok(Some(probe)) = tokio::task::spawn_blocking(move || {
-                    omni_core::resolve_ffmpeg_with_layout(omni_core::global_resource_layout().as_ref())
-                        .map(|ff| omni_pro::perceive::probe_media_info(&ff, std::path::Path::new(&fp_probe)))
-                })
-                .await
-                {
-                    audio_cov.has_audio_stream = probe.has_audio_stream;
-                    if audio_cov.total_duration_sec.is_none() {
-                        audio_cov.total_duration_sec = probe.duration_sec.map(|d| d as f32);
-                    }
-                }
             }
 
-            (extract_ms, ext_res, v, vision_err, audio_ms, video_chunks, video_timings, video_cover_webp_base64, video_rep_ocr, video_ocr_ms, audio_cov)
+            (
+                extract_ms,
+                ext_res,
+                vis_out.v,
+                vis_out.vision_err,
+                audio_ms,
+                vis_out.video_chunks,
+                vis_out.video_timings,
+                vis_out.video_cover_webp_base64,
+                vis_out.video_rep_ocr,
+                vis_out.video_ocr_ms,
+                audio_cov,
+                visual_branch_ms,
+                visual_asr_wall_ms,
+                parallel_saved_ms,
+                visual_queue_wait_ms,
+                audio_queue_wait_ms,
+            )
         };
-        let (ads_res, (extract_ms, ext_res, v, vision_err, audio_ms, video_chunks, video_timings, video_cover_webp_base64, video_rep_ocr, video_ocr_ms, audio_cov)) = tokio::join!(f_ads, f_non_img);
+        let (
+            ads_res,
+            (
+                extract_ms,
+                ext_res,
+                v,
+                vision_err,
+                audio_ms,
+                video_chunks,
+                video_timings,
+                video_cover_webp_base64,
+                video_rep_ocr,
+                video_ocr_ms,
+                audio_cov,
+                visual_branch_ms,
+                visual_asr_wall_ms,
+                parallel_saved_ms,
+                visual_queue_wait_ms,
+                audio_queue_wait_ms,
+            ),
+        ) = tokio::join!(f_ads, f_non_img);
         if let Some(err) = vision_err {
             return Err(pipeline_error_response(err));
         }
 
         benchmark.extract_ms = Some(extract_ms);
         benchmark.audio_ms = audio_ms;
+        benchmark.record_opt("visual_branch_ms", visual_branch_ms);
+        benchmark.record_opt("visual_asr_wall_ms", visual_asr_wall_ms);
+        benchmark.record_opt("parallel_saved_ms", parallel_saved_ms);
+        benchmark.record_opt("visual_queue_wait_ms", visual_queue_wait_ms);
+        benchmark.record_opt("audio_queue_wait_ms", audio_queue_wait_ms);
         if is_video {
             benchmark.record("ffmpeg_ms", video_timings.ffmpeg_ms);
             benchmark.record("decode_resize_ms", video_timings.decode_ms);
@@ -10013,6 +10327,205 @@ Page Fault 异常处理
         valid.vector = vec![f32::INFINITY, 1.0];
         assert!(is_skippable_video_chunk_vector(&valid));
     }
+
+    #[tokio::test]
+    async fn test_run_video_visual_and_asr_parallel_wall_time_and_overlap() {
+        let asr_cancel = AsrCancelHandle::new();
+        let (vis_out, asr_out, wall_ms) = run_video_visual_and_asr_parallel(
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                VideoVisualBranchOutput {
+                    branch_wall_ms: Some(200),
+                    ..Default::default()
+                }
+            },
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                AudioAsrBranchOutput {
+                    audio_ms: Some(200),
+                    decoded_ok: true,
+                    analyzed_duration_sec: Some(12.0),
+                    ..Default::default()
+                }
+            },
+            asr_cancel,
+        )
+        .await;
+
+        assert!(vis_out.vision_err.is_none());
+        assert!(asr_out.decoded_ok);
+        assert!(!asr_out.cancelled);
+        assert!(
+            wall_ms < 350,
+            "视觉与 ASR 并行 wall_ms={wall_ms} 应显著小于 400ms 串行之和"
+        );
+        let saved = 200u64.saturating_add(200).saturating_sub(wall_ms);
+        assert!(saved >= 50, "parallel_saved_ms={saved} 应 >= 50ms");
+    }
+
+    #[tokio::test]
+    async fn test_visual_error_cascades_cancel_to_asr_branch_fast() {
+        let asr_cancel = AsrCancelHandle::new();
+        let asr_cancel_for_audio = asr_cancel.clone();
+        let (vis_out, asr_out, wall_ms) = run_video_visual_and_asr_parallel(
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                VideoVisualBranchOutput {
+                    vision_err: Some(omni_pro::PipelineError::InferenceFailed("mock visual failure".to_string())),
+                    ..Default::default()
+                }
+            },
+            async move {
+                tokio::select! {
+                    biased;
+                    _ = asr_cancel_for_audio.cancelled_async() => AudioAsrBranchOutput {
+                        cancelled: true,
+                        ..Default::default()
+                    },
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => AudioAsrBranchOutput {
+                        decoded_ok: true,
+                        ..Default::default()
+                    },
+                }
+            },
+            asr_cancel,
+        )
+        .await;
+
+        assert!(vis_out.vision_err.is_some());
+        assert!(asr_out.cancelled);
+        assert!(!asr_out.decoded_ok);
+        assert!(asr_out.analyzed_duration_sec.is_none());
+        assert!(
+            wall_ms < 300,
+            "视觉失败级联取消 ASR 应在 300ms 内收尾，实测 wall_ms={wall_ms}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_asr_deadline_and_owned_semaphore_permit_isolation() {
+        // 1. 剩余预算不足（含 3s 尾款）立即判定 <= 0
+        let tight = resolve_asr_deadline_remaining_sec(Some(10.0), 8.0).unwrap();
+        assert!(tight <= 0.0);
+        let ample = resolve_asr_deadline_remaining_sec(Some(60.0), 10.0).unwrap();
+        assert!((ample - 47.0).abs() < 1e-6);
+        assert!(resolve_asr_deadline_remaining_sec(None, 10.0).is_none());
+
+        // 2. OwnedSemaphorePermit 移入 spawn_blocking 后，即使外层 select! 提前超时返回，
+        //    permit 也不得提前释放，必须待后台线程自然退出后才归还（防双跑 + 零泄漏）。
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = std::sync::Arc::clone(&sem).acquire_owned().await.unwrap();
+        let mut handle = tokio::task::spawn_blocking(move || {
+            let _held = permit;
+            std::thread::sleep(std::time::Duration::from_millis(120));
+        });
+        let timed_out = tokio::select! {
+            biased;
+            _ = tokio::time::sleep(std::time::Duration::from_millis(30)) => true,
+            _ = &mut handle => false,
+        };
+        assert!(timed_out, "外层 select 应先在 30ms 超时退出");
+        assert!(
+            sem.try_acquire().is_err(),
+            "后台 blocking 任务未退出前，OwnedSemaphorePermit 不得提前释放"
+        );
+        handle.await.unwrap();
+        assert!(
+            sem.try_acquire().is_ok(),
+            "后台 blocking 任务退出后，OwnedSemaphorePermit 必须干净归还"
+        );
+    }
+}
+
+/// 零新增外部依赖的 ASR 协作式取消句柄：同时提供异步 `watch` 唤醒与同步 `AtomicBool` 轮询。
+#[derive(Clone)]
+struct AsrCancelHandle {
+    tx: std::sync::Arc<tokio::sync::watch::Sender<bool>>,
+    flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl AsrCancelHandle {
+    fn new() -> Self {
+        let (tx, _rx) = tokio::sync::watch::channel(false);
+        Self {
+            tx: std::sync::Arc::new(tx),
+            flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    fn cancel(&self) {
+        self.flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = self.tx.send(true);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.flag.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        std::sync::Arc::clone(&self.flag)
+    }
+
+    async fn cancelled_async(&self) {
+        let mut rx = self.tx.subscribe();
+        let _ = rx.wait_for(|&v| v).await;
+    }
+}
+
+#[derive(Default)]
+struct VideoVisualBranchOutput {
+    v: VisionComputed,
+    vision_err: Option<omni_pro::PipelineError>,
+    video_chunks: Vec<omni_core::OmniVideoChunk>,
+    video_timings: omni_pro::perceive::VideoProcessTimings,
+    video_cover_webp_base64: Option<String>,
+    video_rep_ocr: Option<String>,
+    video_ocr_ms: Option<u64>,
+    queue_wait_ms: Option<u64>,
+    branch_wall_ms: Option<u64>,
+}
+
+#[derive(Default)]
+struct AudioAsrBranchOutput {
+    audio_ms: Option<u64>,
+    queue_wait_ms: Option<u64>,
+    sense_voice_result: Option<omni_pro::audio::SenseVoiceResult>,
+    events_result: Vec<String>,
+    model_ready: bool,
+    decoded_ok: bool,
+    analyzed_duration_sec: Option<f32>,
+    fallback_probe: Option<omni_pro::perceive::MediaProbeInfo>,
+    cancelled: bool,
+    disabled_by_zero_duration: bool,
+}
+
+/// 计算 ASR 分支可用的剩余超时预算（预留 3.0s 给响应收尾与元数据落盘）。
+fn resolve_asr_deadline_remaining_sec(perceive_timeout_sec: Option<f64>, elapsed_sec: f64) -> Option<f64> {
+    const ASR_TAIL_RESERVE_SEC: f64 = 3.0;
+    perceive_timeout_sec.map(|t| t - elapsed_sec - ASR_TAIL_RESERVE_SEC)
+}
+
+/// 并行驱动视频视觉分支与伴音 ASR 分支：
+/// 视觉分支若以 `vision_err.is_some()` 结束，立即触发 `asr_cancel.cancel()` 级联中止 ASR。
+async fn run_video_visual_and_asr_parallel<FV, FA>(
+    visual_fut: FV,
+    audio_fut: FA,
+    asr_cancel: AsrCancelHandle,
+) -> (VideoVisualBranchOutput, AudioAsrBranchOutput, u64)
+where
+    FV: std::future::Future<Output = VideoVisualBranchOutput>,
+    FA: std::future::Future<Output = AudioAsrBranchOutput>,
+{
+    let t_wall = std::time::Instant::now();
+    let visual_guarded = async move {
+        let out = visual_fut.await;
+        if out.vision_err.is_some() {
+            asr_cancel.cancel();
+        }
+        out
+    };
+    let (vis_out, asr_out) = tokio::join!(visual_guarded, audio_fut);
+    (vis_out, asr_out, t_wall.elapsed().as_millis() as u64)
 }
 
 /// 判断视频切片向量是否应跳过 zvec 持久化：

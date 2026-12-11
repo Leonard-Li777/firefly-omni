@@ -1088,14 +1088,25 @@ impl OmniOrtRuntime {
         )
     }
 
-    /// ASR (sherpa-onnx) 线程配额：沿用历史 `available_parallelism().min(4)` 上限
-    ///
-    /// 与 ORT 视觉/文本塔的 8 线程配额刻意分离：ASR 与视觉塔可能在同一视频任务内交替运行，
-    /// 两路各占 8 线程会造成线程超额争抢，故 ASR 侧维持原有 4 线程上限。
+    /// 按宿主机逻辑核数穷举计算 ASR (sherpa-onnx) 线程配额（Spec §2.3 / §3.2）：
+    /// - 0..=1 核 → 1（防止单核超配）
+    /// - 2..=6 核 → 2（低核笔记本为视觉前处理与 FFmpeg 留出空闲核）
+    /// - 7 核 → 3（消除 6~8 核空洞）
+    /// - >= 8 核 → 4（维持 4 线程性能上限）
+    pub fn asr_threads_for_cores(cores: usize) -> usize {
+        match cores {
+            0..=1 => 1,
+            2..=6 => 2,
+            7 => 3,
+            _ => 4,
+        }
+    }
+
+    /// ASR (sherpa-onnx) 线程配额：基于宿主机逻辑核数收敛，并行视觉+ASR 时防止低核 CPU 争抢劣化
     pub fn recommended_asr_threads() -> usize {
         std::thread::available_parallelism()
-            .map(|n| n.get().min(4))
-            .unwrap_or(4)
+            .map(|n| Self::asr_threads_for_cores(n.get()))
+            .unwrap_or(2)
     }
 
     /// TTS (MOSS-TTS 自回归小算子与 Codec) 线程配额：锁定 4 线程
@@ -2522,7 +2533,14 @@ mod tests {
         // 下限 2：单核/双核机器不退化到串行
         assert_eq!(OmniOrtRuntime::intra_threads_for_cores(2), 2);
         assert_eq!(OmniOrtRuntime::intra_threads_for_cores(1), 2);
-        // ASR 侧维持历史 4 线程上限，不被 ORT 解绑波及
+        // ASR 侧全核数穷举收敛（1/2..6/7/8+）且维持 4 线程上限
+        assert_eq!(OmniOrtRuntime::asr_threads_for_cores(0), 1);
+        assert_eq!(OmniOrtRuntime::asr_threads_for_cores(1), 1);
+        assert_eq!(OmniOrtRuntime::asr_threads_for_cores(2), 2);
+        assert_eq!(OmniOrtRuntime::asr_threads_for_cores(6), 2);
+        assert_eq!(OmniOrtRuntime::asr_threads_for_cores(7), 3);
+        assert_eq!(OmniOrtRuntime::asr_threads_for_cores(8), 4);
+        assert_eq!(OmniOrtRuntime::asr_threads_for_cores(12), 4);
         assert!(OmniOrtRuntime::recommended_asr_threads() <= 4);
     }
 
