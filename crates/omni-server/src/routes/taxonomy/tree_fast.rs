@@ -392,6 +392,18 @@ pub fn query_taxonomy_tree_fast(
                 }
             }
         }
+        // 折叠副码归一后可能产生的相邻重复段，防止历史路径自嵌套（如 色情 -> 色情）
+        let mut dedup_idx = 1;
+        while dedup_idx < code_segs.len() {
+            if code_segs[dedup_idx] == code_segs[dedup_idx - 1] {
+                code_segs.remove(dedup_idx);
+                if dedup_idx < name_segs.len() {
+                    name_segs.remove(dedup_idx);
+                }
+            } else {
+                dedup_idx += 1;
+            }
+        }
 
         // 作者受控码统一展示名为正统受控名
         for (i, seg) in code_segs.iter_mut().enumerate() {
