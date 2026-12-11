@@ -44,11 +44,23 @@ pub struct VisualMountVocabMeta {
     pub version: String,
     pub schema_version: u32,
     pub bake_revision: u32,
+    /// 视觉词表滑窗硬下界（Spec v1.9 §3.4；旧版 active-mounts-*.json 缺失时回退 `bake_revision`）
+    #[serde(default)]
+    pub min_bake_revision: Option<u32>,
     pub encoder_digest_prefix: String,
     pub matrix_sha256: String,
     pub meta_sha256: String,
     pub entry_count: usize,
     pub embed_dim: usize,
+}
+
+impl VisualMountVocabMeta {
+    /// 仅在期望基线侧计算有效滑窗下界：`min_bake_revision.unwrap_or(bake_revision)`，
+    /// 保证旧版清单 100% 向后反序列化兼容且绝不发生自比恒真绕过。
+    #[inline]
+    pub fn effective_min_bake_revision(&self) -> u32 {
+        self.min_bake_revision.unwrap_or(self.bake_revision)
+    }
 }
 
 /// 单个共享资源的激活挂载项（由主进程按 SSOT `BUILTIN_PLUGIN_CATALOG_META` 与激活状态生成）
@@ -207,7 +219,21 @@ pub fn builtin_legacy_env_var(resource_id: &str) -> Option<&'static str> {
     }
 }
 
-fn canonicalize_existing_dir(p: &Path) -> Result<PathBuf, String> {
+/// 内建资源 ID 到默认加密槽位 (`slot`) 映射（用于零解密 Header 校验）
+pub fn builtin_expected_slot(resource_id: &str) -> Option<&'static str> {
+    match resource_id {
+        "bekko-a8m" | "chinese-clip" | "mobile-clip" | "embeddinggemma-2-onnx" => {
+            Some("base_embedding")
+        }
+        "pocket-cpu-int8-onnx" => Some("ai_engine_cpu"),
+        "nsfw-mobilenetv2" | "nsfw-l3" => Some("perception_nsfw"),
+        "moss-tts" | "m5-tts" => Some("voice_tts"),
+        "sensevoice-onnx" => Some("voice_asr"),
+        _ => None,
+    }
+}
+
+pub fn canonicalize_existing_dir(p: &Path) -> Result<PathBuf, String> {
     let meta = fs::metadata(p).map_err(|e| format!("目录不可访问 ({}): {}", p.display(), e))?;
     if !meta.is_dir() {
         return Err(format!("路径不是目录: {}", p.display()));
@@ -215,7 +241,7 @@ fn canonicalize_existing_dir(p: &Path) -> Result<PathBuf, String> {
     fs::canonicalize(p).map_err(|e| format!("canonicalize 失败 ({}): {}", p.display(), e))
 }
 
-fn is_safe_relative_path(rel: &str) -> bool {
+pub fn is_safe_relative_path(rel: &str) -> bool {
     if rel.trim().is_empty() {
         return false;
     }
@@ -228,40 +254,22 @@ fn is_safe_relative_path(rel: &str) -> bool {
         .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
 }
 
-fn validate_single_mount(
+/// 可复用的单目录物理文件组与 `current.json` 穿透容器体积门禁（供运行时挂载与 `--preflight-batch` 共用）
+pub fn validate_physical_dir_files(
     resource_id: &str,
-    entry: &ActiveMountEntry,
-    canon_shared_dir: &Path,
-) -> Result<ValidatedMount, String> {
-    if entry.resource_id != resource_id {
-        return Err(format!(
-            "resourceId 键名不一致: key={}, entry={}",
-            resource_id, entry.resource_id
-        ));
-    }
-
-    let raw_dir = PathBuf::from(&entry.dir);
-    let canon_dir = canonicalize_existing_dir(&raw_dir)?;
-
-    if !canon_dir.starts_with(canon_shared_dir) || canon_dir == canon_shared_dir {
-        return Err(format!(
-            "越界挂载路径被拒绝: dir={} 未落于 sharedDir={} 之下",
-            canon_dir.display(),
-            canon_shared_dir.display()
-        ));
-    }
-
-    let effective_min_bytes = entry
-        .min_primary_file_bytes
-        .max(builtin_hard_floor_bytes(resource_id));
+    canon_dir: &Path,
+    required_file_groups: &[Vec<String>],
+    min_primary_file_bytes: u64,
+) -> Result<(PathBuf, u64), String> {
+    let effective_min_bytes = min_primary_file_bytes.max(builtin_hard_floor_bytes(resource_id));
 
     let mut matched_primary: Option<(PathBuf, u64)> = None;
     let mut group_errors = Vec::new();
 
-    if entry.required_file_groups.is_empty() {
+    if required_file_groups.is_empty() {
         group_errors.push("requiredFileGroups 为空".to_string());
     } else {
-        for group in &entry.required_file_groups {
+        for group in required_file_groups {
             if group.is_empty() {
                 continue;
             }
@@ -282,7 +290,7 @@ fn validate_single_mount(
                         break;
                     }
                 };
-                if !canon_file.starts_with(&canon_dir) {
+                if !canon_file.starts_with(canon_dir) {
                     group_errors.push(format!("符号链接越界逃逸: {}", rel));
                     ok = false;
                     break;
@@ -309,7 +317,9 @@ fn validate_single_mount(
                             let mut resolved_containers = Vec::new();
                             if let Some(act) = val.get("activeFile").and_then(|v| v.as_str()) {
                                 resolved_containers.push(act.to_string());
-                            } else if let Some(map) = val.get("activeFiles").and_then(|v| v.as_object()) {
+                            } else if let Some(map) =
+                                val.get("activeFiles").and_then(|v| v.as_object())
+                            {
                                 for v in map.values() {
                                     if let Some(s) = v.as_str() {
                                         resolved_containers.push(s.to_string());
@@ -319,9 +329,14 @@ fn validate_single_mount(
                             for c_rel in &resolved_containers {
                                 if is_safe_relative_path(c_rel) {
                                     let c_path = canon_dir.join(c_rel);
-                                    if let Ok(c_meta) = fs::metadata(&c_path) {
-                                        if c_meta.is_file() {
-                                            container_bytes = container_bytes.saturating_add(c_meta.len());
+                                    if let Ok(canon_c) = fs::canonicalize(&c_path) {
+                                        if canon_c.starts_with(canon_dir) {
+                                            if let Ok(c_meta) = fs::metadata(&canon_c) {
+                                                if c_meta.is_file() {
+                                                    container_bytes =
+                                                        container_bytes.saturating_add(c_meta.len());
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -355,19 +370,49 @@ fn validate_single_mount(
         }
     }
 
-    let (primary_file, primary_bytes) = match matched_primary {
-        Some((p, b)) => (Some(p), b),
-        None => {
-            return Err(format!(
-                "物理文件断言失败: {}",
-                group_errors
-                    .into_iter()
-                    .take(3)
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            ));
-        }
-    };
+    match matched_primary {
+        Some((p, b)) => Ok((p, b)),
+        None => Err(format!(
+            "物理文件断言失败: {}",
+            group_errors
+                .into_iter()
+                .take(3)
+                .collect::<Vec<_>>()
+                .join("; ")
+        )),
+    }
+}
+
+fn validate_single_mount(
+    resource_id: &str,
+    entry: &ActiveMountEntry,
+    canon_shared_dir: &Path,
+) -> Result<ValidatedMount, String> {
+    if entry.resource_id != resource_id {
+        return Err(format!(
+            "resourceId 键名不一致: key={}, entry={}",
+            resource_id, entry.resource_id
+        ));
+    }
+
+    let raw_dir = PathBuf::from(&entry.dir);
+    let canon_dir = canonicalize_existing_dir(&raw_dir)?;
+
+    if !canon_dir.starts_with(canon_shared_dir) || canon_dir == canon_shared_dir {
+        return Err(format!(
+            "越界挂载路径被拒绝: dir={} 未落于 sharedDir={} 之下",
+            canon_dir.display(),
+            canon_shared_dir.display()
+        ));
+    }
+
+    let (primary_file, primary_bytes) = validate_physical_dir_files(
+        resource_id,
+        &canon_dir,
+        &entry.required_file_groups,
+        entry.min_primary_file_bytes,
+    )?;
+    let primary_file = Some(primary_file);
 
     // 检查 envValue（若提供）：如果是文件路径（例如 nsfw-mobilenetv2），确认其 canonicalize 后仍在 canon_dir 之下
     let env_value_path = if entry.env_value.trim().is_empty() {
@@ -1169,5 +1214,44 @@ mod tests {
         assert!(state_tampered.status.rejected_mounts[0].reason.contains("50000000"));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn visual_mount_vocab_meta_missing_min_bake_revision_falls_back_to_bake_revision() {
+        // AC-9: 旧版缺失 minBakeRevision 的 active-mounts-*.json 必须向后兼容反序列化并回退 bake_revision
+        let old_json = r#"{
+            "matrixFileName": "vocab_v.f16",
+            "metaFileName": "vocab_v.meta.json",
+            "version": "20261201-v2",
+            "schemaVersion": 2,
+            "bakeRevision": 4,
+            "encoderDigestPrefix": "eb8b109d72539d85",
+            "matrixSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "metaSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "entryCount": 4333,
+            "embedDim": 512
+        }"#;
+        let parsed: VisualMountVocabMeta =
+            serde_json::from_str(old_json).expect("旧版缺少 minBakeRevision 必须反序列化成功");
+        assert_eq!(parsed.min_bake_revision, None);
+        assert_eq!(parsed.effective_min_bake_revision(), 4);
+
+        let new_json = r#"{
+            "matrixFileName": "vocab_v.f16",
+            "metaFileName": "vocab_v.meta.json",
+            "version": "20261210-v2",
+            "schemaVersion": 2,
+            "bakeRevision": 4,
+            "minBakeRevision": 2,
+            "encoderDigestPrefix": "eb8b109d72539d85",
+            "matrixSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "metaSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "entryCount": 4333,
+            "embedDim": 512
+        }"#;
+        let parsed_new: VisualMountVocabMeta =
+            serde_json::from_str(new_json).expect("新版含 minBakeRevision 必须反序列化成功");
+        assert_eq!(parsed_new.min_bake_revision, Some(2));
+        assert_eq!(parsed_new.effective_min_bake_revision(), 2);
     }
 }

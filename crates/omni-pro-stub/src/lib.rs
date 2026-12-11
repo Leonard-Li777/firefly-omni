@@ -787,6 +787,8 @@ pub mod vision {
         pub encoder_id: u8,
         pub status: String,
         #[serde(skip_serializing_if = "Option::is_none")]
+        pub vocab_status: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         pub code: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         pub error: Option<String>,
@@ -807,6 +809,8 @@ pub mod vision {
     #[serde(rename_all = "camelCase")]
     pub struct VisualVocabEngineStatus {
         pub active_status: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub active_vocab_status: Option<String>,
         pub active_encoder_id: u8,
         pub by_encoder: std::collections::HashMap<String, VisualTaggerEncoderSlotHealth>,
     }
@@ -825,6 +829,7 @@ pub mod vision {
         VisualTaggerEncoderSlotHealth {
             encoder_id,
             status: "not_provisioned".to_string(),
+            vocab_status: None,
             code: Some("COMMUNITY_EDITION".to_string()),
             error: Some("Community Edition".to_string()),
         }
@@ -867,6 +872,7 @@ pub mod vision {
         (
             VisualVocabEngineStatus {
                 active_status: "not_provisioned".to_string(),
+                active_vocab_status: None,
                 active_encoder_id,
                 by_encoder: h.by_encoder,
             },

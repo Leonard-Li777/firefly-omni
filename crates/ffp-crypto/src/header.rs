@@ -197,14 +197,23 @@ pub fn build_v2_header_bytes(
 
 /// 解析 v2 冻结小端二进制 Header 并在解密前执行全部严格前置边界门禁
 pub fn parse_v2_header<'a>(bytes: &'a [u8]) -> Result<FfpcV2Header<'a>, FfpError> {
+    parse_v2_header_with_file_size(bytes, bytes.len() as u64)
+}
+
+/// 仅凭头部前缀切片（最多 `MAX_V2_HEADER_LEN = 178B`）与磁盘文件总字节数执行零解密 v2 Header 校验。
+/// 供 `--preflight-batch` 在不读取 GB 级密文且不派生密钥的前提下严格执行长度等式与边界断言。
+pub fn parse_v2_header_with_file_size<'a>(
+    bytes: &'a [u8],
+    file_size: u64,
+) -> Result<FfpcV2Header<'a>, FfpError> {
     // 1. [N-01] 细粒度长度与 Magic 精确分类断言 (诊断友好型)
-    if bytes.len() < 4 {
+    if bytes.len() < 4 || file_size < 4 {
         return Err(FfpError::TruncatedHeader);
     }
     if bytes[0..4] != MAGIC_FFPC {
         return Err(FfpError::InvalidMagic);
     }
-    if bytes.len() < MIN_V2_HEADER_LEN {
+    if bytes.len() < MIN_V2_HEADER_LEN || file_size < (MIN_V2_HEADER_LEN + TAG_LEN) as u64 {
         return Err(FfpError::TruncatedHeader);
     }
 
@@ -222,7 +231,7 @@ pub fn parse_v2_header<'a>(bytes: &'a [u8]) -> Result<FfpcV2Header<'a>, FfpError
     if header_len < MIN_V2_HEADER_LEN || header_len > MAX_V2_HEADER_LEN {
         return Err(FfpError::InvalidHeaderLength(header_len));
     }
-    if bytes.len() < header_len + TAG_LEN {
+    if bytes.len() < header_len || file_size < (header_len + TAG_LEN) as u64 {
         return Err(FfpError::TruncatedHeader);
     }
 
@@ -265,7 +274,7 @@ pub fn parse_v2_header<'a>(bytes: &'a [u8]) -> Result<FfpcV2Header<'a>, FfpError
             .try_into()
             .unwrap(),
     );
-    let ct_len = (bytes.len() - header_len - TAG_LEN) as u64;
+    let ct_len = file_size - (header_len as u64) - (TAG_LEN as u64);
 
     if plaintext_len == 0 || plaintext_len != ct_len {
         return Err(FfpError::CiphertextLengthMismatch {
