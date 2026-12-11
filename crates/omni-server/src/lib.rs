@@ -2417,6 +2417,16 @@ fn run_vision_pipeline_on_image_inner(
 
         if let Some((snapshot, vectors, origin)) = enc_res? {
             let t_stage2 = std::time::Instant::now();
+            if embedding_profile == "gemma_unified" {
+                if let Some(raw_probs) = out.nsfw_probs {
+                    let (verified, _suppressed) =
+                        omni_pro::OmniVisionEngine::cross_verify_nsfw_probs_with_gemma_vec(
+                            raw_probs,
+                            &vectors.tagging_vec_512,
+                        );
+                    out.nsfw_probs = Some(verified);
+                }
+            }
             let ocr_state = if ocr_unavailable {
                 omni_pro::vision::OcrEvidenceState::Unavailable
             } else if td {
@@ -2487,6 +2497,18 @@ fn run_vision_pipeline_on_image_inner(
             };
             out.image_embedding = img_vec;
             out.image_encoder_id = img_enc;
+            if embedding_profile == "gemma_unified" {
+                if let (Some(raw_probs), Some(ref vec_ref)) =
+                    (out.nsfw_probs, out.image_embedding.as_ref())
+                {
+                    let (verified, _suppressed) =
+                        omni_pro::OmniVisionEngine::cross_verify_nsfw_probs_with_gemma_vec(
+                            raw_probs,
+                            vec_ref,
+                        );
+                    out.nsfw_probs = Some(verified);
+                }
+            }
             out.clip_ms = embed_only_ms;
             out.tag_ms = np_ms.max(embed_only_ms);
             // 物理事实轻量算子注入 (DEC-05)
