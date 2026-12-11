@@ -5608,45 +5608,49 @@ async fn perceive_file_handler(
     .unwrap_or_default();
 
     // 9.1 基于维度策略执行文件类型门禁 + 单选互斥 argmax 与多选维度放行最终一致性仲裁
+    let ext_norm = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    let mime_norm = mime_type.trim().to_ascii_lowercase();
     let omni_file_type: Option<&'static str> = if is_image {
         Some("image")
     } else if is_video {
         Some("video")
     } else if is_audio {
         Some("audio")
-    } else if matches!(ext.as_str(), "epub" | "mobi" | "azw3" | "fb2" | "cbz" | "cbr") {
+    } else if matches!(ext_norm.as_str(), "epub" | "mobi" | "azw3" | "fb2" | "cbz" | "cbr") {
         Some("ebook")
     } else if matches!(
-        ext.as_str(),
+        ext_norm.as_str(),
         "txt" | "md" | "markdown" | "log" | "csv" | "tsv" | "rtf" | "ini" | "cfg" | "conf" | "srt" | "vtt" | "ass" | "lrc"
-    ) || mime_type.starts_with("text/")
-    {
+    ) {
         Some("text")
     } else if matches!(
-        ext.as_str(),
+        ext_norm.as_str(),
         "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "odt" | "ods" | "odp" | "wps" | "pages" | "numbers" | "key"
     ) {
         Some("document")
-    } else if matches!(ext.as_str(), "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" | "zst") {
+    } else if matches!(ext_norm.as_str(), "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" | "zst") {
         Some("archive")
-    } else if matches!(ext.as_str(), "iso" | "dmg" | "img" | "vhd" | "vhdx" | "vmdk") {
+    } else if matches!(ext_norm.as_str(), "iso" | "dmg" | "img" | "vhd" | "vhdx" | "vmdk") {
         Some("diskimage")
     } else if matches!(
-        ext.as_str(),
+        ext_norm.as_str(),
         "exe" | "msi" | "apk" | "ipa" | "app" | "deb" | "rpm" | "appimage" | "bat" | "cmd" | "sh" | "dll" | "so" | "dylib"
     ) {
         Some("executable")
     } else if matches!(
-        ext.as_str(),
+        ext_norm.as_str(),
         "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "java" | "go" | "c" | "cpp" | "h" | "hpp" | "cs" | "rb" | "php" | "swift" | "kt" | "sql" | "html" | "css" | "scss" | "json" | "yaml" | "yml" | "toml" | "xml"
     ) {
         Some("code")
-    } else if matches!(ext.as_str(), "ttf" | "otf" | "woff" | "woff2") {
+    } else if matches!(ext_norm.as_str(), "ttf" | "otf" | "woff" | "woff2") {
         Some("font")
-    } else if matches!(ext.as_str(), "psd" | "ai" | "sketch" | "fig" | "xd" | "blend" | "dwg" | "dxf") {
+    } else if matches!(ext_norm.as_str(), "psd" | "ai" | "sketch" | "fig" | "xd" | "blend" | "dwg" | "dxf") {
         Some("design")
-    } else if matches!(ext.as_str(), "db" | "sqlite" | "sqlite3" | "mdb" | "accdb") {
+    } else if matches!(ext_norm.as_str(), "db" | "sqlite" | "sqlite3" | "mdb" | "accdb") {
         Some("database")
+    } else if mime_norm.starts_with("text/") {
+        // MIME 兜底放在显式扩展名之后，避免 text/html、text/javascript、text/x-python 等代码/脚本被劫持为 text
+        Some("text")
     } else {
         None
     };

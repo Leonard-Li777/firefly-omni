@@ -398,8 +398,32 @@ pub(super) fn build_trie_subtree(
                         .map_or(false, |concept_item| concept_item.code() == existing.0.code);
                     let child_is_canonical = omni_core::tag_identity::concept_from_code(&child.code)
                         .map_or(false, |concept_item| concept_item.code() == child.code);
+                    let old_existing_code = existing.0.code.clone();
+                    let old_child_code = child.code.clone();
+                    let realign_parent = |node: &mut TaxonomyNode, old_code: &str, new_code: &str| {
+                        if node.parent_code.as_deref() == Some(old_code) || node.parent_code.is_none() {
+                            node.parent_code = Some(new_code.to_string());
+                        }
+                        if node.parent_codes.is_empty() {
+                            node.parent_codes.push(new_code.to_string());
+                        } else {
+                            let mut seen_p = HashSet::new();
+                            let mut next_p = Vec::with_capacity(node.parent_codes.len());
+                            for p in node.parent_codes.drain(..) {
+                                let mapped = if p == old_code { new_code.to_string() } else { p };
+                                if seen_p.insert(mapped.clone()) {
+                                    next_p.push(mapped);
+                                }
+                            }
+                            node.parent_codes = next_p;
+                        }
+                    };
                     if !existing_is_canonical && child_is_canonical {
                         existing.0.code = child.code.clone();
+                        let canonical_parent_code = existing.0.code.clone();
+                        for ec in &mut existing.0.children {
+                            realign_parent(ec, &old_existing_code, &canonical_parent_code);
+                        }
                     }
                     let canonical_parent_code = existing.0.code.clone();
                     if include_files {
@@ -420,8 +444,7 @@ pub(super) fn build_trie_subtree(
                         existing.0.files.clear();
                     }
                     for mut gc in child.children {
-                        gc.parent_code = Some(canonical_parent_code.clone());
-                        gc.parent_codes = vec![canonical_parent_code.clone()];
+                        realign_parent(&mut gc, &old_child_code, &canonical_parent_code);
                         existing.0.children.push(gc);
                     }
                 } else {

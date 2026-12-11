@@ -2019,6 +2019,10 @@ pub fn is_file_type_applicable(applicable_file_types: &[String], file_type: &str
         if a == "document" && ft == "text" {
             return true;
         }
+        // 可执行程序(executable)与应用安装包(application)等价互通
+        if (a == "application" && ft == "executable") || (a == "executable" && ft == "application") {
+            return true;
+        }
     }
     false
 }
