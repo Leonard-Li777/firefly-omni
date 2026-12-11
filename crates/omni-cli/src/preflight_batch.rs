@@ -1,5 +1,7 @@
 //! 单源只读批量预检模块（`firefly-omni --preflight-batch <req.json> --output <res.json>`）
 //!
+//! @doc-anchor: docs/specs/offline-plugin-import-gate-and-compat-window-spec.md#34-omni-rust-单源批量预检与挂载契约
+//!
 //! 严格遵循 Spec v1.9 §3.4 冻结契约：
 //! - 由 `main()` 首行短路调用，严禁初始化 Tokio/HTTP/SQLite/ORT/GPU/单实例锁；
 //! - 全程只读、禁止 `mmap`、零解密（不接触任何密钥材料、不读取加密 `semantic.pack`）；
