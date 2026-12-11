@@ -1230,6 +1230,13 @@ pub mod vision {
             None
         }
 
+        pub fn cross_verify_nsfw_probs_with_gemma_vec(
+            probs: [f32; 5],
+            _gemma_vec: &[f32],
+        ) -> ([f32; 5], bool) {
+            (probs, false)
+        }
+
         pub fn derive_nsfw_tags_and_rating_from_probs(
             _probs_opt: Option<[f32; 5]>,
             _ocr_text: &str,
