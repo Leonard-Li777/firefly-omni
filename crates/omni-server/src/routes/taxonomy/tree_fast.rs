@@ -375,10 +375,21 @@ pub fn query_taxonomy_tree_fast(
             code_segs[0] = code_file_type.to_string();
         }
 
-        // 历史兼并副码自愈归一（ISS-01）：将历史 omw.06367879.n 直接归入正统受控码 omw.03833065.n
-        for seg in &mut code_segs {
-            if seg == "omw.06367879.n" { // lint-ignore: raw-code
-                *seg = "omw.03833065.n".to_string(); // lint-ignore: raw-code
+        // 历史兼并副码泛化自愈归一（ISS-01）：将所有受控概念的副码/历史别名（如 omw.06367879.n -> omw.03833065.n,
+        // omw.02104190.s -> omw.00747215.n 等）统一归一为正统受控码，杜绝同义副码与正统码分裂为兄弟节点
+        for (idx, seg) in code_segs.iter_mut().enumerate() {
+            if let Some(canonical_concept) = omni_core::tag_identity::concept_from_code(seg) {
+                let canonical_code = canonical_concept.code();
+                if canonical_code != seg.as_str() {
+                    let old_seg = seg.clone();
+                    *seg = canonical_code.to_string();
+                    if idx < name_segs.len() && (name_segs[idx].is_empty() || name_segs[idx] == old_seg) {
+                        name_segs[idx] = resolved_names
+                            .get(canonical_code)
+                            .cloned()
+                            .unwrap_or_else(|| canonical_concept.zh_name().to_string());
+                    }
+                }
             }
         }
 

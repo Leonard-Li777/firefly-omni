@@ -2772,7 +2772,7 @@ fn run_vision_pipeline(
     Ok(out)
 }
 
-use omni_core::arbitrate_tags_by_dimension_policies;
+use omni_core::arbitrate_tags_by_dimension_policies_for_file_type;
 
 /// 判断单行文本是否为 OCR / 文档常见的分页标识行（如 ## Page 1, Page 2, 第 1 页, - 1 - 等）
 /// 严格采用全行闭合（Full-line Anchored）+ 尾随字符白名单判定，防误杀 PageRank、Page Table 等正文标题
@@ -5607,9 +5607,59 @@ async fn perceive_file_handler(
     .await
     .unwrap_or_default();
 
-    // 9.1 基于维度策略执行单选互斥 argmax 与多选维度放行最终一致性仲裁
-    let mut structured_visual_tags = arbitrate_tags_by_dimension_policies(structured_visual_tags, &current_policies);
-    let mut fused_tags = arbitrate_tags_by_dimension_policies(fused_tags, &current_policies);
+    // 9.1 基于维度策略执行文件类型门禁 + 单选互斥 argmax 与多选维度放行最终一致性仲裁
+    let omni_file_type: Option<&'static str> = if is_image {
+        Some("image")
+    } else if is_video {
+        Some("video")
+    } else if is_audio {
+        Some("audio")
+    } else if matches!(ext.as_str(), "epub" | "mobi" | "azw3" | "fb2" | "cbz" | "cbr") {
+        Some("ebook")
+    } else if matches!(
+        ext.as_str(),
+        "txt" | "md" | "markdown" | "log" | "csv" | "tsv" | "rtf" | "ini" | "cfg" | "conf" | "srt" | "vtt" | "ass" | "lrc"
+    ) || mime_type.starts_with("text/")
+    {
+        Some("text")
+    } else if matches!(
+        ext.as_str(),
+        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "odt" | "ods" | "odp" | "wps" | "pages" | "numbers" | "key"
+    ) {
+        Some("document")
+    } else if matches!(ext.as_str(), "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" | "zst") {
+        Some("archive")
+    } else if matches!(ext.as_str(), "iso" | "dmg" | "img" | "vhd" | "vhdx" | "vmdk") {
+        Some("diskimage")
+    } else if matches!(
+        ext.as_str(),
+        "exe" | "msi" | "apk" | "ipa" | "app" | "deb" | "rpm" | "appimage" | "bat" | "cmd" | "sh" | "dll" | "so" | "dylib"
+    ) {
+        Some("executable")
+    } else if matches!(
+        ext.as_str(),
+        "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "java" | "go" | "c" | "cpp" | "h" | "hpp" | "cs" | "rb" | "php" | "swift" | "kt" | "sql" | "html" | "css" | "scss" | "json" | "yaml" | "yml" | "toml" | "xml"
+    ) {
+        Some("code")
+    } else if matches!(ext.as_str(), "ttf" | "otf" | "woff" | "woff2") {
+        Some("font")
+    } else if matches!(ext.as_str(), "psd" | "ai" | "sketch" | "fig" | "xd" | "blend" | "dwg" | "dxf") {
+        Some("design")
+    } else if matches!(ext.as_str(), "db" | "sqlite" | "sqlite3" | "mdb" | "accdb") {
+        Some("database")
+    } else {
+        None
+    };
+    let mut structured_visual_tags = arbitrate_tags_by_dimension_policies_for_file_type(
+        structured_visual_tags,
+        &current_policies,
+        omni_file_type,
+    );
+    let mut fused_tags = arbitrate_tags_by_dimension_policies_for_file_type(
+        fused_tags,
+        &current_policies,
+        omni_file_type,
+    );
 
     // 9.1-b 语义对立对跨集合联合互斥（响应出口最后一道门）：
     //   视觉组与融合组是两条独立通道，各自仲裁后可能对同一对对立概念**各留一侧**
