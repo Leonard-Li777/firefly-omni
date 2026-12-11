@@ -395,12 +395,11 @@ pub(super) fn build_trie_subtree(
                 if let Some(existing) = sibling_map.get_mut(&key) {
                     // 优先保留受控正统码作为合并后的主节点 code，防止副码节点吞并正统码节点后导致下游 codePath/viaParentCode 错位
                     let existing_is_canonical = omni_core::tag_identity::concept_from_code(&existing.0.code)
-                        .map_or(false, |c| c.code() == existing.0.code);
+                        .map_or(false, |concept_item| concept_item.code() == existing.0.code);
                     let child_is_canonical = omni_core::tag_identity::concept_from_code(&child.code)
-                        .map_or(false, |c| c.code() == child.code);
+                        .map_or(false, |concept_item| concept_item.code() == child.code);
                     if !existing_is_canonical && child_is_canonical {
                         existing.0.code = child.code.clone();
-                        existing.0.id = child.id.clone();
                     }
                     let canonical_parent_code = existing.0.code.clone();
                     if include_files {
