@@ -449,7 +449,17 @@ async fn test_visual_tagger_vocab_stale_409_missing_500_corrupt_422_and_assets_r
     assert!(status_json["visualVocab"].is_object());
     assert_eq!(status_json["visualVocab"]["activeEncoderId"], 3);
     assert_eq!(status_json["visualVocab"]["activeStatus"], "stale");
+    assert!(
+        status_json["visualVocab"].get("activeVocabStatus").is_none(),
+        "stale 状态下不应伪造 activeVocabStatus"
+    );
     assert_eq!(status_json["visualVocab"]["byEncoder"]["3"]["status"], "stale");
+    assert!(
+        status_json["visualVocab"]["byEncoder"]["3"]
+            .get("vocabStatus")
+            .is_none(),
+        "stale 槽位不应伪造 vocabStatus"
+    );
     assert_eq!(status_json["taggerSource"], "unavailable");
 
     let health_resp = app

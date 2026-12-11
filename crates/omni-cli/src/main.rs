@@ -1,3 +1,5 @@
+mod preflight_batch;
+
 use clap::{Parser, Subcommand};
 use std::io::IsTerminal;
 use std::net::SocketAddr;
@@ -16,6 +18,14 @@ impl tracing_subscriber::fmt::time::FormatTime for MinuteSecondTimer {
 #[command(version)]
 #[command(about = "Universal Multimodal File Intelligence Engine in Rust", long_about = None)]
 struct Cli {
+    /// 单源只读批量预检输入 JSON 路径（Spec v1.9 §3.4，首行短路执行，零副作用）
+    #[allow(dead_code)]
+    #[arg(long = "preflight-batch", value_name = "REQ_JSON")]
+    preflight_batch: Option<String>,
+    /// 单源只读批量预检输出 JSON 路径（配合 --preflight-batch 使用）
+    #[allow(dead_code)]
+    #[arg(long = "output", value_name = "RES_JSON")]
+    output: Option<String>,
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -95,6 +105,11 @@ fn handle_fast_diagnostic_command(cli: &Cli) -> Option<i32> {
 }
 
 fn main() -> anyhow::Result<()> {
+    // Spec v1.9 §3.4：main() 首行短路处理 --preflight-batch（零 Tokio / HTTP / SQLite / ORT / 单实例锁）
+    if let Some(exit_code) = preflight_batch::try_run_from_env_args() {
+        std::process::exit(exit_code);
+    }
+
     let cli = Cli::parse();
     // 零 I/O / 零日志 / 零 DB / 零 ORT 极速诊断拦截
     if let Some(exit_code) = handle_fast_diagnostic_command(&cli) {
