@@ -1065,10 +1065,9 @@ mod tests {
         dir
     }
 
-    /// 构造标准 FFPC v2 容器字节（纯测试用，仅填充 Header + 占位密文 + 16B tag）
+    /// 构造标准 FFPC v2 容器字节（复用 ffp_crypto::build_v2_header_bytes + 占位密文 + 16B tag）
     fn build_ffpc_v2_bytes(
-        format_version: u16,
-        header_len: u16,
+        format_version: u8,
         cipher_suite: u8,
         key_epoch: u32,
         resource_id: &str,
@@ -1076,23 +1075,22 @@ mod tests {
         plaintext_len: u64,
         trailing_garbage: usize,
     ) -> Vec<u8> {
-        let mut hdr = vec![0u8; header_len as usize];
-        hdr[0..4].copy_from_slice(b"FFPC");
-        hdr[4..6].copy_from_slice(&format_version.to_le_bytes());
-        hdr[6..8].copy_from_slice(&header_len.to_le_bytes());
-        hdr[8] = cipher_suite;
-        hdr[9..13].copy_from_slice(&key_epoch.to_le_bytes());
-        let rid_hash = Sha256::digest(resource_id.as_bytes());
-        hdr[13..29].copy_from_slice(&rid_hash[..16]);
-        // nonce [29..41] = 0
-        hdr[41..49].copy_from_slice(&plaintext_len.to_le_bytes());
-        // orig_sha256 [49..81] = 0, pack_sha256 [81..113] = 0
-        let slot_bytes = slot.as_bytes();
-        hdr[113] = slot_bytes.len() as u8;
-        let max_slot = (header_len as usize).saturating_sub(116);
-        let copy_len = slot_bytes.len().min(max_slot);
-        hdr[114..114 + copy_len].copy_from_slice(&slot_bytes[..copy_len]);
-        // flags [114+slot_len..116+slot_len] = 0
+        let rid_digest = Sha256::digest(resource_id.as_bytes());
+        let mut rid_hash = [0u8; 16];
+        rid_hash.copy_from_slice(&rid_digest[..16]);
+        let mut hdr = omni_core::ffp_crypto::build_v2_header_bytes(
+            &rid_hash,
+            slot,
+            "model",
+            key_epoch,
+            plaintext_len,
+            &[0u8; 32],
+            &[0u8; 32],
+            &[0u8; 12],
+        )
+        .expect("build_v2_header_bytes");
+        hdr[4] = format_version;
+        hdr[5] = cipher_suite;
 
         let body_len = (plaintext_len as usize) + TAG_LEN + trailing_garbage;
         let mut out = Vec::with_capacity(hdr.len() + body_len);
@@ -1137,19 +1135,10 @@ mod tests {
         let rid = "custom-test-plugin";
         let slot = "voice_asr";
 
-        // 1. 合法短容器：header_len = 116 + 9 = 125, plaintext = 10, tag = 16 -> total = 151B (>= 132B && < 178B)
+        // 1. 合法短容器：header_len = 114 + 9 + 5 = 128, plaintext = 10, tag = 16 -> total = 154B (>= 132B && < 178B)
         let d_short = root.join("short_ok");
         fs::create_dir_all(&d_short).unwrap();
-        let bytes_short = build_ffpc_v2_bytes(
-            2,
-            (116 + slot.len()) as u16,
-            1,
-            LOCAL_KEY_EPOCH as u32,
-            rid,
-            slot,
-            10,
-            0,
-        );
+        let bytes_short = build_ffpc_v2_bytes(2, 1, LOCAL_KEY_EPOCH as u32, rid, slot, 10, 0);
         assert!(bytes_short.len() >= 132 && bytes_short.len() < 178);
         fs::write(d_short.join("model.ffpc"), &bytes_short).unwrap();
 
@@ -1163,7 +1152,8 @@ mod tests {
         fs::create_dir_all(&d_h115).unwrap();
         let mut b115 = vec![0u8; 140];
         b115[0..4].copy_from_slice(b"FFPC");
-        b115[4..6].copy_from_slice(&2u16.to_le_bytes());
+        b115[4] = 2;
+        b115[5] = 1;
         b115[6..8].copy_from_slice(&115u16.to_le_bytes());
         fs::write(d_h115.join("model.ffpc"), &b115).unwrap();
 
@@ -1172,53 +1162,28 @@ mod tests {
         fs::create_dir_all(&d_h179).unwrap();
         let mut b179 = vec![0u8; 220];
         b179[0..4].copy_from_slice(b"FFPC");
-        b179[4..6].copy_from_slice(&2u16.to_le_bytes());
+        b179[4] = 2;
+        b179[5] = 1;
         b179[6..8].copy_from_slice(&179u16.to_le_bytes());
         fs::write(d_h179.join("model.ffpc"), &b179).unwrap();
 
         // 5. 尾随 1 字节垃圾
         let d_trail = root.join("trail_bad");
         fs::create_dir_all(&d_trail).unwrap();
-        let bytes_trail = build_ffpc_v2_bytes(
-            2,
-            (116 + slot.len()) as u16,
-            1,
-            LOCAL_KEY_EPOCH as u32,
-            rid,
-            slot,
-            10,
-            1,
-        );
+        let bytes_trail = build_ffpc_v2_bytes(2, 1, LOCAL_KEY_EPOCH as u32, rid, slot, 10, 1);
         fs::write(d_trail.join("model.ffpc"), &bytes_trail).unwrap();
 
         // 6. format_version != 2
         let d_ver = root.join("ver_bad");
         fs::create_dir_all(&d_ver).unwrap();
-        let bytes_ver = build_ffpc_v2_bytes(
-            3,
-            (116 + slot.len()) as u16,
-            1,
-            LOCAL_KEY_EPOCH as u32,
-            rid,
-            slot,
-            10,
-            0,
-        );
+        let bytes_ver = build_ffpc_v2_bytes(3, 1, LOCAL_KEY_EPOCH as u32, rid, slot, 10, 0);
         fs::write(d_ver.join("model.ffpc"), &bytes_ver).unwrap();
 
         // 7. slot 不符
         let d_slot = root.join("slot_bad");
         fs::create_dir_all(&d_slot).unwrap();
-        let bytes_slot = build_ffpc_v2_bytes(
-            2,
-            (116 + "voice_tts".len()) as u16,
-            1,
-            LOCAL_KEY_EPOCH as u32,
-            rid,
-            "voice_tts",
-            10,
-            0,
-        );
+        let bytes_slot =
+            build_ffpc_v2_bytes(2, 1, LOCAL_KEY_EPOCH as u32, rid, "voice_tts", 10, 0);
         fs::write(d_slot.join("model.ffpc"), &bytes_slot).unwrap();
 
         // 8. key_epoch 过旧 & 过新
@@ -1226,7 +1191,6 @@ mod tests {
         fs::create_dir_all(&d_old).unwrap();
         let bytes_old = build_ffpc_v2_bytes(
             2,
-            (116 + slot.len()) as u16,
             1,
             (LOCAL_KEY_EPOCH as u32).saturating_sub(1),
             rid,
@@ -1238,16 +1202,7 @@ mod tests {
 
         let d_new = root.join("epoch_new");
         fs::create_dir_all(&d_new).unwrap();
-        let bytes_new = build_ffpc_v2_bytes(
-            2,
-            (116 + slot.len()) as u16,
-            1,
-            (LOCAL_KEY_EPOCH as u32) + 1,
-            rid,
-            slot,
-            10,
-            0,
-        );
+        let bytes_new = build_ffpc_v2_bytes(2, 1, (LOCAL_KEY_EPOCH as u32) + 1, rid, slot, 10, 0);
         fs::write(d_new.join("model.ffpc"), &bytes_new).unwrap();
 
         let mk_item = |dir: &Path| PreflightBatchItem {
