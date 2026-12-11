@@ -393,6 +393,16 @@ pub(super) fn build_trie_subtree(
                     child.code.clone()
                 };
                 if let Some(existing) = sibling_map.get_mut(&key) {
+                    // 优先保留受控正统码作为合并后的主节点 code，防止副码节点吞并正统码节点后导致下游 codePath/viaParentCode 错位
+                    let existing_is_canonical = omni_core::tag_identity::concept_from_code(&existing.0.code)
+                        .map_or(false, |c| c.code() == existing.0.code);
+                    let child_is_canonical = omni_core::tag_identity::concept_from_code(&child.code)
+                        .map_or(false, |c| c.code() == child.code);
+                    if !existing_is_canonical && child_is_canonical {
+                        existing.0.code = child.code.clone();
+                        existing.0.id = child.id.clone();
+                    }
+                    let canonical_parent_code = existing.0.code.clone();
                     if include_files {
                         existing.1 |= &child_bm;
                         let mut merged_files: HashSet<String> = existing.0.files.iter().cloned().collect();
@@ -410,7 +420,11 @@ pub(super) fn build_trie_subtree(
                         existing.0.file_count = (existing.1.len() as usize).saturating_add(existing.2);
                         existing.0.files.clear();
                     }
-                    existing.0.children.extend(child.children);
+                    for mut gc in child.children {
+                        gc.parent_code = Some(canonical_parent_code.clone());
+                        gc.parent_codes = vec![canonical_parent_code.clone()];
+                        existing.0.children.push(gc);
+                    }
                 } else {
                     let extra = if child_bm.is_empty() { child.file_count } else { 0 };
                     sibling_map.insert(key, (child, child_bm, extra));

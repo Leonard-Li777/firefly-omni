@@ -2004,22 +2004,83 @@ pub fn find_tag_dimension_code(
     None
 }
 
+/// 校验维度策略的 `applicable_file_types` 门禁是否允许当前文件类型 (H4)
+pub fn is_file_type_applicable(applicable_file_types: &[String], file_type: &str) -> bool {
+    if applicable_file_types.is_empty() || file_type.trim().is_empty() {
+        return true;
+    }
+    let ft = file_type.trim().to_ascii_lowercase();
+    for allowed in applicable_file_types {
+        let a = allowed.trim().to_ascii_lowercase();
+        if a == "*" || a == ft {
+            return true;
+        }
+        // 纯文本(text)属于文档(document)大类的子集，若维度允许 document 则放行 text
+        if a == "document" && ft == "text" {
+            return true;
+        }
+    }
+    false
+}
+
 /// 基于维度策略执行单选互斥 argmax 与多选维度放行最终一致性仲裁 (DEC-06 / Slice 4)
 pub fn arbitrate_tags_by_dimension_policies(
     tags: Vec<crate::TagChainItem>,
     policies: &HashMap<String, DimensionExecutionPolicy>,
 ) -> Vec<crate::TagChainItem> {
+    arbitrate_tags_by_dimension_policies_for_file_type(tags, policies, None)
+}
+
+/// 带文件类型门禁的维度策略仲裁：当 `file_type` 命中某维度的 `applicable_file_types` 拦截时，
+/// 开放内容标签降级回落至 `builtin.content_tags`（避免 `.txt` 小说中的「动作」「冒险」错挂入游戏类型），
+/// 纯维度抽屉节点则直接丢弃。
+pub fn arbitrate_tags_by_dimension_policies_for_file_type(
+    mut tags: Vec<crate::TagChainItem>,
+    policies: &HashMap<String, DimensionExecutionPolicy>,
+    file_type: Option<&str>,
+) -> Vec<crate::TagChainItem> {
     // 记录单选维度中胜出的标签 (max_conf, first_seen_index)
     let mut single_select_best: HashMap<String, (f32, usize)> = HashMap::new();
 
-    // 第一遍：阈值过滤，并统计单选维度的 argmax 胜出者
+    // 第一遍：文件类型门禁 + 阈值过滤，并统计单选维度的 argmax 胜出者
     let mut tag_dims: Vec<Option<(String, bool, f32)>> = Vec::with_capacity(tags.len());
 
-    for (idx, tag) in tags.iter().enumerate() {
+    for (idx, tag) in tags.iter_mut().enumerate() {
         if let Some(dim_code) = find_tag_dimension_code(tag, policies) {
-            let (is_multi, threshold) = if let Some(p) = policies.get(&dim_code) {
-                (p.is_multi_select(), p.threshold)
-            } else if let Some(p) = get_dimension_policy(&dim_code) {
+            let policy_opt = policies
+                .get(&dim_code)
+                .or_else(|| get_dimension_policy(&dim_code));
+
+            // 文件类型适用性门禁 (applicable_file_types)
+            if let (Some(ft), Some(p)) = (file_type, policy_opt) {
+                if !is_file_type_applicable(&p.applicable_file_types, ft) {
+                    if tag.code == dim_code {
+                        tracing::debug!(
+                            "[维度裁决:文件类型门禁淘汰维度节点] tag={} code={} dim={} file_type={}",
+                            tag.name, tag.code, dim_code, ft
+                        );
+                        tag_dims.push(None);
+                        continue;
+                    }
+                    // 非纯维度节点的开放/多义标签降级回落至内容标签(builtin.content_tags)
+                    if !tag.confidence.is_nan() && tag.confidence >= 0.60 {
+                        tracing::debug!(
+                            "[维度裁决:文件类型门禁降级至内容标签] tag={} code={} blocked_dim={} file_type={}",
+                            tag.name, tag.code, dim_code, ft
+                        );
+                        let content_tags_code = crate::concepts::Concept::内容标签.code().to_string();
+                        tag.via_parent_code = Some(content_tags_code.clone());
+                        tag.parent_codes = vec![content_tags_code];
+                        tag.code_path = None;
+                        tag_dims.push(Some(("".to_string(), true, 0.60)));
+                    } else {
+                        tag_dims.push(None);
+                    }
+                    continue;
+                }
+            }
+
+            let (is_multi, threshold) = if let Some(p) = policy_opt {
                 (p.is_multi_select(), p.threshold)
             } else {
                 (true, 0.60)
@@ -2287,5 +2348,54 @@ mod tests {
         assert!(arbitrated.iter().any(|t| t.code == crate::concepts::Concept::紧张.code()));
         assert!(arbitrated.iter().any(|t| t.code == crate::concepts::Concept::致郁.code()));
         assert_eq!(arbitrated.len(), 3);
+    }
+
+    #[test]
+    fn test_arbitrate_tags_applicable_file_types_downgrades_txt_game_tags_to_content_tags() {
+        let policies = get_default_dimension_policies();
+        let make_game_action_tag = || crate::TagChainItem {
+            code: crate::concepts::Concept::动作.code().to_string(),
+            name: crate::concepts::Concept::动作.zh_name().to_string(),
+            confidence: 0.85,
+            via_parent_code: Some(crate::concepts::Concept::游戏类型.code().to_string()),
+            parent_codes: vec![crate::concepts::Concept::游戏类型.code().to_string()],
+            code_path: Some(format!(
+                "/{}/{}/{}/{}",
+                crate::concepts::Concept::文件用途.code(),
+                crate::concepts::Concept::游戏娱乐.code(),
+                crate::concepts::Concept::游戏类型.code(),
+                crate::concepts::Concept::动作.code()
+            )),
+            ..Default::default()
+        };
+
+        // 1. 纯文本 (.txt) 不满足游戏类型 applicable_file_types，开放标签「动作」必须降级到内容标签
+        let txt_out = arbitrate_tags_by_dimension_policies_for_file_type(
+            vec![make_game_action_tag()],
+            &policies,
+            Some("text"),
+        );
+        assert_eq!(txt_out.len(), 1);
+        assert_eq!(
+            txt_out[0].via_parent_code.as_deref(),
+            Some(crate::concepts::Concept::内容标签.code())
+        );
+        assert_eq!(
+            txt_out[0].parent_codes,
+            vec![crate::concepts::Concept::内容标签.code().to_string()]
+        );
+        assert!(txt_out[0].code_path.is_none());
+
+        // 2. 可执行程序 (.exe) 满足游戏类型 applicable_file_types，保持游戏类型父级
+        let exe_out = arbitrate_tags_by_dimension_policies_for_file_type(
+            vec![make_game_action_tag()],
+            &policies,
+            Some("executable"),
+        );
+        assert_eq!(exe_out.len(), 1);
+        assert_eq!(
+            exe_out[0].via_parent_code.as_deref(),
+            Some(crate::concepts::Concept::游戏类型.code())
+        );
     }
 }
