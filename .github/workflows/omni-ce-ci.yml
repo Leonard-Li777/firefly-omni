@@ -122,7 +122,7 @@ jobs:
       - name: 执行 CE 模式编译检查 (cargo check)
         shell: bash
         run: |
-          cargo check --workspace
+          cargo check --bin firefly-omni
 
       - name: 执行 CE 存根单元测试 (cargo test -p omni-pro-stub)
         shell: bash

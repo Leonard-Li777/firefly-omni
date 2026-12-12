@@ -618,7 +618,7 @@ jobs:
       - name: 克隆统一资源中心
         shell: bash
         run: |
-          git clone --depth 1 --branch master \
+          git clone --branch master \
             "https://x-access-token:${GH_TOKEN}@github.com/Leonard-Li777/firefly-resources.git" \
             "$GITHUB_WORKSPACE/unisource-repo"
 
