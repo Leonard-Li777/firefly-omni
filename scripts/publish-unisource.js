@@ -147,6 +147,11 @@ function main() {
     ])
     spawnSync('git', ['-C', frDir, 'config', 'user.name', 'github-actions[bot]'])
   }
+  const indexPath = path.join(frDir, 'index.json')
+  const updatedIndex = JSON.parse(fs.readFileSync(indexPath, 'utf8'))
+  const updatedOmniEntry = updatedIndex.resources && updatedIndex.resources['firefly-omni']
+  const updatedAt = updatedIndex.updatedAt
+
   const add = spawnSync('git', ['-C', frDir, 'add', 'index.json'], { stdio: 'inherit' })
   if (add.status !== 0) process.exit(add.status || 1)
   const status = spawnSync('git', ['-C', frDir, 'status', '--porcelain', '--', 'index.json'], {
@@ -156,26 +161,30 @@ function main() {
     console.log('ℹ️  index.json 无变化，跳过提交。')
     process.exit(0)
   }
-  const commit = spawnSync(
-    'git',
-    ['-C', frDir, 'commit', '-m', `ci: 发布 firefly-omni ${opts.version} 各平台资产`],
-    { stdio: 'inherit' }
-  )
+  const commitMsg = `ci: 发布 firefly-omni ${opts.version} 各平台资产`
+  const commit = spawnSync('git', ['-C', frDir, 'commit', '-m', commitMsg], { stdio: 'inherit' })
   if (commit.status !== 0) process.exit(commit.status || 1)
   let pushed = false
-  for (let attempt = 1; attempt <= 3; attempt++) {
+  for (let attempt = 1; attempt <= 5; attempt++) {
     const push = spawnSync('git', ['-C', frDir, 'push', 'origin', 'HEAD'], { stdio: 'inherit' })
     if (push.status === 0) {
       pushed = true
       break
     }
-    console.warn(`⚠️ 第 ${attempt}/3 次推送冲突，正在执行 git pull --rebase origin master 重试...`)
-    const pull = spawnSync('git', ['-C', frDir, 'pull', '--rebase', 'origin', 'master'], {
-      stdio: 'inherit'
-    })
-    if (pull.status !== 0) {
-      spawnSync('git', ['-C', frDir, 'rebase', '--abort'], { stdio: 'ignore' })
-      process.exit(pull.status || 1)
+    console.warn(`⚠️ 第 ${attempt}/5 次推送冲突，拉取最新 origin/master 并重新合并 index.json...`)
+    const fetchRes = spawnSync('git', ['-C', frDir, 'fetch', 'origin', 'master'], { stdio: 'inherit' })
+    if (fetchRes.status !== 0) process.exit(fetchRes.status || 1)
+    const resetRes = spawnSync('git', ['-C', frDir, 'reset', '--hard', 'origin/master'], { stdio: 'inherit' })
+    if (resetRes.status !== 0) process.exit(resetRes.status || 1)
+    if (updatedOmniEntry) {
+      const freshIndex = JSON.parse(fs.readFileSync(indexPath, 'utf8'))
+      freshIndex.resources = freshIndex.resources || {}
+      freshIndex.resources['firefly-omni'] = updatedOmniEntry
+      if (updatedAt) freshIndex.updatedAt = updatedAt
+      fs.writeFileSync(indexPath, JSON.stringify(freshIndex, null, 2) + '\n', 'utf8')
+      spawnSync('git', ['-C', frDir, 'add', 'index.json'], { stdio: 'inherit' })
+      const reCommit = spawnSync('git', ['-C', frDir, 'commit', '-m', commitMsg], { stdio: 'inherit' })
+      if (reCommit.status !== 0) process.exit(reCommit.status || 1)
     }
   }
   if (!pushed) process.exit(1)
