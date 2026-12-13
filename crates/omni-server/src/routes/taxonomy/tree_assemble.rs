@@ -14,6 +14,8 @@ pub(super) struct TrieNode {
     pub direct_files: HashSet<String>,
     pub direct_bitmap: roaring::RoaringBitmap,
     pub children_paths: Vec<String>,
+    /// O(1) 子路径查重集合，仅用于维护 `children_paths` 唯一性；有序遍历真相源仍为 `children_paths`
+    pub children_set: HashSet<String>,
     pub pos: Option<String>,
     pub lexfile: Option<String>,
     pub sememe_category: Option<u8>,
@@ -477,15 +479,17 @@ pub(super) fn build_trie_subtree(
     }
 }
 
-/// 同父重挂后递归归并同名兄弟节点并保持 `sort_order -> code` 确定性排序
-fn dedup_and_sort_children(children: &mut Vec<TaxonomyNode>, include_files: bool) {
+/// 同父重挂后单趟后序归并同名兄弟节点并保持 `sort_order -> code` 确定性排序：
+/// 1. 先在本层按展示名分组并合并 `files`/`file_count`/`children.extend`（循环内不递归）；
+/// 2. 循环结束后对本层每一个存活节点统一递归调用一次 `dedup_and_sort_children(&mut node.children, include_files)`；
+/// 3. 最后对本层执行 `sort_order -> code` 确定性排序。
+pub(super) fn dedup_and_sort_children(children: &mut Vec<TaxonomyNode>, include_files: bool) {
     if children.is_empty() {
         return;
     }
     let taken = std::mem::take(children);
     let mut merged: BTreeMap<String, TaxonomyNode> = BTreeMap::new();
-    for mut node in taken {
-        dedup_and_sort_children(&mut node.children, include_files);
+    for node in taken {
         let key = if !node.name.trim().is_empty() {
             node.name.trim().to_string()
         } else {
@@ -504,12 +508,17 @@ fn dedup_and_sort_children(children: &mut Vec<TaxonomyNode>, include_files: bool
                 existing.files.clear();
             }
             existing.children.extend(node.children);
-            dedup_and_sort_children(&mut existing.children, include_files);
         } else {
             merged.insert(key, node);
         }
     }
-    let mut out: Vec<TaxonomyNode> = merged.into_values().collect();
+    let mut out: Vec<TaxonomyNode> = merged
+        .into_values()
+        .map(|mut node| {
+            dedup_and_sort_children(&mut node.children, include_files);
+            node
+        })
+        .collect();
     out.sort_by(|a, b| {
         let order_a = if a.sort_order > 0 { a.sort_order } else { i64::MAX };
         let order_b = if b.sort_order > 0 { b.sort_order } else { i64::MAX };

@@ -277,6 +277,11 @@ pub fn create_app_router(state: AppState) -> Router {
         // 通用文本打标（spec §3.1）：**刻意注册在基础路由**——非 Pro 构建下须返回
         // 「空数组 + warn」的确定性降级，而不是 404 传输错误，故不能放进下面的 Pro 分支。
         .route("/api/text/tag", post(text_tag_handler))
+        // 后台异步数据库结构健康体检（Spec §3.3 / Ticket 02）：注册于 Open-Core 基础路由，非 Pro 构建亦可用
+        .route(
+            "/api/v1/db/quick-check",
+            post(routes::db_quick_check::db_quick_check_handler),
+        )
         // 统一模块会话创建 / 休眠与状态对账端点 (spec §3.4.2 & Ticket 03)
         .route(
             "/v1/modules/:module_id/session",
@@ -1310,6 +1315,62 @@ async fn file_preview_handler(Query(req): Query<FilePreviewRequest>) -> Response
     }
 }
 
+/// 封面渲染前置支持格式白名单（与 `CoverRenderer` 路由对齐，同时保留 `.mp3` 等可能含内嵌 ID3 封面的音频格式走渲染器判定）
+fn is_cover_candidate_extension(path: &std::path::Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "pdf"
+            | "doc"
+            | "docx"
+            | "ppt"
+            | "pptx"
+            | "xls"
+            | "xlsx"
+            | "wps"
+            | "odt"
+            | "rtf"
+            | "psd"
+            | "mp4"
+            | "mov"
+            | "avi"
+            | "mkv"
+            | "webm"
+            | "flv"
+            | "m4v"
+            | "mp3"
+            | "flac"
+            | "m4a"
+            | "ogg"
+            | "wav"
+            | "aac"
+            | "wma"
+            | "opus"
+    )
+}
+
+/// 判定 `CoverRenderer` 返回错误是否属于「不支持的格式 / 无封面跳过」（应降级为 debug 而非 warn）。
+/// 刻意收窄为格式级拒绝短语并遍历 `err.chain()`，避免将 `.pdf`/`.mp4` 等受支持格式的
+/// `"unsupported codec"` / `"unsupported encryption"` 等真实渲染失败误降为 debug。
+fn is_cover_unsupported_format_error(err: &anyhow::Error) -> bool {
+    for cause in err.chain() {
+        let msg = cause.to_string();
+        if msg.contains("不支持的格式") {
+            return true;
+        }
+        let lower = msg.to_ascii_lowercase();
+        if lower.contains("unsupported format")
+            || lower.contains("unsupported file format")
+            || lower.contains("unsupported extension")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// 通用文件封面截取接口: GET /api/cover?path=<urlencoded 绝对路径>
 /// 支持 PDF、PSD、视频（MP4/MOV/AVI/MKV）等格式的高清封面截取（WebP 格式返回）
 /// 对于 Office 格式，仅在 enable_office_cover = true 时提取，未开启或暂不支持的格式返回 204 No Content
@@ -1330,6 +1391,12 @@ async fn cover_handler(
     }
 
     let path = PathBuf::from(&req.path);
+
+    // 非支持格式白名单前置短路：直接返回 204 No Content + debug，避免对 .lrc/.txt 等刷屏 WARN
+    if !is_cover_candidate_extension(&path) {
+        tracing::debug!("Cover rendering skipped (unsupported extension) for {}", req.path);
+        return StatusCode::NO_CONTENT.into_response();
+    }
 
     // 逐请求遮蔽全局 cfg：GET /api/cover 优先消费 req.enable_office_cover，
     // 未传时才回退全局配置；绝不触碰其它全局字段，也不触发模型装卸。
@@ -1360,8 +1427,13 @@ async fn cover_handler(
             resp
         }
         Ok(Err(err)) => {
-            // 不支持的格式或渲染失败 → 204 静默降级
-            tracing::warn!("Cover rendering failed or skipped for {}: {}", req.path, err);
+            if is_cover_unsupported_format_error(&err) {
+                // 不支持的格式（如当前无内嵌封面提取实现的 .mp3）→ 204 静默降级，仅记 debug
+                tracing::debug!("Cover rendering skipped (unsupported format) for {}: {}", req.path, err);
+            } else {
+                // 受支持格式的真实渲染失败 → 204 静默降级并保留 warn
+                tracing::warn!("Cover rendering failed for {}: {}", req.path, err);
+            }
             StatusCode::NO_CONTENT.into_response()
         }
         Err(err) => {
@@ -9859,6 +9931,146 @@ Page Fault 异常处理
             status_broadcast: tokio::sync::broadcast::channel(32).0,
             shutdown_tx: tokio::sync::watch::channel(false).0,
         }
+    }
+
+    #[tokio::test]
+    async fn test_cover_handler_unsupported_format_204_debug_and_real_failure_warn() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tracing::Level;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        // 轻量计数 Layer：捕获当前测试局部 subscriber 的 WARN 与 DEBUG 次数
+        #[derive(Clone, Default)]
+        struct LevelCounterLayer {
+            warn_count: Arc<AtomicUsize>,
+            debug_count: Arc<AtomicUsize>,
+        }
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LevelCounterLayer {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _ctx: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                match *event.metadata().level() {
+                    Level::WARN => {
+                        self.warn_count.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Level::DEBUG => {
+                        self.debug_count.fetch_add(1, Ordering::SeqCst);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // 1. 静态工具函数核验（Open-Core 与 Pro 构建均运行）
+        assert!(!is_cover_candidate_extension(std::path::Path::new("song.lrc")));
+        assert!(!is_cover_candidate_extension(std::path::Path::new("readme.txt")));
+        assert!(is_cover_candidate_extension(std::path::Path::new("track.mp3")));
+        assert!(is_cover_candidate_extension(std::path::Path::new("doc.PDF")));
+        assert!(is_cover_unsupported_format_error(&anyhow::anyhow!("不支持的格式: .mp3")));
+        assert!(is_cover_unsupported_format_error(&anyhow::anyhow!("unsupported file format: .mp3")));
+        assert!(!is_cover_unsupported_format_error(&anyhow::anyhow!("PDF 文件不存在")));
+        assert!(!is_cover_unsupported_format_error(&anyhow::anyhow!("unsupported codec in mp4 stream")));
+
+        // 2. 端到端 cover_handler 行为与日志级别核验（仅 Pro 启用时执行）
+        if !omni_pro::is_pro_enabled() {
+            return;
+        }
+
+        let state = build_minimal_test_state();
+
+        // 2a. 非白名单无封面格式（.lrc / .txt）-> 204 且零 WARN、有 DEBUG
+        for sample in ["C:\\nonexistent\\lyrics.lrc", "C:\\nonexistent\\notes.txt"] {
+            let layer = LevelCounterLayer::default();
+            let warns = Arc::clone(&layer.warn_count);
+            let debugs = Arc::clone(&layer.debug_count);
+            let subscriber = tracing_subscriber::registry().with(layer);
+            let _guard = tracing::subscriber::set_default(subscriber);
+
+            let resp = cover_handler(
+                State(state.clone()),
+                Query(FilePreviewRequest {
+                    path: sample.to_string(),
+                    skip_if_exists: None,
+                    enable_office_cover: None,
+                }),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+            assert_eq!(warns.load(Ordering::SeqCst), 0, "{} 不应输出 WARN", sample);
+            assert!(debugs.load(Ordering::SeqCst) >= 1, "{} 应记录 DEBUG", sample);
+        }
+
+        // 2b. 受支持格式（.pdf）真实渲染失败 -> 204 且保留 WARN
+        {
+            let layer = LevelCounterLayer::default();
+            let warns = Arc::clone(&layer.warn_count);
+            let subscriber = tracing_subscriber::registry().with(layer);
+            let _guard = tracing::subscriber::set_default(subscriber);
+
+            let resp = cover_handler(
+                State(state.clone()),
+                Query(FilePreviewRequest {
+                    path: "C:\\nonexistent\\missing_real_failure.pdf".to_string(),
+                    skip_if_exists: None,
+                    enable_office_cover: None,
+                }),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+            assert!(
+                warns.load(Ordering::SeqCst) >= 1,
+                "受支持格式 .pdf 真实渲染失败必须保留 WARN 日志"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_db_quick_check_endpoint_registered_in_open_core_router() {
+        use tower::ServiceExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "omni_router_qc_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("router_test.db");
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY);")
+                .unwrap();
+        }
+
+        let mut state = build_minimal_test_state();
+        state.user_data_dir = Some(dir.clone());
+        let app = create_app_router(state);
+
+        let body = serde_json::json!({ "db_path": db_path.to_string_lossy() }).to_string();
+        let resp = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/db/quick-check")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["status"], "ok");
+        assert!(json["real_path"].as_str().is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

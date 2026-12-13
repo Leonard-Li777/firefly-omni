@@ -584,6 +584,7 @@ pub fn query_taxonomy_tree_fast(
                         direct_files: HashSet::new(),
                         direct_bitmap: roaring::RoaringBitmap::new(),
                         children_paths: Vec::new(),
+                        children_set: HashSet::new(),
                         pos: None,
                         lexfile: None,
                         sememe_category: None,
@@ -591,10 +592,10 @@ pub fn query_taxonomy_tree_fast(
                 );
             }
 
-            // 父节点维护子节点路径列表
+            // 父节点维护子节点路径列表（O(1) 查重，children_paths 保持确定性插入序）
             if let Some(ref p_path) = parent_code_path {
                 if let Some(p_node) = node_map.get_mut(p_path) {
-                    if !p_node.children_paths.contains(&curr_code_path) {
+                    if p_node.children_set.insert(curr_code_path.clone()) {
                         p_node.children_paths.push(curr_code_path.clone());
                     }
                 }

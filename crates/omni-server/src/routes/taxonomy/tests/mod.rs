@@ -5,6 +5,7 @@ mod bench_100k_tree_tests;
 mod policy_tests;
 mod pool_and_filter_tests;
 mod trie_healing_tests;
+mod trie_perf_and_diff_tests;
 
 /// 辅助构建模型 B 业务主库连接（files.id / tag_paths / ftr(path_id, WITHOUT ROWID) / file_tags_private）。
 pub(super) fn setup_model_b_master_conn() -> Connection {
