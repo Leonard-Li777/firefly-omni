@@ -1,7 +1,7 @@
 use rusqlite::Connection;
 use super::types::*;
 use super::inspect::load_pack_semantic_meta_for_codes;
-use super::tree_assemble::{TrieNode, build_trie_subtree, count_nodes};
+use super::tree_assemble::{TrieNode, build_trie_subtree, count_nodes, is_root_dimension_fast};
 use super::utils::*;
 use std::collections::{HashMap, HashSet};
 
@@ -317,6 +317,37 @@ pub fn query_taxonomy_tree_fast(
 
     let mut node_map: HashMap<String, TrieNode> = HashMap::new();
 
+    // 预提取高频受控常量，避免在路径循环内重复求值
+    let code_content_tags = omni_core::concepts::Concept::内容标签.code();
+    let code_file_type = omni_core::concepts::Concept::文件类型.code();
+    let code_lang_seg = omni_core::concepts::Concept::语言细分.code();
+    let code_sec_level = omni_core::concepts::Concept::安全等级.code();
+    let code_proc_status = omni_core::concepts::Concept::处理状态.code();
+    let code_photo_cat = omni_core::concepts::Concept::摄影照片细分.code();
+    let code_text_density = omni_core::concepts::Concept::文字密度.code();
+    let code_geo_location = omni_core::concepts::Concept::地理位置.code();
+    let code_author = omni_core::concepts::Concept::作者.code();
+
+    let name_geo_location = omni_core::concepts::Concept::地理位置.zh_name();
+    let name_author = omni_core::concepts::Concept::作者.zh_name();
+    let name_file_type = omni_core::concepts::Concept::文件类型.zh_name();
+    let name_document = omni_core::concepts::Concept::文档.zh_name();
+
+    // 按唯一 code 记忆化 concept_from_code 查询，并直接跳过开放自由标签 (_ext.* / user.*)，
+    // 消除数万路径段重复扫描 3,000+ 分支 Concept 枚举造成的 O(paths × depth × concepts) 热点。
+    let mut concept_cache: HashMap<String, Option<omni_core::concepts::Concept>> = HashMap::new();
+    let mut resolve_concept_cached = |code: &str| -> Option<omni_core::concepts::Concept> {
+        if code.starts_with("_ext.") || code.starts_with("user.") {
+            return None;
+        }
+        if let Some(cached) = concept_cache.get(code) {
+            return *cached;
+        }
+        let resolved = omni_core::tag_identity::concept_from_code(code);
+        concept_cache.insert(code.to_string(), resolved);
+        resolved
+    };
+
     // 2. 仅对唯一 path_id 各做一次 code_path.split('/') 建 Trie（模型 B 核心提速）：
     // path_agg 已把几十万关系行压成数千条唯一 path_id，逐行切串开销从 O(关系行数) 降为 O(唯一 path_id 数)。
     // 按 path_id 升序保证装配顺序确定（与写入顺序一致，避免 HashMap 随机序影响同码辩论归属）。
@@ -329,21 +360,6 @@ pub fn query_taxonomy_tree_fast(
         if tag_code.trim().is_empty() {
             continue;
         }
-
-        let code_content_tags = omni_core::concepts::Concept::内容标签.code();
-        let code_file_type = omni_core::concepts::Concept::文件类型.code();
-        let code_lang_seg = omni_core::concepts::Concept::语言细分.code();
-        let code_sec_level = omni_core::concepts::Concept::安全等级.code();
-        let code_proc_status = omni_core::concepts::Concept::处理状态.code();
-        let code_photo_cat = omni_core::concepts::Concept::摄影照片细分.code();
-        let code_text_density = omni_core::concepts::Concept::文字密度.code();
-        let code_geo_location = omni_core::concepts::Concept::地理位置.code();
-        let code_author = omni_core::concepts::Concept::作者.code();
-
-        let name_geo_location = omni_core::concepts::Concept::地理位置.zh_name();
-        let name_author = omni_core::concepts::Concept::作者.zh_name();
-        let name_file_type = omni_core::concepts::Concept::文件类型.zh_name();
-        let name_document = omni_core::concepts::Concept::文档.zh_name();
 
         // 悲观数据兜底 (M-3)：若 code_path 为空，回退虚拟挂载至 /{code_content_tags}/{tag_code}
         let eff_code_path = if raw_code_path.trim().is_empty() {
@@ -378,7 +394,7 @@ pub fn query_taxonomy_tree_fast(
         // 历史兼并副码泛化自愈归一（ISS-01）：将所有受控概念的副码/历史别名（如 omw.06367879.n -> omw.03833065.n,
         // omw.02104190.s -> omw.00747215.n 等）统一归一为正统受控码，杜绝同义副码与正统码分裂为兄弟节点
         for (idx, seg) in code_segs.iter_mut().enumerate() {
-            if let Some(canonical_concept) = omni_core::tag_identity::concept_from_code(seg) {
+            if let Some(canonical_concept) = resolve_concept_cached(seg) {
                 let canonical_code = canonical_concept.code();
                 if canonical_code != seg.as_str() {
                     let old_seg = seg.clone();
@@ -432,9 +448,9 @@ pub fn query_taxonomy_tree_fast(
         // 历史存量数据自愈：若前缀误被包装为 /{code_content_tags}/<subdim>/... 或 /{code_content_tags}/<root_dim>/...，
         // 门禁：只要第二段为受控维度代码（如摄影照片细分、文字密度、语言细分等）或一级根维度代码，绝对严禁作为 content_tags 的子节点，直接剥除伪 content_tags 前缀！
         if code_segs.len() > 1 && code_segs[0] == code_content_tags {
-            let is_subdim_or_root = omni_core::is_root_dimension(&code_segs[1])
+            let is_subdim_or_root = is_root_dimension_fast(&code_segs[1])
                 || omni_core::get_dimension_policy(&code_segs[1]).is_some()
-                || omni_core::tag_identity::concept_from_code(&code_segs[1])
+                || resolve_concept_cached(&code_segs[1])
                     .map_or(false, |c_concept| omni_core::get_dimension_policy(c_concept.code()).is_some())
                 || code_segs[1] == code_lang_seg
                 || code_segs[1] == "builtin.language_segmentation"
@@ -502,9 +518,9 @@ pub fn query_taxonomy_tree_fast(
         }
 
         // 受控根维度封闭性与排他门禁 (Spec v2.0 不变式 1 & 不变式 2)
-        if !omni_core::is_root_dimension(&code_segs[0]) && code_segs[0] != code_content_tags {
+        if !is_root_dimension_fast(&code_segs[0]) && code_segs[0] != code_content_tags {
             let is_subdim = omni_core::get_dimension_policy(&code_segs[0]).is_some()
-                || omni_core::tag_identity::concept_from_code(&code_segs[0])
+                || resolve_concept_cached(&code_segs[0])
                     .map_or(false, |c_concept| omni_core::get_dimension_policy(c_concept.code()).is_some())
                 || code_segs[0] == code_photo_cat
                 || code_segs[0] == code_text_density;

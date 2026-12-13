@@ -520,6 +520,18 @@ pub(crate) fn is_fts_only_quick_check_message(msg: &str) -> bool {
     found_fts
 }
 
+/// 判定单条 `PRAGMA quick_check` 返回消息是否属于非损坏类的运行期/只读/锁竞争/I/O 错误
+/// （例如 SQLite FTS5 在只读连接下校验 `contentless_delete=1` 返回 `attempt to write a readonly database`），
+/// 此类消息严禁误判为 `corrupt` 或 `fts_index_corrupt`，必须保守映射为 `busy_or_unavailable`。
+fn is_non_corrupt_runtime_quick_check_message(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("attempt to write a readonly database")
+        || lower.contains("database is locked")
+        || lower.contains("database table is locked")
+        || lower.contains("disk i/o error")
+        || lower.contains("out of memory")
+}
+
 /// 将 `PRAGMA quick_check(1)` 及其按需追加的 `PRAGMA quick_check(100)` 结果映射为保守状态
 pub(crate) fn classify_quick_check_rows<F>(
     real_path_str: String,
@@ -544,11 +556,23 @@ where
         );
     }
 
+    if first_rows
+        .iter()
+        .any(|r| is_non_corrupt_runtime_quick_check_message(r))
+    {
+        return DbQuickCheckResponse::busy(real_path_str, first_rows.join("; "));
+    }
+
     // 若首次错误均指向 files_*_fts*，追加执行 quick_check(100) 核验是否纯 FTS 损坏
     if first_rows.iter().all(|r| is_fts_only_quick_check_message(r)) {
         return match recheck_100() {
             Ok(rows_100) => {
-                if rows_100.len() == 1 && rows_100[0].eq_ignore_ascii_case("ok") {
+                if rows_100
+                    .iter()
+                    .any(|r| is_non_corrupt_runtime_quick_check_message(r))
+                {
+                    DbQuickCheckResponse::busy(real_path_str, rows_100.join("; "))
+                } else if rows_100.len() == 1 && rows_100[0].eq_ignore_ascii_case("ok") {
                     // 并发修复或 checkpoint 导致瞬态恢复：保守返回 busy_or_unavailable（不误判 corrupt 且不缓存）
                     DbQuickCheckResponse::busy(
                         real_path_str,
@@ -636,10 +660,29 @@ fn query_pragma_quick_check(conn: &rusqlite::Connection, max_errors: usize) -> a
     Ok(out)
 }
 
+/// 打开 `PRAGMA quick_check` 专用短生命周期连接：
+/// 1. 优先以 `SQLITE_OPEN_READ_WRITE | SQLITE_OPEN_NO_MUTEX`（不含 `SQLITE_OPEN_CREATE`，绝不新建文件）
+///    打开且不设 `PRAGMA query_only = ON`：SQLite 3.45+ 在执行 `PRAGMA quick_check` 校验
+///    `contentless_delete=1` FTS5 虚表时，其内部 `fts5Integrity` 校验会受 `SQLITE_READONLY` / `query_only`
+///    拦截而报 `attempt to write a readonly database`。本连接仅执行只读 `PRAGMA quick_check(...)` 后立即 Drop，
+///    绝不执行任何业务写 SQL，同时允许 SQLite 正常映射 WAL `-shm` 并完成 FTS5 完整性校验；
+/// 2. 若底层文件为 OS 只读权限导致 `READ_WRITE` 打开失败，自动回退 `open_omni_readonly_connection`。
+fn open_quick_check_connection(real_path: &Path) -> anyhow::Result<rusqlite::Connection> {
+    let rw_flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    match rusqlite::Connection::open_with_flags(real_path, rw_flags) {
+        Ok(conn) => {
+            conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+            Ok(conn)
+        }
+        Err(_) => open_omni_readonly_connection(real_path),
+    }
+}
+
 /// 在短生命周期只读连接上执行 `PRAGMA quick_check(1)` 并立即 Drop 连接
 pub fn run_quick_check_on_path(real_path: &Path) -> DbQuickCheckResponse {
     let real_path_str = real_path.to_string_lossy().into_owned();
-    let conn = match open_omni_readonly_connection(real_path) {
+    let conn = match open_quick_check_connection(real_path) {
         Ok(c) => c,
         Err(err) => return map_anyhow_error_to_response(real_path_str, &err),
     };
