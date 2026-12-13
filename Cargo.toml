@@ -96,6 +96,12 @@ opt-level = 2
 [profile.dev.package.omni-pro]
 opt-level = 2
 
+[profile.dev.package.omni-server]
+opt-level = 2
+
+[profile.dev.package.omni-core]
+opt-level = 2
+
 # 快速 release 测试 profile：保留优化，使用 thin LTO 与 16 并行 codegen 大幅缩短生成 exe 耗时
 [profile.quick-release]
 inherits = "release"

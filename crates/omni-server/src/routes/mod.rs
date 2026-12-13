@@ -1,6 +1,7 @@
 //! routes/mod.rs — omni-server 子路由模块声明
 
 pub mod taxonomy;
+pub mod db_quick_check;
 pub mod vector;
 pub mod fs_search;
 pub mod modules;
