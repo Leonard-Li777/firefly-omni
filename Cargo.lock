@@ -1882,7 +1882,7 @@ dependencies = [
 
 [[package]]
 name = "ffp-crypto"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "chacha20poly1305",
  "hex",
@@ -4364,7 +4364,7 @@ dependencies = [
 
 [[package]]
 name = "omni-cleanup"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -4379,7 +4379,7 @@ dependencies = [
 
 [[package]]
 name = "omni-cli"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4398,7 +4398,7 @@ dependencies = [
 
 [[package]]
 name = "omni-core"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "anyhow",
  "ffp-crypto",
@@ -4421,7 +4421,7 @@ dependencies = [
 
 [[package]]
 name = "omni-cover"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "anyhow",
  "image",
@@ -4439,7 +4439,7 @@ dependencies = [
 
 [[package]]
 name = "omni-extract"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "anydoc",
  "anyhow",
@@ -4465,7 +4465,7 @@ dependencies = [
 
 [[package]]
 name = "omni-geo"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "flate2",
  "serde",
@@ -4474,7 +4474,7 @@ dependencies = [
 
 [[package]]
 name = "omni-hownet"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "anyhow",
  "omni-core",
@@ -4487,7 +4487,7 @@ dependencies = [
 
 [[package]]
 name = "omni-mcp"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "anyhow",
  "omni-core",
@@ -4501,7 +4501,7 @@ dependencies = [
 
 [[package]]
 name = "omni-node"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "napi",
  "napi-derive",
@@ -4514,7 +4514,7 @@ dependencies = [
 
 [[package]]
 name = "omni-pro"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -4554,7 +4554,7 @@ dependencies = [
 
 [[package]]
 name = "omni-pro-stub"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4568,7 +4568,7 @@ dependencies = [
 
 [[package]]
 name = "omni-search"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "anyhow",
  "kodama",
@@ -4582,7 +4582,7 @@ dependencies = [
 
 [[package]]
 name = "omni-server"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -4622,7 +4622,7 @@ dependencies = [
 
 [[package]]
 name = "omni-text"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -4646,7 +4646,7 @@ dependencies = [
 
 [[package]]
 name = "omni-vision"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "ahash",
  "anyhow",
