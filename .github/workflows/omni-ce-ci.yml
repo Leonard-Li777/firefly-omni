@@ -63,7 +63,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: target/sherpa-onnx-prebuilt
-          key: sherpa-onnx-prebuilt-v1.13.8-ce-${{ matrix.os }}
+          key: sherpa-onnx-prebuilt-v1.13.8-${{ matrix.os == 'windows-latest' && 'x86_64-pc-windows-msvc' || 'x86_64-unknown-linux-gnu' }}
 
       - name: 校验 sherpa-onnx 预编译缓存完整性（防空目录命中 rust-cache 指纹导致 panic）
         shell: bash
@@ -121,6 +121,8 @@ jobs:
 
       - name: 执行 CE 模式编译检查 (cargo check)
         shell: bash
+        env:
+          DOCS_RS: '1'
         run: |
           cargo check --bin firefly-omni
 
