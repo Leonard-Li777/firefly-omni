@@ -9937,20 +9937,28 @@ Page Fault 异常处理
     async fn test_cover_handler_unsupported_format_204_debug_and_real_failure_warn() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tracing::Level;
-        use tracing_subscriber::layer::SubscriberExt;
 
-        // 轻量计数 Layer：捕获当前测试局部 subscriber 的 WARN 与 DEBUG 次数
+        // 轻量 Subscriber：直接实现 tracing::Subscriber，无需引入 tracing_subscriber 依赖
         #[derive(Clone, Default)]
-        struct LevelCounterLayer {
+        struct LevelCounterSubscriber {
             warn_count: Arc<AtomicUsize>,
             debug_count: Arc<AtomicUsize>,
         }
-        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LevelCounterLayer {
-            fn on_event(
+        impl tracing::Subscriber for LevelCounterSubscriber {
+            fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+            fn record_follows_from(
                 &self,
-                event: &tracing::Event<'_>,
-                _ctx: tracing_subscriber::layer::Context<'_, S>,
+                _span: &tracing::span::Id,
+                _follows: &tracing::span::Id,
             ) {
+            }
+            fn event(&self, event: &tracing::Event<'_>) {
                 match *event.metadata().level() {
                     Level::WARN => {
                         self.warn_count.fetch_add(1, Ordering::SeqCst);
@@ -9961,6 +9969,8 @@ Page Fault 异常处理
                     _ => {}
                 }
             }
+            fn enter(&self, _span: &tracing::span::Id) {}
+            fn exit(&self, _span: &tracing::span::Id) {}
         }
 
         // 1. 静态工具函数核验（Open-Core 与 Pro 构建均运行）
@@ -9982,10 +9992,9 @@ Page Fault 异常处理
 
         // 2a. 非白名单无封面格式（.lrc / .txt）-> 204 且零 WARN、有 DEBUG
         for sample in ["C:\\nonexistent\\lyrics.lrc", "C:\\nonexistent\\notes.txt"] {
-            let layer = LevelCounterLayer::default();
-            let warns = Arc::clone(&layer.warn_count);
-            let debugs = Arc::clone(&layer.debug_count);
-            let subscriber = tracing_subscriber::registry().with(layer);
+            let subscriber = LevelCounterSubscriber::default();
+            let warns = Arc::clone(&subscriber.warn_count);
+            let debugs = Arc::clone(&subscriber.debug_count);
             let _guard = tracing::subscriber::set_default(subscriber);
 
             let resp = cover_handler(
@@ -10004,9 +10013,8 @@ Page Fault 异常处理
 
         // 2b. 受支持格式（.pdf）真实渲染失败 -> 204 且保留 WARN
         {
-            let layer = LevelCounterLayer::default();
-            let warns = Arc::clone(&layer.warn_count);
-            let subscriber = tracing_subscriber::registry().with(layer);
+            let subscriber = LevelCounterSubscriber::default();
+            let warns = Arc::clone(&subscriber.warn_count);
             let _guard = tracing::subscriber::set_default(subscriber);
 
             let resp = cover_handler(

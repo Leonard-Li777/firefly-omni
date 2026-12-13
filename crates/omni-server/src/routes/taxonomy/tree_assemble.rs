@@ -21,6 +21,16 @@ pub(super) struct TrieNode {
     pub sememe_category: Option<u8>,
 }
 
+/// 受控根维度快路径判定：开放自由标签（`_ext.*` / `user.*`）恒非受控根维度，
+/// 短路避免在 6,000+ 节点建树热路径上触发 `omni_core::is_root_dimension` 内部多轮 Concept 枚举全表匹配。
+#[inline]
+pub(super) fn is_root_dimension_fast(code: &str) -> bool {
+    if code.starts_with("_ext.") || code.starts_with("user.") {
+        return false;
+    }
+    omni_core::is_root_dimension(code)
+}
+
 /// 节点结构转换辅助函数
 pub(super) fn convert_trie_node_to_taxonomy_node(
     node: &TrieNode,
@@ -41,7 +51,7 @@ pub(super) fn convert_trie_node_to_taxonomy_node(
 
     let display_name = if let Some(n) = resolved_names.get(&node.code) {
         n.clone()
-    } else if omni_core::is_root_dimension(&node.code) || node.code.starts_with("builtin.") {
+    } else if is_root_dimension_fast(&node.code) || node.code.starts_with("builtin.") {
         let td = omni_core::tag_identity::tag_display(&node.code, lang);
         if lang.starts_with("zh")
             && td.is_ascii()
@@ -232,7 +242,7 @@ pub(super) fn build_trie_subtree(
     // 内容标签分支内单传空目录紧凑坍缩 (Zero-Entropy Node Collapse)
     if policy == TaxonomyFoldPolicy::Keep
         && !is_root
-        && !omni_core::is_root_dimension(&node.code)
+        && !is_root_dimension_fast(&node.code)
         && node.code != omni_core::concepts::Concept::内容标签.code()
         && path.starts_with("/builtin.content_tags/")
         && node.direct_bitmap.is_empty()
@@ -386,8 +396,10 @@ pub(super) fn build_trie_subtree(
             }
 
             // 同父同名兄弟节点自愈合并 (Sibling Deduplication Axiom / ISS-01)
-            // 第三元 `extra`：无位图（祖先折叠重挂）节点贡献的计数，与位图并集计数相加，防混合合并丢计数
-            let mut sibling_map: BTreeMap<String, (TaxonomyNode, roaring::RoaringBitmap, usize)> = BTreeMap::new();
+            // 第三元 `extra`：无位图（祖先折叠重挂）节点贡献的计数，与位图并集计数相加，防混合合并丢计数；
+            // 第四元 `had_merge`：仅当发生兄弟合并并追加子节点时才触发一次 `dedup_and_sort_children`，
+            // 未发生合并的子树在底层 `build_trie_subtree` 返回时已是有序且无重名，无需每层重复整树遍历。
+            let mut sibling_map: BTreeMap<String, (TaxonomyNode, roaring::RoaringBitmap, usize, bool)> = BTreeMap::new();
             for (child, child_bm) in current_children {
                 let key = if !child.name.trim().is_empty() {
                     child.name.trim().to_string()
@@ -395,11 +407,17 @@ pub(super) fn build_trie_subtree(
                     child.code.clone()
                 };
                 if let Some(existing) = sibling_map.get_mut(&key) {
+                    existing.3 = true;
                     // 优先保留受控正统码作为合并后的主节点 code，防止副码节点吞并正统码节点后导致下游 codePath/viaParentCode 错位
-                    let existing_is_canonical = omni_core::tag_identity::concept_from_code(&existing.0.code)
-                        .map_or(false, |concept_item| concept_item.code() == existing.0.code);
-                    let child_is_canonical = omni_core::tag_identity::concept_from_code(&child.code)
-                        .map_or(false, |concept_item| concept_item.code() == child.code);
+                    let is_canonical_code = |c: &str| -> bool {
+                        if c.starts_with("_ext.") || c.starts_with("user.") {
+                            return false;
+                        }
+                        omni_core::tag_identity::concept_from_code(c)
+                            .map_or(false, |concept_item| concept_item.code() == c)
+                    };
+                    let existing_is_canonical = is_canonical_code(&existing.0.code);
+                    let child_is_canonical = is_canonical_code(&child.code);
                     let old_existing_code = existing.0.code.clone();
                     let old_child_code = child.code.clone();
                     let realign_parent = |node: &mut TaxonomyNode, old_code: &str, new_code: &str| {
@@ -451,13 +469,15 @@ pub(super) fn build_trie_subtree(
                     }
                 } else {
                     let extra = if child_bm.is_empty() { child.file_count } else { 0 };
-                    sibling_map.insert(key, (child, child_bm, extra));
+                    sibling_map.insert(key, (child, child_bm, extra, false));
                 }
             }
             let mut current_children_clean: Vec<TaxonomyNode> = sibling_map
                 .into_values()
-                .map(|(mut n, _, _)| {
-                    dedup_and_sort_children(&mut n.children, include_files);
+                .map(|(mut n, _, _, had_merge)| {
+                    if had_merge {
+                        dedup_and_sort_children(&mut n.children, include_files);
+                    }
                     n
                 })
                 .collect();
