@@ -81,12 +81,16 @@ pub fn set_safe_dll_directory(_sub_dir: &str) -> bool {
 
 static DIRECTML_DISABLED: AtomicBool = AtomicBool::new(false);
 static DIRECTML_DISABLE_REASON: OnceLock<String> = OnceLock::new();
+static COREML_DISABLED: AtomicBool = AtomicBool::new(false);
+static CUDA_DISABLED: AtomicBool = AtomicBool::new(false);
 
 /// 置位 DML 全局降级闸（warmup / 运行期 DML 故障的唯一入口）
 ///
 /// 幂等：仅首次置位输出 warn（携带原因），后续重复触发降级为 debug，防止高频故障刷屏。
 pub fn disable_directml(reason: &str) {
-    let first_trip = !DIRECTML_DISABLED.swap(true, Ordering::SeqCst);
+    let first_trip = DIRECTML_DISABLED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok();
     if first_trip {
         let _ = DIRECTML_DISABLE_REASON.set(reason.to_string());
         tracing::warn!(
@@ -103,12 +107,78 @@ pub fn disable_directml(reason: &str) {
 
 /// 查询 DML 全局降级闸状态
 pub fn directml_disabled() -> bool {
-    DIRECTML_DISABLED.load(Ordering::SeqCst)
+    DIRECTML_DISABLED.load(Ordering::Acquire)
 }
 
 /// 查询 DML 降级闸首次置位原因（未置位时为 None）
 pub fn directml_disable_reason() -> Option<&'static str> {
     DIRECTML_DISABLE_REASON.get().map(|s| s.as_str())
+}
+
+/// 置位 CoreML 全局降级闸（进程级单调闸，DEC-01 休眠切缝）
+pub fn disable_coreml(reason: &str) {
+    let first_trip = COREML_DISABLED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok();
+    if first_trip {
+        tracing::warn!(
+            "OmniOrtRuntime: CoreML 全局降级闸已置位，进程内不再尝试 CoreML —— 原因: {}",
+            reason
+        );
+    } else {
+        tracing::debug!(
+            "OmniOrtRuntime: CoreML 降级闸已处于置位状态（重复触发，原因: {}）",
+            reason
+        );
+    }
+}
+
+/// 查询 CoreML 全局降级闸状态
+pub fn coreml_disabled() -> bool {
+    COREML_DISABLED.load(Ordering::Acquire)
+}
+
+/// 置位 CUDA 全局降级闸（进程级单调闸，DEC-01 休眠切缝）
+pub fn disable_cuda(reason: &str) {
+    let first_trip = CUDA_DISABLED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok();
+    if first_trip {
+        tracing::warn!(
+            "OmniOrtRuntime: CUDA 全局降级闸已置位，进程内不再尝试 CUDA —— 原因: {}",
+            reason
+        );
+    } else {
+        tracing::debug!(
+            "OmniOrtRuntime: CUDA 降级闸已处于置位状态（重复触发，原因: {}）",
+            reason
+        );
+    }
+}
+
+/// 查询 CUDA 全局降级闸状态
+pub fn cuda_disabled() -> bool {
+    CUDA_DISABLED.load(Ordering::Acquire)
+}
+
+/// 按硬件 EP 身份查询对应平台降级闸状态（跨平台严格隔离）
+pub fn hw_ep_disabled(origin: SessionEpOrigin) -> bool {
+    match origin {
+        SessionEpOrigin::DirectMl => directml_disabled(),
+        SessionEpOrigin::CoreMl => coreml_disabled(),
+        SessionEpOrigin::Cuda => cuda_disabled(),
+        SessionEpOrigin::Cpu => false,
+    }
+}
+
+/// 按硬件 EP 身份置位对应平台降级闸（`Cpu` 分支严格 no-op）
+pub fn disable_hw_ep(origin: SessionEpOrigin, reason: &str) {
+    match origin {
+        SessionEpOrigin::DirectMl => disable_directml(reason),
+        SessionEpOrigin::CoreMl => disable_coreml(reason),
+        SessionEpOrigin::Cuda => disable_cuda(reason),
+        SessionEpOrigin::Cpu => {}
+    }
 }
 
 /// 测试辅助：复位全局降级闸
@@ -120,7 +190,14 @@ pub fn directml_disable_reason() -> Option<&'static str> {
 /// `OnceLock` 原因无法清空，测试只断言布尔闸；多测试并发触碰闸时须持有测试互斥锁串行化。
 #[doc(hidden)]
 pub fn reset_directml_gate_for_test() {
-    DIRECTML_DISABLED.store(false, Ordering::SeqCst);
+    DIRECTML_DISABLED.store(false, Ordering::Release);
+}
+
+/// 测试辅助：复位非 Windows 平台降级闸（CoreML / CUDA）
+#[cfg(test)]
+pub fn reset_non_windows_ep_gates_for_test() {
+    COREML_DISABLED.store(false, Ordering::Release);
+    CUDA_DISABLED.store(false, Ordering::Release);
 }
 
 // ============================================================================
@@ -143,16 +220,161 @@ pub enum EpPolicy {
     CpuOnly,
 }
 
+/// 目标操作系统抽象（纯值类型，用于跨平台 EP 阶梯单测切缝）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetPlatform {
+    Windows,
+    MacOs,
+    Linux,
+    Other,
+}
+
+impl TargetPlatform {
+    pub const fn current() -> Self {
+        #[cfg(target_os = "windows")]
+        {
+            Self::Windows
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Self::MacOs
+        }
+        #[cfg(target_os = "linux")]
+        {
+            Self::Linux
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+        {
+            Self::Other
+        }
+    }
+}
+
 /// EP 阶梯节点（纯值类型，便于单测断言阶梯顺序，不依赖真实 DLL 与 GPU）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EpKind {
     /// DirectML 硬件加速
     DirectMl,
+    /// macOS CoreML 硬件加速（DEC-01 休眠切缝）
+    CoreMl,
+    /// Linux CUDA 硬件加速（DEC-01 休眠切缝）
+    Cuda,
     /// 纯 CPU 多线程兜底
     Cpu,
 }
 
-/// 纯函数：按策略与探测结果解析 Windows 侧 EP 候选阶梯（T1 单测切缝）
+/// 会话实际绑定的执行后端身份（本次 Session 构建时成功注册的首选 EP 身份）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionEpOrigin {
+    Cpu,
+    DirectMl,
+    CoreMl,
+    Cuda,
+}
+
+impl SessionEpOrigin {
+    pub const fn is_hardware(self) -> bool {
+        !matches!(self, Self::Cpu)
+    }
+}
+
+impl From<EpKind> for SessionEpOrigin {
+    fn from(kind: EpKind) -> Self {
+        match kind {
+            EpKind::DirectMl => Self::DirectMl,
+            EpKind::CoreMl => Self::CoreMl,
+            EpKind::Cuda => Self::Cuda,
+            EpKind::Cpu => Self::Cpu,
+        }
+    }
+}
+
+/// 单次构建周期内的 EP 决策快照（消除重复探测与状态漂移）
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EpDecision {
+    platform: TargetPlatform,
+    policy: EpPolicy,
+    candidates: Vec<EpKind>,
+}
+
+/// 跨平台白名单强校验（纯函数切缝；单调性契约：只降不升，`f(_, _, CpuOnly)` 恒返回 `CpuOnly`）
+///
+/// - `Windows`：逐字保留既有 `DML_ALLOWLIST_MODELS` 匹配规则，确保 Windows DirectML 零回归；
+/// - `MacOs` / `Linux` / `Other`（DEC-01）：本期统一收口返回 `EpPolicy::CpuOnly`，待基准包达标后单点放行；
+/// - 仅对 `path.file_name().and_then(|n| n.to_str())` 匹配；`None` 或非 UTF-8 保守拒绝并返回 `EpPolicy::CpuOnly`。
+pub fn normalize_ep_policy_for_platform(
+    platform: TargetPlatform,
+    path: &Path,
+    policy: EpPolicy,
+) -> EpPolicy {
+    if policy == EpPolicy::CpuOnly {
+        return EpPolicy::CpuOnly;
+    }
+
+    let Some(file_name) = path.file_name().and_then(|f| f.to_str()) else {
+        tracing::warn!(
+            "OmniOrtRuntime: 模型路径 {:?} 缺少合法 UTF-8 文件名，保守降级为纯 CPU 策略 (platform={:?})",
+            path,
+            platform
+        );
+        return EpPolicy::CpuOnly;
+    };
+
+    match platform {
+        TargetPlatform::Windows => {
+            // 【工单 04/05/06 & P2 扩档门禁：DML 白名单强校验 — 逐字保留】
+            let is_allowed = file_name.starts_with("vision_encoder")
+                || file_name.starts_with("vision_model")
+                || (file_name.starts_with("visual.") && file_name.ends_with(".ffpc"))
+                || (file_name.starts_with("text.") && file_name.ends_with(".ffpc"))
+                || file_name == "model_q4.onnx"
+                || file_name == "model.onnx"
+                || file_name.starts_with("moss_audio_tokenizer_decode");
+            if !is_allowed {
+                tracing::warn!(
+                    "OmniOrtRuntime: 模型 {:?} 不在 DML_ALLOWLIST_MODELS 白名单中，强制打回纯 CPU 策略",
+                    path
+                );
+                EpPolicy::CpuOnly
+            } else {
+                EpPolicy::DmlAllowlist
+            }
+        }
+        TargetPlatform::MacOs | TargetPlatform::Linux | TargetPlatform::Other => {
+            // DEC-01：非 Windows 本期统一收口纯 CPU，避免无基准验证的 CoreML/CUDA 注入
+            tracing::debug!(
+                "OmniOrtRuntime: 非 Windows 平台 ({:?}) 按 DEC-01 白名单收口为纯 CPU 策略 (model={:?})",
+                platform,
+                path
+            );
+            EpPolicy::CpuOnly
+        }
+    }
+}
+
+/// 纯函数：跨平台 EP 候选阶梯解析器
+///
+/// - 任意平台下 `EpPolicy::CpuOnly` 恒返回 `[EpKind::Cpu]`；
+/// - 硬件 EP 探测不可用（`!hw_probe_ok`）或对应平台降级闸已置位（`hw_disabled`）时恒返回 `[EpKind::Cpu]`；
+/// - `Other` 平台恒返回 `[EpKind::Cpu]`。
+pub fn resolve_platform_ep_candidates(
+    platform: TargetPlatform,
+    policy: EpPolicy,
+    hw_probe_ok: bool,
+    hw_disabled: bool,
+) -> Vec<EpKind> {
+    if policy == EpPolicy::CpuOnly || !hw_probe_ok || hw_disabled {
+        return vec![EpKind::Cpu];
+    }
+    match platform {
+        TargetPlatform::Windows => vec![EpKind::DirectMl, EpKind::Cpu],
+        TargetPlatform::MacOs => vec![EpKind::CoreMl, EpKind::Cpu],
+        TargetPlatform::Linux => vec![EpKind::Cuda, EpKind::Cpu],
+        TargetPlatform::Other => vec![EpKind::Cpu],
+    }
+}
+
+/// 纯函数：按策略与探测结果解析 Windows 侧 EP 候选阶梯（T1 单测切缝，向后兼容）
 ///
 /// - `dml_probe_ok`：预探确认运行时 B 具备 DML 导出符号且 API 契约通过；
 /// - `dml_disabled`：全局降级闸状态（先查闸再探测，闸置位后阶梯恒为纯 CPU）。
@@ -163,12 +385,91 @@ pub fn resolve_ep_candidates(
     dml_probe_ok: bool,
     dml_disabled: bool,
 ) -> Vec<EpKind> {
-    match policy {
-        EpPolicy::DmlAllowlist if dml_probe_ok && !dml_disabled => {
-            vec![EpKind::DirectMl, EpKind::Cpu]
+    resolve_platform_ep_candidates(
+        TargetPlatform::Windows,
+        policy,
+        dml_probe_ok,
+        dml_disabled,
+    )
+}
+
+/// 内部确定性硬件 EP 构造器（仅消费单次采样后的 EpDecision.candidates）
+fn hardware_eps_for_candidates(
+    platform: TargetPlatform,
+    candidates: &[EpKind],
+) -> Vec<ort::execution_providers::ExecutionProviderDispatch> {
+    #[allow(unused_mut)]
+    let mut eps = Vec::new();
+    for &kind in candidates {
+        match (platform, kind) {
+            (TargetPlatform::Windows, EpKind::DirectMl) => {
+                #[cfg(target_os = "windows")]
+                {
+                    eps.push(
+                        ort::execution_providers::DirectMLExecutionProvider::default().build(),
+                    );
+                }
+            }
+            (TargetPlatform::MacOs, EpKind::CoreMl) => {
+                #[cfg(target_os = "macos")]
+                {
+                    eps.push(ort::execution_providers::CoreMLExecutionProvider::default().build());
+                }
+            }
+            (TargetPlatform::Linux, EpKind::Cuda) => {
+                #[cfg(target_os = "linux")]
+                {
+                    eps.push(ort::execution_providers::CUDAExecutionProvider::default().build());
+                }
+            }
+            (_, EpKind::Cpu) | _ => {}
         }
-        _ => vec![EpKind::Cpu],
     }
+    eps
+}
+
+/// 当硬件候选构造出的 dispatch 列表为空时，视为探测不可用并直接落入 `[EpKind::Cpu]`（绝不置闸）
+fn effective_candidates_for_dispatch(candidates: &[EpKind], dispatch_len: usize) -> Vec<EpKind> {
+    if dispatch_len == 0 && candidates.iter().any(|&k| k != EpKind::Cpu) {
+        vec![EpKind::Cpu]
+    } else {
+        candidates.to_vec()
+    }
+}
+
+/// 构建期候选迭代与 CPU 反证置闸纯逻辑切缝（私有，便于跨平台单测直接注入硬件失败/CPU 成功闭包）
+fn build_with_fallback_with_hook<S, E, F, H>(
+    candidates: &[EpKind],
+    mut build_ep: F,
+    on_hw_fallback: H,
+) -> Result<(S, SessionEpOrigin), E>
+where
+    F: FnMut(EpKind) -> Result<S, E>,
+    H: FnOnce(SessionEpOrigin, &str),
+    E: std::fmt::Debug,
+{
+    let mut failed_hw: Option<(SessionEpOrigin, String)> = None;
+    for &kind in candidates {
+        if kind == EpKind::Cpu {
+            break;
+        }
+        let origin = SessionEpOrigin::from(kind);
+        match build_ep(kind) {
+            Ok(session) => return Ok((session, origin)),
+            Err(err) => {
+                let reason = format!("构建期 {:?} EP 失败: {:?}", origin, err);
+                tracing::warn!("OmniOrtRuntime: {}，阶梯降级为纯 CPU", reason);
+                if failed_hw.is_none() {
+                    failed_hw = Some((origin, reason));
+                }
+            }
+        }
+    }
+    let cpu_session = build_ep(EpKind::Cpu)?;
+    if let Some((origin, reason)) = failed_hw {
+        on_hw_fallback(origin, &reason);
+    }
+    Ok((cpu_session, SessionEpOrigin::Cpu))
 }
 
 // ============================================================================
@@ -1196,69 +1497,135 @@ impl OmniOrtRuntime {
         Self::preferred_hardware_eps_for(EpPolicy::DmlAllowlist)
     }
 
-    /// 按 EP 策略档位获取硬件加速候选（先查降级闸，再按阶梯解析）
+    /// macOS CoreML 可用性保守探测（异常时返回 false，避免触发无谓初始化失败）
+    #[cfg(target_os = "macos")]
+    fn coreml_probe_ok() -> bool {
+        if coreml_disabled() {
+            return false;
+        }
+        if !matches!(RUNTIME_INIT.get(), Some(Ok(()))) {
+            return false;
+        }
+        use ort::execution_providers::ExecutionProvider;
+        ort::execution_providers::CoreMLExecutionProvider::default()
+            .is_available()
+            .unwrap_or(false)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn coreml_probe_ok() -> bool {
+        false
+    }
+
+    /// Linux CUDA 可用性保守探测（异常时返回 false）
+    #[cfg(target_os = "linux")]
+    fn cuda_probe_ok() -> bool {
+        if cuda_disabled() {
+            return false;
+        }
+        if !matches!(RUNTIME_INIT.get(), Some(Ok(()))) {
+            return false;
+        }
+        use ort::execution_providers::ExecutionProvider;
+        ort::execution_providers::CUDAExecutionProvider::default()
+            .is_available()
+            .unwrap_or(false)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn cuda_probe_ok() -> bool {
+        false
+    }
+
+    /// 单次构建周期内的 EP 决策采样（消除重复探测与状态漂移）
+    fn sample_ep_decision(path: &Path, raw_policy: EpPolicy) -> EpDecision {
+        let platform = TargetPlatform::current();
+        let policy = normalize_ep_policy_for_platform(platform, path, raw_policy);
+        Self::sample_ep_decision_normalized(platform, policy)
+    }
+
+    /// 针对无路径入参的内存构建入口（如 `build_session_from_memory`）的单次决策采样：
+    /// 非 Windows 按 DEC-01 统一收口为 `CpuOnly`，Windows 保留既有 `ep_policy` 语义。
+    fn sample_ep_decision_for_policy(raw_policy: EpPolicy) -> EpDecision {
+        let platform = TargetPlatform::current();
+        let policy = match platform {
+            TargetPlatform::Windows => raw_policy,
+            TargetPlatform::MacOs | TargetPlatform::Linux | TargetPlatform::Other => {
+                EpPolicy::CpuOnly
+            }
+        };
+        Self::sample_ep_decision_normalized(platform, policy)
+    }
+
+    fn sample_ep_decision_normalized(platform: TargetPlatform, policy: EpPolicy) -> EpDecision {
+        if policy == EpPolicy::CpuOnly {
+            return EpDecision {
+                platform,
+                policy,
+                candidates: vec![EpKind::Cpu],
+            };
+        }
+        let (hw_probe_ok, hw_disabled) = match platform {
+            TargetPlatform::Windows => (Self::directml_probe_ok(), directml_disabled()),
+            TargetPlatform::MacOs => (Self::coreml_probe_ok(), coreml_disabled()),
+            TargetPlatform::Linux => (Self::cuda_probe_ok(), cuda_disabled()),
+            TargetPlatform::Other => (false, false),
+        };
+        let candidates =
+            resolve_platform_ep_candidates(platform, policy, hw_probe_ok, hw_disabled);
+        tracing::debug!(
+            "OmniOrtRuntime: EP 决策快照 (platform={:?}, policy={:?}, hw_probe_ok={}, hw_disabled={}, candidates={:?})",
+            platform,
+            policy,
+            hw_probe_ok,
+            hw_disabled,
+            candidates
+        );
+        EpDecision {
+            platform,
+            policy,
+            candidates,
+        }
+    }
+
+    /// 按 EP 策略档位获取硬件加速候选（历史兼容 shim，生产构建入口已收口至 `EpDecision`）
     ///
-    /// Windows 阶梯（SPEC §3.2）：`DmlAllowlist` → DML（闸未置位且探测通过）→ CPU；
-    /// `CpuOnly` → 严格无硬件 EP。CUDA 轨道按 SPEC §5/§8 推迟为独立扩展包，
-    /// 随包资产不含 CUDA provider，故 Windows 侧不再把 CUDA 列入阶梯。
-    /// macOS CoreML / Linux CUDA 分支本期不纳入 AC，保持历史行为不变。
+    /// - Windows：保持既有 DirectML 兼容行为，`CpuOnly` 恒返回空 `Vec`；
+    /// - 非 Windows（DEC-01 物理封堵）：无条件返回空 `Vec`，杜绝绕过白名单注入 CoreML/CUDA。
+    #[doc(hidden)]
     pub fn preferred_hardware_eps_for(
         policy: EpPolicy,
     ) -> Vec<ort::execution_providers::ExecutionProviderDispatch> {
-        let mut eps = Vec::new();
-
         #[cfg(target_os = "windows")]
         {
-            let ladder = resolve_ep_candidates(policy, Self::directml_probe_ok(), directml_disabled());
-            for kind in ladder {
-                if kind == EpKind::DirectMl {
-                    // 门控收紧：is_available 必须明确为 true 才入列，杜绝纯 CPU DLL 被误判
-                    eps.push(
-                        ort::execution_providers::DirectMLExecutionProvider::default().build(),
-                    );
-                    tracing::debug!(
-                        "OmniOrtRuntime: DML 进入 EP 阶梯（policy={:?}，闸={}）",
-                        policy,
-                        if directml_disabled() { "已置位" } else { "未置位" }
-                    );
-                }
-            }
+            let ladder =
+                resolve_ep_candidates(policy, Self::directml_probe_ok(), directml_disabled());
+            let eps = hardware_eps_for_candidates(TargetPlatform::Windows, &ladder);
             if eps.is_empty() {
-                // 显式上报分档落点：严禁静默回退 CPU 后在日志中不可见
                 tracing::debug!(
                     "OmniOrtRuntime: EP 阶梯无硬件加速候选（policy={:?}，闸={}），走纯 CPU",
                     policy,
                     if directml_disabled() { "已置位" } else { "未置位" }
                 );
+            } else {
+                tracing::debug!(
+                    "OmniOrtRuntime: DML 进入 EP 阶梯（policy={:?}，闸={}）",
+                    policy,
+                    if directml_disabled() { "已置位" } else { "未置位" }
+                );
             }
+            eps
         }
 
-        #[cfg(target_os = "macos")]
+        #[cfg(not(target_os = "windows"))]
         {
-            use ort::execution_providers::ExecutionProvider;
-            let _ = policy;
-            let coreml_ep = ort::execution_providers::CoreMLExecutionProvider::default();
-            if coreml_ep.is_available().unwrap_or(true) {
-                eps.push(coreml_ep.build());
-            }
+            tracing::debug!(
+                "OmniOrtRuntime: 非 Windows 兼容 shim preferred_hardware_eps_for 按 DEC-01 物理返回空候选 (platform={:?}, policy={:?})",
+                TargetPlatform::current(),
+                policy
+            );
+            Vec::new()
         }
-
-        #[cfg(target_os = "linux")]
-        {
-            use ort::execution_providers::ExecutionProvider;
-            let _ = policy;
-            let cuda_ep = ort::execution_providers::CUDAExecutionProvider::default();
-            if cuda_ep.is_available().unwrap_or(false) {
-                eps.push(cuda_ep.build());
-            }
-        }
-
-        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-        {
-            let _ = policy;
-        }
-
-        eps
     }
 
     /// 获取首选硬件加速 Execution Provider (向后兼容)
@@ -1335,10 +1702,10 @@ impl OmniOrtRuntime {
         // 会直接终止进程，绝不能让「静默降级」演变成进程崩溃。
         Self::ensure_bound_for_session()?;
         let path = model_path.as_ref();
-        let (session, used_dml) = Self::build_with_policy(path, tier, ep_policy, intra_threads)?;
+        let (session, origin) = Self::build_with_policy(path, tier, ep_policy, intra_threads)?;
         finalize_warmup_with_fallback(
             session,
-            used_dml,
+            origin,
             warmup,
             || Self::build_cpu_session(path, intra_threads),
             path,
@@ -1350,39 +1717,9 @@ impl OmniOrtRuntime {
         Self::init().map_err(ort::Error::new)
     }
 
-    /// 按策略构建会话，返回 `(Session, 是否 DML 会话)`
-    ///
-    /// Windows：走 DML/CPU 分档阶梯（DML 分支施加 DML 专属配置）；
-    /// 非 Windows：沿用历史平台 EP 阶梯（macOS CoreML / Linux CUDA），本期不参与 DML 分档，
-    /// 因此 `used_dml` 恒为 false（warmup 失败按模型损坏语义上抛，不置 DML 闸）。
-    /// DML 白名单策略校验：仅允许明确列入白名单的视觉/音频模型走 DirectML
-    fn normalize_ep_policy(path: &Path, mut policy: EpPolicy) -> EpPolicy {
-        // 【工单 04/05/06 & P2 扩档门禁：DML 白名单强校验】
-        // 任何声明 DmlAllowlist 的模型路径必须属于 DML_ALLOWLIST_MODELS 事实源规范：
-        // - v1 视觉塔：vision_encoder*.onnx、vision_model*.onnx、加密 visual.*.ffpc
-        // - v1 音频解码：moss_audio_tokenizer_decode*
-        // - P2 多模态文本投影塔（经 SPEC §3.2 实测 seq144 加速 1.81x~1.95x、max_abs=1e-6，
-        //   仅用于 EmbeddingGemma 独立多模态投影看门狗；短文本检索塔仍严格走 EpPolicy::CpuOnly）：
-        //   加密 text.*.ffpc、model_q4.onnx、model.onnx
-        // 违规非白名单模型严禁走 DML，强制降级为 CpuOnly 并打印警告。
-        if policy == EpPolicy::DmlAllowlist {
-            let file_name = path.file_name().and_then(|f| f.to_str()).unwrap_or("");
-            let is_allowed = file_name.starts_with("vision_encoder")
-                || file_name.starts_with("vision_model")
-                || (file_name.starts_with("visual.") && file_name.ends_with(".ffpc"))
-                || (file_name.starts_with("text.") && file_name.ends_with(".ffpc"))
-                || file_name == "model_q4.onnx"
-                || file_name == "model.onnx"
-                || file_name.starts_with("moss_audio_tokenizer_decode");
-            if !is_allowed {
-                tracing::warn!(
-                    "OmniOrtRuntime: 模型 {:?} 不在 DML_ALLOWLIST_MODELS 白名单中，强制打回纯 CPU 策略",
-                    path
-                );
-                policy = EpPolicy::CpuOnly;
-            }
-        }
-        policy
+    /// 跨平台白名单策略校验：委托给 `normalize_ep_policy_for_platform(TargetPlatform::current(), ...)`
+    fn normalize_ep_policy(path: &Path, policy: EpPolicy) -> EpPolicy {
+        normalize_ep_policy_for_platform(TargetPlatform::current(), path, policy)
     }
 
     /// 内存加载互斥锁：防止多模型并发从内存构建 Session 触发轻薄本 OOM 崩溃
@@ -1393,49 +1730,43 @@ impl OmniOrtRuntime {
 
     fn build_with_policy(
         path: &Path,
-        tier: ModelTier,
+        _tier: ModelTier,
         policy: EpPolicy,
         intra_threads: usize,
-    ) -> Result<(ort::session::Session, bool), ort::Error> {
-        let policy = Self::normalize_ep_policy(path, policy);
+    ) -> Result<(ort::session::Session, SessionEpOrigin), ort::Error> {
+        let decision = Self::sample_ep_decision(path, policy);
+        let hw_dispatches = hardware_eps_for_candidates(decision.platform, &decision.candidates);
+        let effective = effective_candidates_for_dispatch(&decision.candidates, hw_dispatches.len());
+        let mut dispatch_iter = hw_dispatches.into_iter();
 
-        if !cfg!(target_os = "windows") {
-            let eps = Self::preferred_hardware_eps_for(policy);
-            let session = Self::build_session_with_eps_internal(path, tier, eps, intra_threads)?;
-            return Ok((session, false));
-        }
+        let (session, origin) = build_with_fallback_with_hook(
+            &effective,
+            |kind| match kind {
+                EpKind::DirectMl => {
+                    let _ = dispatch_iter.next();
+                    Self::build_dml_session(path, intra_threads)
+                }
+                EpKind::CoreMl | EpKind::Cuda => {
+                    let ep = dispatch_iter
+                        .next()
+                        .ok_or_else(|| ort::Error::new("硬件 EP dispatch 缺失"))?
+                        .error_on_failure();
+                    let b = Self::apply_cpu_builder_options(intra_threads)?;
+                    b.with_execution_providers([ep])?.commit_from_file(path)
+                }
+                EpKind::Cpu => Self::build_cpu_session(path, intra_threads),
+            },
+            disable_hw_ep,
+        )?;
 
-        for kind in resolve_ep_candidates(policy, Self::directml_probe_ok(), directml_disabled()) {
-            match kind {
-                EpKind::Cpu => break,
-                EpKind::DirectMl => match Self::build_dml_session(path, intra_threads) {
-                    Ok(session) => {
-                        tracing::debug!(
-                            "OmniOrtRuntime: 成功构建 DirectML Session (model={}, policy={:?})",
-                            path.display(),
-                            policy
-                        );
-                        return Ok((session, true));
-                    }
-                    Err(err) => {
-                        // 构建期第一段失败：显式降级为纯 CPU（阶梯继续，非静默）
-                        tracing::warn!(
-                            "OmniOrtRuntime: DirectML Session 构建失败，阶梯降级为纯 CPU (model={}, error={:?})",
-                            path.display(),
-                            err
-                        );
-                    }
-                },
-            }
-        }
-        // 阶梯恒以 CPU 收尾（resolve_ep_candidates 保证），此处即纯 CPU 构建点
-        let session = Self::build_cpu_session(path, intra_threads)?;
         tracing::debug!(
-            "OmniOrtRuntime: 成功构建纯 CPU Session (model={}, policy={:?})",
+            "OmniOrtRuntime: Session 构建完成 (model={}, platform={:?}, policy={:?}, origin={:?})",
             path.display(),
-            policy
+            decision.platform,
+            decision.policy,
+            origin
         );
-        Ok((session, false))
+        Ok((session, origin))
     }
 
     fn apply_cpu_builder_options(
@@ -1538,6 +1869,7 @@ impl OmniOrtRuntime {
     /// 它按裸 `ExecutionProviderDispatch` 迭代、不携带 EP 身份，故无法为 DML 分支施加
     /// `with_memory_pattern(false)` / `with_parallel_execution(false)` 等 DML 专属配置。
     /// **DML 分档模型必须走 `build_session_verified`**（内部经 `build_dml_session`）。
+    #[doc(hidden)]
     pub fn build_session_with_eps_internal(
         path: &Path,
         _tier: ModelTier,
@@ -1605,7 +1937,7 @@ impl OmniOrtRuntime {
         Self::build_session_with_eps_internal(path, tier, eps, intra_threads)
     }
 
-    /// 从解密的纯内存字节切片中构建 ORT Session（支持 DirectML / CPU 阶梯与加载串行化互斥）
+    /// 从解密的纯内存字节切片中构建 ORT Session（单次采样 `EpDecision` + 构建期降级闭环与加载串行化互斥）
     pub fn build_session_from_memory(
         model_bytes: &[u8],
         _tier: ModelTier,
@@ -1615,41 +1947,35 @@ impl OmniOrtRuntime {
         Self::ensure_bound_for_session()?;
         let _guard = Self::mem_load_lock().lock().unwrap_or_else(|p| p.into_inner());
 
-        let candidates = Self::preferred_hardware_eps_for(ep_policy);
-        for (idx, ep) in candidates.into_iter().enumerate() {
-            let ep = ep.error_on_failure();
-            let res = (|| {
-                let mut b = Self::apply_cpu_builder_options(intra_threads)?;
-                b = b.with_execution_providers([ep])?;
-                b.commit_from_memory(model_bytes)
-            })();
+        let decision = Self::sample_ep_decision_for_policy(ep_policy);
+        let hw_dispatches = hardware_eps_for_candidates(decision.platform, &decision.candidates);
+        let effective = effective_candidates_for_dispatch(&decision.candidates, hw_dispatches.len());
+        let mut dispatch_iter = hw_dispatches.into_iter();
 
-            match res {
-                Ok(session) => {
-                    tracing::debug!(
-                        "OmniOrtRuntime: 成功从内存构建硬件加速 Session (ep_candidate={})",
-                        idx
-                    );
-                    return Ok(session);
+        let (session, origin) = build_with_fallback_with_hook(
+            &effective,
+            |kind| match kind {
+                EpKind::DirectMl | EpKind::CoreMl | EpKind::Cuda => {
+                    let ep = dispatch_iter
+                        .next()
+                        .ok_or_else(|| ort::Error::new("硬件 EP dispatch 缺失"))?
+                        .error_on_failure();
+                    let b = Self::apply_cpu_builder_options(intra_threads)?;
+                    b.with_execution_providers([ep])?.commit_from_memory(model_bytes)
                 }
-                Err(err) => {
-                    tracing::warn!(
-                        "OmniOrtRuntime: 内存构建硬件加速候选 EP[{}] 失败，降级下一个: {:?}",
-                        idx,
-                        err
-                    );
-                }
-            }
-        }
-
-        // 最终兜底：纯 CPU Session
-        let cpu_session = Self::build_cpu_session_from_memory(model_bytes, intra_threads)?;
+                EpKind::Cpu => Self::build_cpu_session_from_memory(model_bytes, intra_threads),
+            },
+            disable_hw_ep,
+        )?;
 
         tracing::debug!(
-            "OmniOrtRuntime: 成功从内存构建纯 CPU Session (bytes={})",
+            "OmniOrtRuntime: 成功从内存构建 Session (platform={:?}, policy={:?}, origin={:?}, bytes={})",
+            decision.platform,
+            decision.policy,
+            origin,
             model_bytes.len()
         );
-        Ok(cpu_session)
+        Ok(session)
     }
 
     /// 纯内存带白名单、DML 三段阶梯回退及实跑 warmup 定标的 Session 构建入口（对应 `.ffpc` 解密内存流）
@@ -1687,7 +2013,7 @@ impl OmniOrtRuntime {
     {
         Self::ensure_bound_for_session()?;
         // 锁定内存构建区间并在 warmup 前释放，避免 warmup 失败触发 CPU 原地重建时自锁死锁
-        let (session, used_dml) = {
+        let (session, origin) = {
             let _guard = Self::mem_load_lock().lock().unwrap_or_else(|p| p.into_inner());
             Self::build_with_policy_from_memory(
                 model_bytes,
@@ -1699,7 +2025,7 @@ impl OmniOrtRuntime {
         };
         finalize_warmup_with_fallback(
             session,
-            used_dml,
+            origin,
             warmup,
             || {
                 let _guard = Self::mem_load_lock().lock().unwrap_or_else(|p| p.into_inner());
@@ -1752,7 +2078,7 @@ impl OmniOrtRuntime {
     {
         Self::ensure_bound_for_session().map_err(|e| format!("{e}"))?;
         // 局部块闭合时立即释放首次解密缓冲与内存构建锁，消除 warmup 期间双份内存峰值
-        let (session, used_dml) = {
+        let (session, origin) = {
             let bytes = load_bytes()?;
             let _guard = Self::mem_load_lock().lock().unwrap_or_else(|p| p.into_inner());
             Self::build_with_policy_from_memory(
@@ -1766,7 +2092,7 @@ impl OmniOrtRuntime {
         };
         finalize_warmup_with_fallback(
             session,
-            used_dml,
+            origin,
             |s| warmup(s).map_err(|e| format!("{e}")),
             || {
                 let bytes = load_bytes()?;
@@ -1849,72 +2175,41 @@ impl OmniOrtRuntime {
         _tier: ModelTier,
         policy: EpPolicy,
         intra_threads: usize,
-    ) -> Result<(ort::session::Session, bool), ort::Error> {
-        let policy = Self::normalize_ep_policy(model_label, policy);
+    ) -> Result<(ort::session::Session, SessionEpOrigin), ort::Error> {
+        let decision = Self::sample_ep_decision(model_label, policy);
+        let hw_dispatches = hardware_eps_for_candidates(decision.platform, &decision.candidates);
+        let effective = effective_candidates_for_dispatch(&decision.candidates, hw_dispatches.len());
+        let mut dispatch_iter = hw_dispatches.into_iter();
 
-        if !cfg!(target_os = "windows") {
-            let candidates = Self::preferred_hardware_eps_for(policy);
-            for (idx, ep) in candidates.into_iter().enumerate() {
-                let ep = ep.error_on_failure();
-                let res = (|| {
+        let (session, origin) = build_with_fallback_with_hook(
+            &effective,
+            |kind| match kind {
+                EpKind::DirectMl => {
+                    let _ = dispatch_iter.next();
+                    Self::commit_dml_from_memory(model_bytes, intra_threads, model_label)
+                }
+                EpKind::CoreMl | EpKind::Cuda => {
+                    let ep = dispatch_iter
+                        .next()
+                        .ok_or_else(|| ort::Error::new("硬件 EP dispatch 缺失"))?
+                        .error_on_failure();
                     let b = Self::apply_cpu_builder_options(intra_threads)?;
                     b.with_execution_providers([ep])?.commit_from_memory(model_bytes)
-                })();
-                match res {
-                    Ok(session) => {
-                        tracing::debug!(
-                            "OmniOrtRuntime: 非 Windows 内存构建硬件 Session 成功 (model={}, ep_candidate={})",
-                            model_label.display(),
-                            idx
-                        );
-                        return Ok((session, false));
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            "OmniOrtRuntime: 非 Windows 内存硬件 EP[{}] 失败，降级下一个 (model={}, err={:?})",
-                            idx,
-                            model_label.display(),
-                            err
-                        );
-                    }
                 }
-            }
-            let session = Self::build_cpu_session_from_memory(model_bytes, intra_threads)?;
-            return Ok((session, false));
-        }
+                EpKind::Cpu => Self::build_cpu_session_from_memory(model_bytes, intra_threads),
+            },
+            disable_hw_ep,
+        )?;
 
-        for kind in resolve_ep_candidates(policy, Self::directml_probe_ok(), directml_disabled()) {
-            match kind {
-                EpKind::Cpu => break,
-                EpKind::DirectMl => match Self::commit_dml_from_memory(model_bytes, intra_threads, model_label) {
-                    Ok(session) => {
-                        tracing::debug!(
-                            "OmniOrtRuntime: 成功从内存构建 DirectML Session (model={}, policy={:?}, bytes={})",
-                            model_label.display(),
-                            policy,
-                            model_bytes.len()
-                        );
-                        return Ok((session, true));
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            "OmniOrtRuntime: 内存 DirectML Session 构建失败，阶梯降级为纯 CPU (model={}, error={:?})",
-                            model_label.display(),
-                            err
-                        );
-                    }
-                },
-            }
-        }
-
-        let session = Self::build_cpu_session_from_memory(model_bytes, intra_threads)?;
         tracing::debug!(
-            "OmniOrtRuntime: 成功从内存构建纯 CPU Session (model={}, policy={:?}, bytes={})",
+            "OmniOrtRuntime: 内存 Session 构建完成 (model={}, platform={:?}, policy={:?}, origin={:?}, bytes={})",
             model_label.display(),
-            policy,
+            decision.platform,
+            decision.policy,
+            origin,
             model_bytes.len()
         );
-        Ok((session, false))
+        Ok((session, origin))
     }
 
     /// DirectML 内存构建统一入口：在提交给 ORT 前，对已导入 `com.microsoft` opset 的模型
@@ -2215,7 +2510,7 @@ impl LoadedAsset {
 /// 4. 任何分支都**严禁触发熔断器**（熔断语义只保留给模型文件缺失/损坏）。
 fn finalize_warmup_with_fallback<S, E, W, R>(
     session: S,
-    used_dml: bool,
+    origin: SessionEpOrigin,
     warmup: W,
     rebuild_cpu: R,
     model: &Path,
@@ -2225,44 +2520,73 @@ where
     R: FnOnce() -> Result<S, E>,
     E: std::fmt::Debug,
 {
+    finalize_warmup_with_fallback_with_hook(
+        session,
+        origin,
+        warmup,
+        rebuild_cpu,
+        disable_hw_ep,
+        model,
+    )
+}
+
+/// 可注入置闸回调的 warmup 降级核心切缝（私有纯逻辑，彻底隔离并发单测全局状态）
+///
+/// 约束：`rebuild_cpu` 严禁捕获 `session` 或其引用，且生产调用点只能调用纯 CPU 构建入口。
+fn finalize_warmup_with_fallback_with_hook<S, E, W, R, H>(
+    session: S,
+    origin: SessionEpOrigin,
+    warmup: W,
+    rebuild_cpu: R,
+    on_hw_fallback: H,
+    model: &Path,
+) -> Result<S, E>
+where
+    W: Fn(&S) -> Result<(), E>,
+    R: FnOnce() -> Result<S, E>,
+    H: FnOnce(SessionEpOrigin, &str),
+    E: std::fmt::Debug,
+{
     match warmup(&session) {
         Ok(()) => {
-            if used_dml {
+            if origin.is_hardware() {
                 tracing::debug!(
-                    "OmniOrtRuntime: DML warmup 实跑定标通过 (model={})",
+                    "OmniOrtRuntime: {:?} warmup 实跑定标通过 (model={})",
+                    origin,
                     model.display()
                 );
             }
             Ok(session)
         }
         Err(err) => {
-            if !used_dml {
+            if !origin.is_hardware() {
                 tracing::warn!(
-                    "OmniOrtRuntime: 纯 CPU 会话 warmup 失败（非 DML 故障，不置闸不熔断，交由运行期失败路径处理）(model={}, error={:?})",
+                    "OmniOrtRuntime: 纯 CPU 会话 warmup 失败（非硬件 EP 故障，不置闸不熔断，交由运行期失败路径处理）(model={}, error={:?})",
                     model.display(),
                     err
                 );
                 return Ok(session);
             }
             let reason = format!(
-                "warmup 失败 (model={}, error={:?})",
+                "warmup 失败 (model={}, origin={:?}, error={:?})",
                 model.display(),
+                origin,
                 err
             );
             tracing::warn!(
-                "OmniOrtRuntime: DML warmup 失败，丢弃 DML 会话并原地重建纯 CPU Session 复验（严禁触发熔断器）(model={}, error={:?})",
+                "OmniOrtRuntime: {:?} warmup 失败，丢弃硬件会话并原地重建纯 CPU Session 复验（严禁触发熔断器）(model={}, error={:?})",
+                origin,
                 model.display(),
                 err
             );
-            // 先丢弃 DML 会话再重建：避免 DML 显存与 CPU 会话并存造成峰值占用翻倍
+            // 先物化 reason，再丢弃硬件会话释放显存/ANE 句柄，避免峰值占用翻倍
             drop(session);
             let cpu = match rebuild_cpu() {
                 Ok(s) => s,
                 Err(rebuild_err) => {
-                    // CPU 重建也失败：上抛 DML 侧原因（携带 model/error 上下文），
-                    // CPU 侧失败原因留在日志中，避免上层只看到一句「加载失败」
                     tracing::error!(
-                        "OmniOrtRuntime: DML warmup 失败后纯 CPU Session 重建亦失败 (model={}, rebuild_error={:?})",
+                        "OmniOrtRuntime: {:?} warmup 失败后纯 CPU Session 重建亦失败 (model={}, rebuild_error={:?})",
+                        origin,
                         model.display(),
                         rebuild_err
                     );
@@ -2271,18 +2595,20 @@ where
             };
             match warmup(&cpu) {
                 Ok(()) => {
-                    // CPU 复验通过 ⇒ 根因确属 DML，此时才置闸（避免把模型/喂参故障误判成 DML 故障）
-                    disable_directml(&reason);
+                    // CPU 复验通过 ⇒ 根因确属硬件 EP，此时才置对应平台降级闸
+                    on_hw_fallback(origin, &reason);
                     tracing::warn!(
-                        "OmniOrtRuntime: 纯 CPU 复验通过，已置 DML 降级闸并返回 CPU Session (model={})",
+                        "OmniOrtRuntime: 纯 CPU 复验通过，已置 {:?} 降级闸并返回 CPU Session (model={})",
+                        origin,
                         model.display()
                     );
                     Ok(cpu)
                 }
                 Err(cpu_err) => {
-                    // CPU 同样跑不动 ⇒ 根因不是 DML；不置闸，把 CPU 侧错误交给上层熔断语义
+                    // CPU 同样跑不动 ⇒ 根因是模型/喂参；不置闸，把 CPU 侧错误交给上层熔断语义
                     tracing::error!(
-                        "OmniOrtRuntime: 纯 CPU 复验同样失败，判定为模型/喂参故障（不置 DML 闸）(model={}, error={:?})",
+                        "OmniOrtRuntime: 纯 CPU 复验同样失败，判定为模型/喂参故障（不置 {:?} 闸）(model={}, error={:?})",
+                        origin,
                         model.display(),
                         cpu_err
                     );
@@ -2696,7 +3022,7 @@ mod tests {
         let rebuilt = std::cell::Cell::new(false);
         let outcome = finalize_warmup_with_fallback(
             "dml-session".to_string(),
-            true,
+            SessionEpOrigin::DirectMl,
             |s: &String| {
                 if s.starts_with("dml") {
                     Err("DML 前向 E_INVALIDARG".to_string())
@@ -2722,7 +3048,7 @@ mod tests {
         reset_directml_gate_for_test();
         let both_failed = finalize_warmup_with_fallback(
             "dml-session".to_string(),
-            true,
+            SessionEpOrigin::DirectMl,
             |_s: &String| Err::<(), String>("喂参错误/模型损坏".to_string()),
             || Ok("cpu-session".to_string()),
             Path::new("broken.onnx"),
@@ -2737,7 +3063,7 @@ mod tests {
         reset_directml_gate_for_test();
         let cpu_only = finalize_warmup_with_fallback(
             "cpu-session".to_string(),
-            false,
+            SessionEpOrigin::Cpu,
             |_s: &String| Err::<(), String>("一次性抖动".to_string()),
             || Ok("unreachable".to_string()),
             Path::new("model_q4.onnx"),
@@ -2748,6 +3074,281 @@ mod tests {
         );
         assert!(!directml_disabled(), "纯 CPU 会话 warmup 失败不得置 DML 闸");
         reset_directml_gate_for_test();
+    }
+
+    /// 跨平台 EP 策略铁律：四平台下 CpuOnly 恒只返回 [Cpu]，绝不注入任何硬件 EP
+    #[test]
+    fn test_platform_ep_policy_cpu_only_never_injects_hardware_ep() {
+        for platform in [
+            TargetPlatform::Windows,
+            TargetPlatform::MacOs,
+            TargetPlatform::Linux,
+            TargetPlatform::Other,
+        ] {
+            assert_eq!(
+                resolve_platform_ep_candidates(platform, EpPolicy::CpuOnly, true, false),
+                vec![EpKind::Cpu],
+                "platform={platform:?} 下 CpuOnly 严禁注入硬件 EP"
+            );
+        }
+    }
+
+    /// DEC-01 生产可达性机器证明：非 Windows 平台白名单全量收口 CpuOnly，Windows 逐字零回归，单调性只降不升
+    #[test]
+    fn test_platform_allowlist_enforces_cpu_only_on_non_windows() {
+        let test_paths = [
+            "text.ffpc",
+            "visual.v1.ffpc",
+            "vision_encoder_q4.onnx",
+            "model_q4.onnx",
+            "moss_audio_tokenizer_decode.onnx",
+            "",
+            "visual..ffpc",
+            "visual. .ffpc",
+            "vision_model/text.ffpc",
+        ];
+        for platform in [TargetPlatform::MacOs, TargetPlatform::Linux, TargetPlatform::Other] {
+            for raw in test_paths {
+                assert_eq!(
+                    normalize_ep_policy_for_platform(
+                        platform,
+                        Path::new(raw),
+                        EpPolicy::DmlAllowlist
+                    ),
+                    EpPolicy::CpuOnly,
+                    "DEC-01: platform={platform:?}, path={raw:?} 必须收口为 CpuOnly"
+                );
+            }
+        }
+
+        // 单调性：只降不升，CpuOnly 绝不被升级
+        assert_eq!(
+            normalize_ep_policy_for_platform(
+                TargetPlatform::Windows,
+                Path::new("text.ffpc"),
+                EpPolicy::CpuOnly
+            ),
+            EpPolicy::CpuOnly
+        );
+
+        // Windows DML 白名单零回归
+        let win_allowed = [
+            "visual.v1.ffpc",
+            "vision_encoder_q4.onnx",
+            "vision_model_fp16.onnx",
+            "text.ffpc",
+            "model_q4.onnx",
+            "model.onnx",
+            "moss_audio_tokenizer_decode.onnx",
+        ];
+        for raw in win_allowed {
+            assert_eq!(
+                normalize_ep_policy_for_platform(
+                    TargetPlatform::Windows,
+                    Path::new(raw),
+                    EpPolicy::DmlAllowlist
+                ),
+                EpPolicy::DmlAllowlist,
+                "Windows 白名单 {raw:?} 不得回归"
+            );
+        }
+
+        // 父目录名匹配不得绕过 file_name 校验
+        assert_eq!(
+            normalize_ep_policy_for_platform(
+                TargetPlatform::Windows,
+                Path::new("vision_model/bekko.onnx"),
+                EpPolicy::DmlAllowlist
+            ),
+            EpPolicy::CpuOnly
+        );
+        assert_eq!(
+            normalize_ep_policy_for_platform(
+                TargetPlatform::Windows,
+                Path::new(""),
+                EpPolicy::DmlAllowlist
+            ),
+            EpPolicy::CpuOnly
+        );
+    }
+
+    /// 跨平台 EP 候选完整真值表、空 dispatch 兜底不置闸与休眠切缝保鲜
+    #[test]
+    fn test_platform_ep_policy_allowlist_and_gate_isolation() {
+        assert_eq!(
+            resolve_platform_ep_candidates(TargetPlatform::Windows, EpPolicy::DmlAllowlist, true, false),
+            vec![EpKind::DirectMl, EpKind::Cpu]
+        );
+        assert_eq!(
+            resolve_platform_ep_candidates(TargetPlatform::MacOs, EpPolicy::DmlAllowlist, true, false),
+            vec![EpKind::CoreMl, EpKind::Cpu]
+        );
+        assert_eq!(
+            resolve_platform_ep_candidates(TargetPlatform::Linux, EpPolicy::DmlAllowlist, true, false),
+            vec![EpKind::Cuda, EpKind::Cpu]
+        );
+        assert_eq!(
+            resolve_platform_ep_candidates(TargetPlatform::Other, EpPolicy::DmlAllowlist, true, false),
+            vec![EpKind::Cpu]
+        );
+        for platform in [TargetPlatform::Windows, TargetPlatform::MacOs, TargetPlatform::Linux] {
+            assert_eq!(
+                resolve_platform_ep_candidates(platform, EpPolicy::DmlAllowlist, false, false),
+                vec![EpKind::Cpu]
+            );
+            assert_eq!(
+                resolve_platform_ep_candidates(platform, EpPolicy::DmlAllowlist, true, true),
+                vec![EpKind::Cpu]
+            );
+        }
+
+        // 硬件候选 dispatch 为空时直接落入 [Cpu]，绝不触发置闸回调
+        let effective = effective_candidates_for_dispatch(&[EpKind::CoreMl, EpKind::Cpu], 0);
+        assert_eq!(effective, vec![EpKind::Cpu]);
+        let gate_called = std::cell::Cell::new(false);
+        let (session, origin) = build_with_fallback_with_hook(
+            &effective,
+            |kind| -> Result<&'static str, &'static str> {
+                assert_eq!(kind, EpKind::Cpu);
+                Ok("cpu-session")
+            },
+            |_origin, _reason| gate_called.set(true),
+        )
+        .expect("空 dispatch 应直接落入纯 CPU 构建");
+        assert_eq!(session, "cpu-session");
+        assert_eq!(origin, SessionEpOrigin::Cpu);
+        assert!(!gate_called.get(), "空 dispatch 落入 CPU 绝不可置闸");
+    }
+
+    /// 休眠切缝保鲜：CoreML warmup 失败经注入 hook 原地重建 CPU 复验，零全局状态污染
+    #[test]
+    fn test_warmup_fallback_coreml_rebuilds_cpu_via_injected_hook() {
+        let tripped: std::cell::Cell<Option<SessionEpOrigin>> = std::cell::Cell::new(None);
+        let rebuilt = std::cell::Cell::new(false);
+        let outcome = finalize_warmup_with_fallback_with_hook(
+            "coreml-session".to_string(),
+            SessionEpOrigin::CoreMl,
+            |s: &String| {
+                if s.starts_with("coreml") {
+                    Err("CoreML zero-element tensor".to_string())
+                } else {
+                    Ok(())
+                }
+            },
+            || {
+                rebuilt.set(true);
+                Ok("cpu-session".to_string())
+            },
+            |origin, _reason| tripped.set(Some(origin)),
+            Path::new("visual.v1.ffpc"),
+        );
+
+        assert_eq!(outcome.expect("CoreML warmup 失败应回退 CPU"), "cpu-session");
+        assert!(rebuilt.get());
+        assert_eq!(tripped.get(), Some(SessionEpOrigin::CoreMl));
+
+        // Cpu 会话 warmup 失败维持既有 Case C 契约：返回 Ok(session) 且不置闸
+        let cpu_tripped = std::cell::Cell::new(false);
+        let cpu_res = finalize_warmup_with_fallback_with_hook(
+            "cpu-session".to_string(),
+            SessionEpOrigin::Cpu,
+            |_s: &String| Err::<(), String>("transient cpu jitter".to_string()),
+            || Ok("unreachable".to_string()),
+            |_origin, _reason| cpu_tripped.set(true),
+            Path::new("text.ffpc"),
+        );
+        assert_eq!(cpu_res.expect("Cpu warmup 失败不得上抛"), "cpu-session");
+        assert!(!cpu_tripped.get());
+    }
+
+    /// 硬件 warmup 失败且重建 CPU 复验亦失败：返回 Err 且严禁置闸
+    #[test]
+    fn test_warmup_fallback_hw_fail_cpu_rebuild_also_fail_does_not_set_gate() {
+        let tripped = std::cell::Cell::new(false);
+        let res = finalize_warmup_with_fallback_with_hook(
+            "coreml-session".to_string(),
+            SessionEpOrigin::CoreMl,
+            |_s: &String| Err::<(), String>("corrupted model".to_string()),
+            || Ok("cpu-session".to_string()),
+            |_origin, _reason| tripped.set(true),
+            Path::new("broken.onnx"),
+        );
+        assert!(res.is_err());
+        assert!(!tripped.get(), "双双失败严禁置位硬件降级闸");
+    }
+
+    /// 生产包装 finalize_warmup_with_fallback 真实置位 COREML_DISABLED，且与 DML/CUDA 严格隔离
+    #[test]
+    fn test_production_warmup_fallback_sets_coreml_gate_only() {
+        let _serial = GATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_directml_gate_for_test();
+        reset_non_windows_ep_gates_for_test();
+
+        let outcome = finalize_warmup_with_fallback(
+            "coreml-session".to_string(),
+            SessionEpOrigin::CoreMl,
+            |s: &String| {
+                if s.starts_with("coreml") {
+                    Err("CoreML failure".to_string())
+                } else {
+                    Ok(())
+                }
+            },
+            || Ok("cpu-session".to_string()),
+            Path::new("visual.v1.ffpc"),
+        );
+        assert_eq!(outcome.expect("生产包装应回退 CPU"), "cpu-session");
+        assert!(coreml_disabled(), "应置位 COREML_DISABLED");
+        assert!(!cuda_disabled(), "不得误置 CUDA_DISABLED");
+        assert!(!directml_disabled(), "不得误置 DIRECTML_DISABLED");
+        assert!(hw_ep_disabled(SessionEpOrigin::CoreMl));
+        assert!(!hw_ep_disabled(SessionEpOrigin::DirectMl));
+        assert!(!hw_ep_disabled(SessionEpOrigin::Cuda));
+        assert!(!hw_ep_disabled(SessionEpOrigin::Cpu));
+
+        reset_directml_gate_for_test();
+        reset_non_windows_ep_gates_for_test();
+    }
+
+    /// 构建期降级置闸反证：仅 CPU 回退成功才置闸，双失败不置闸；验证 preferred_hardware_eps_for 契约
+    #[test]
+    fn test_build_phase_gate_requires_cpu_fallback_success() {
+        // 1) 硬件失败 + CPU 回退成功 ⇒ 置对应平台闸
+        let tripped: std::cell::Cell<Option<SessionEpOrigin>> = std::cell::Cell::new(None);
+        let (sess, origin) = build_with_fallback_with_hook(
+            &[EpKind::DirectMl, EpKind::Cpu],
+            |kind| match kind {
+                EpKind::DirectMl => Err("dml build failed"),
+                EpKind::Cpu => Ok("cpu-session"),
+                _ => unreachable!(),
+            },
+            |origin, _reason| tripped.set(Some(origin)),
+        )
+        .expect("CPU 回退应成功");
+        assert_eq!(sess, "cpu-session");
+        assert_eq!(origin, SessionEpOrigin::Cpu);
+        assert_eq!(tripped.get(), Some(SessionEpOrigin::DirectMl));
+
+        // 2) 硬件失败 + CPU 同样失败 ⇒ 不置闸直接上抛 Err
+        let tripped_both = std::cell::Cell::new(false);
+        let err_res = build_with_fallback_with_hook::<&str, &str, _, _>(
+            &[EpKind::CoreMl, EpKind::Cpu],
+            |_kind| Err("model corrupted"),
+            |_origin, _reason| tripped_both.set(true),
+        );
+        assert!(err_res.is_err());
+        assert!(!tripped_both.get(), "构建期双失败严禁置闸");
+
+        // 3) preferred_hardware_eps_for(CpuOnly) 恒为空；非 Windows 下 DmlAllowlist 亦物理返空
+        assert!(
+            OmniOrtRuntime::preferred_hardware_eps_for(EpPolicy::CpuOnly).is_empty(),
+            "CpuOnly 严禁返回任何硬件 EP"
+        );
+        #[cfg(not(target_os = "windows"))]
+        assert!(
+            OmniOrtRuntime::preferred_hardware_eps_for(EpPolicy::DmlAllowlist).is_empty(),
+            "DEC-01: 非 Windows 兼容 shim 必须物理返回空 Vec"
+        );
     }
 
     /// T9：先探后绑预探阶梯 —— 坏 DLL 被拦截并安全降级，全败显式报错且不污染 ort 单例
