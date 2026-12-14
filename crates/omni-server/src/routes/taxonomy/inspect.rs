@@ -254,8 +254,12 @@ pub fn is_shell_noun_code(code: &str) -> bool {
 
 pub fn is_real_verb_or_modifier(pos: Option<&str>, lexfile: Option<&str>, code: &str) -> bool {
     if let Some(p) = pos {
-        let p_lower = p.trim().to_lowercase();
-        if p_lower == "v" || p_lower == "a" || p_lower == "s" || p_lower == "r" {
+        let pt = p.trim();
+        if pt.eq_ignore_ascii_case("v")
+            || pt.eq_ignore_ascii_case("a")
+            || pt.eq_ignore_ascii_case("s")
+            || pt.eq_ignore_ascii_case("r")
+        {
             return true;
         }
     }
@@ -272,7 +276,12 @@ pub fn is_real_verb_or_modifier(pos: Option<&str>, lexfile: Option<&str>, code: 
     false
 }
 
-pub fn evaluate_node_policy(ctx: &NodeEvaluationContext) -> TaxonomyFoldPolicy {
+/// 零锁节点策略评估（Spec v2.4 §2.5 Slice 1E）：由请求入口一次性快照 `Option<&TagAdmissibility>` 透传；
+/// 当 `admissibility` 为 `None`（例如未初始化规则资产的独立单测路径）时走安全降级分支，不 panic、不重加锁。
+pub fn evaluate_node_policy_with_config(
+    ctx: &NodeEvaluationContext,
+    admissibility: Option<&omni_core::tag_admissibility::TagAdmissibility>,
+) -> TaxonomyFoldPolicy {
     let is_function_word_root = ctx.code == "builtin.category.function_word" || ctx.code == "builtin.category.relational_time";
 
     if ctx.is_root && !is_function_word_root {
@@ -287,14 +296,16 @@ pub fn evaluate_node_policy(ctx: &NodeEvaluationContext) -> TaxonomyFoldPolicy {
     }
     if let Some(p) = ctx.pos {
         let p_trimmed = p.trim();
-        if matches!(p_trimmed, "m" | "q" | "p" | "c" | "u" | "y" | "o" | "h" | "w" | "b" | "x")
-            || omni_core::tag_admissibility::is_tag_pos_rejected(p_trimmed)
-        {
+        let pos_rejected = matches!(
+            p_trimmed,
+            "m" | "q" | "p" | "c" | "u" | "y" | "o" | "h" | "w" | "b" | "x"
+        ) || admissibility.is_some_and(|cfg| cfg.is_closed_or_cleaned_pos(p_trimmed));
+        if pos_rejected {
             return TaxonomyFoldPolicy::RejectSubtree;
         }
     }
     if let Some(lex) = ctx.lexfile {
-        if omni_core::tag_admissibility::is_banned_lexfile(lex) {
+        if admissibility.is_some_and(|cfg| cfg.is_banned_lexfile(lex)) {
             return TaxonomyFoldPolicy::RejectSubtree;
         }
     }
@@ -314,6 +325,11 @@ pub fn evaluate_node_policy(ctx: &NodeEvaluationContext) -> TaxonomyFoldPolicy {
     }
 
     TaxonomyFoldPolicy::Keep
+}
+
+pub fn evaluate_node_policy(ctx: &NodeEvaluationContext) -> TaxonomyFoldPolicy {
+    let admissibility = omni_core::tag_admissibility::try_config().ok();
+    evaluate_node_policy_with_config(ctx, admissibility.as_deref())
 }
 
 pub fn load_pack_semantic_meta_for_codes(

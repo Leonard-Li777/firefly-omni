@@ -1657,12 +1657,23 @@ pub fn get_canonical_concept_name(code: &str) -> Option<&'static str> {
 /// 核心受控根维度强类型枚举集合（全系统顶级受控根维度，SSOT 事实源: file-dimension-source.ts / concepts.rs 自动派生）
 pub use concepts::TOP_ROOT_CONCEPTS as ROOT_DIMENSION_CONCEPTS;
 
-/// 判定指定 code 是否为受控根维度 (严格基于受控概念枚举)
+/// 判定指定 code 是否为受控根维度（Spec v2.4 §2.5 Slice 1E：静态有序切片二分 + 反演动态/静态根码集，0 次穿透 `tag_display`）
 #[inline]
 pub fn is_root_dimension(code: &str) -> bool {
-    code == "builtin.fileType" // locale-invariant-ok: 历史驼峰兼容
-        || concepts::Concept::from_code(code).map(|concept_item| concept_item.is_top_root()).unwrap_or(false)
-        || tag_identity::concept_from_code(code).map(|concept_val| concept_val.is_top_root()).unwrap_or(false)
+    let clean = code.trim();
+    if concepts::TOP_ROOT_STATIC_CODES.binary_search(&clean).is_ok() {
+        return true;
+    }
+    if let Some(idx) = tag_identity::current_alias_index() {
+        return idx.is_top_root_alias_code(clean);
+    }
+    if concepts::Concept::from_code(clean).is_some() {
+        return false;
+    }
+    tag_identity::code_to_canonical_zh()
+        .get(clean)
+        .and_then(|zh| concepts::Concept::from_zh(zh.trim()))
+        .is_some_and(|c| c.is_top_root())
 }
 
 pub use tag_identity::{concept_from_language_code, detect_fact_language, is_image_exclusive_concept, is_image_exclusive_tag};
@@ -1709,6 +1720,139 @@ pub const NON_OFFICE_EXTENSIONS: &[&str] = &[
 pub fn is_non_office_ext(ext: &str) -> bool {
     let clean = ext.trim_start_matches('.').to_ascii_lowercase();
     NON_OFFICE_EXTENSIONS.contains(&clean.as_str())
+}
+
+#[cfg(test)]
+mod slice_1e_concept_and_root_tests {
+    use super::*;
+    use crate::concepts::{Concept, CODE_TABLE, TOP_ROOT_CONCEPTS, TOP_ROOT_STATIC_CODES, ZH_TABLE};
+    use crate::tag_alias_index::TagAliasBuilder;
+
+    #[test]
+    fn static_tables_are_strictly_utf8_sorted_and_exhaustive() {
+        assert!(!ZH_TABLE.is_empty());
+        assert!(!CODE_TABLE.is_empty());
+        assert!(TOP_ROOT_STATIC_CODES.len() >= TOP_ROOT_CONCEPTS.len() + 1);
+
+        assert!(
+            ZH_TABLE.windows(2).all(|w| w[0].0 < w[1].0),
+            "ZH_TABLE 必须严格按 UTF-8 字节序递增且零重复键"
+        );
+        assert!(
+            CODE_TABLE.windows(2).all(|w| w[0].0 < w[1].0),
+            "CODE_TABLE 必须严格按 UTF-8 字节序递增且零重复键"
+        );
+        assert!(
+            TOP_ROOT_STATIC_CODES.windows(2).all(|w| w[0] < w[1]),
+            "TOP_ROOT_STATIC_CODES 必须严格按 UTF-8 字节序递增且零重复键"
+        );
+
+        for &(zh, expected) in ZH_TABLE {
+            assert_eq!(Concept::from_zh(zh), Some(expected), "ZH_TABLE 未精确命中: {zh}");
+        }
+        for &(code, expected) in CODE_TABLE {
+            assert_eq!(Concept::from_code(code), Some(expected), "CODE_TABLE 未精确命中: {code}");
+        }
+        assert_eq!(Concept::from_code("omw.99999999.n"), None);
+        assert_eq!(Concept::from_code("hownet.999999999999.n"), None);
+        assert_eq!(Concept::from_zh("__nonexistent_concept_zh__"), None);
+    }
+
+    #[test]
+    fn root_dimension_static_trim_and_non_root_boundaries() {
+        assert!(is_root_dimension("builtin.fileType"));
+        assert!(is_root_dimension("  builtin.fileType \t "));
+        for &c in TOP_ROOT_CONCEPTS {
+            assert!(is_root_dimension(c.code()), "顶级根维度应返回 true: {}", c.code());
+            assert!(
+                is_root_dimension(&format!(" {} ", c.code())),
+                "带首尾空白的顶级根维度应返回 true: {}",
+                c.code()
+            );
+        }
+        assert!(!is_root_dimension("omw.99999999.n"));
+        assert!(!is_root_dimension("_ext.custom_tag.12345678"));
+        assert!(!is_root_dimension("user.my_tag"));
+    }
+
+    #[test]
+    fn alias_index_top_root_inversion_preserves_gh719_static_and_shadow_semantics() {
+        // 1. GH #719：仅存在于动态 TagAliasIndex 的顶层根别名码（不在 CODE_TABLE 中）
+        let dyn_root_code = "omw.77777771.n";
+        let dyn_non_root_code = "omw.77777772.n";
+        assert!(Concept::from_code(dyn_root_code).is_none());
+
+        let mut builder = TagAliasBuilder::new();
+        builder.push_lang(
+            "zh",
+            vec![
+                ("作者".to_string(), dyn_root_code.to_string(), true),
+                ("图片".to_string(), dyn_non_root_code.to_string(), true),
+            ],
+        );
+        let snap = builder.snapshot();
+        assert!(snap.is_top_root_alias_code(dyn_root_code));
+        assert!(!snap.is_top_root_alias_code(dyn_non_root_code));
+
+        // 2. 安装空/部分 TagAliasIndex 时，仅存在于静态 code_to_canonical_zh()（非 CODE_TABLE）的顶层根别名仍应命中
+        let static_root_alias = tag_identity::code_to_canonical_zh()
+            .iter()
+            .find(|(code, zh)| {
+                Concept::from_code(code.trim()).is_none()
+                    && Concept::from_zh(zh.trim()).is_some_and(|c| c.is_top_root())
+            })
+            .map(|(code, _)| code.clone());
+        let empty_idx = TagAliasBuilder::new().finish();
+        if let Some(ref static_code) = static_root_alias {
+            assert!(
+                empty_idx.is_top_root_alias_code(static_code.trim()),
+                "空/部分 TagAliasIndex 下静态顶层根别名仍应返回 true: {static_code}"
+            );
+
+            // 3. 动态 TagAliasIndex 将静态顶层根别名覆盖（shadow）为非根中文规范名时，必须返回 false
+            let mut shadow_builder = TagAliasBuilder::new();
+            shadow_builder.push_lang(
+                "zh",
+                vec![("图片".to_string(), static_code.clone(), true)],
+            );
+            let shadow_idx = shadow_builder.finish();
+            assert!(
+                !shadow_idx.is_top_root_alias_code(static_code.trim()),
+                "动态表覆盖为非根规范名后必须返回 false: {static_code}"
+            );
+
+            // 3b. 动态规范名仅等于自身 code（含首尾空白）时不应 shadow 静态顶层根别名
+            let mut self_name_builder = TagAliasBuilder::new();
+            self_name_builder.push_lang(
+                "zh",
+                vec![(format!(" {} ", static_code.trim()), static_code.clone(), true)],
+            );
+            let self_name_idx = self_name_builder.finish();
+            assert!(
+                self_name_idx.is_top_root_alias_code(static_code.trim()),
+                "动态规范名修剪后等于 code 自身时不应 shadow 静态顶层根别名: {static_code}"
+            );
+        }
+
+        // 4. 静态 CODE_TABLE 非根概念优先级高于动态别名表：即使动态表映射到顶级根中文名也不得提升为根维度
+        let non_root_static_code = Concept::摄影照片.code();
+        assert!(!Concept::摄影照片.is_top_root());
+        let mut override_static_builder = TagAliasBuilder::new();
+        override_static_builder.push_lang(
+            "zh",
+            vec![("作者".to_string(), non_root_static_code.to_string(), true)],
+        );
+        let override_static_idx = override_static_builder.finish();
+        assert!(
+            !override_static_idx.is_top_root_alias_code(non_root_static_code),
+            "静态 CODE_TABLE 非根码不得被动态别名表提升为顶级根维度: {non_root_static_code}"
+        );
+
+        // 5. 热重载切换：新索引不含旧动态根码时立即失效
+        let finished = builder.finish();
+        assert!(finished.is_top_root_alias_code(dyn_root_code));
+        assert!(!empty_idx.is_top_root_alias_code(dyn_root_code));
+    }
 }
 
 

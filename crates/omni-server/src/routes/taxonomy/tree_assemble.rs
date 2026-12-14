@@ -1,4 +1,4 @@
-use super::inspect::{evaluate_node_policy, is_real_verb_or_modifier};
+use super::inspect::{evaluate_node_policy_with_config, is_real_verb_or_modifier};
 use super::types::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -22,13 +22,30 @@ pub(super) struct TrieNode {
 }
 
 /// 受控根维度快路径判定：开放自由标签（`_ext.*` / `user.*`）恒非受控根维度，
-/// 短路避免在 6,000+ 节点建树热路径上触发 `omni_core::is_root_dimension` 内部多轮 Concept 枚举全表匹配。
+/// 短路避免在 6,000+ 节点建树热路径上触发 `omni_core::is_root_dimension` 查表。
 #[inline]
 pub(super) fn is_root_dimension_fast(code: &str) -> bool {
     if code.starts_with("_ext.") || code.starts_with("user.") {
         return false;
     }
     omni_core::is_root_dimension(code)
+}
+
+/// 请求级共享 `concept_from_code` 记忆化查表（`tree_fast` 与 `tree_assemble` 共用）
+#[inline]
+pub(super) fn resolve_concept_cached(
+    cache: &mut HashMap<String, Option<omni_core::concepts::Concept>>,
+    code: &str,
+) -> Option<omni_core::concepts::Concept> {
+    if code.starts_with("_ext.") || code.starts_with("user.") {
+        return None;
+    }
+    if let Some(cached) = cache.get(code) {
+        return *cached;
+    }
+    let resolved = omni_core::tag_identity::concept_from_code(code);
+    cache.insert(code.to_string(), resolved);
+    resolved
 }
 
 /// 节点结构转换辅助函数
@@ -98,6 +115,7 @@ pub(super) fn collect_action_flattened_children(
     resolved_names: &HashMap<String, String>,
     lang: &str,
     include_files: bool,
+    admissibility: Option<&omni_core::tag_admissibility::TagAdmissibility>,
     visited: &mut HashSet<String>,
 ) -> (Vec<(TaxonomyNode, roaring::RoaringBitmap)>, roaring::RoaringBitmap, HashSet<String>) {
     let mut result_nodes = Vec::new();
@@ -121,7 +139,7 @@ pub(super) fn collect_action_flattened_children(
         is_root: false,
         in_action_branch: true,
     };
-    if evaluate_node_policy(&ctx) == TaxonomyFoldPolicy::RejectSubtree {
+    if evaluate_node_policy_with_config(&ctx, admissibility) == TaxonomyFoldPolicy::RejectSubtree {
         return (result_nodes, aggregate_bitmap, aggregate_files);
     }
 
@@ -138,6 +156,7 @@ pub(super) fn collect_action_flattened_children(
             resolved_names,
             lang,
             include_files,
+            admissibility,
             visited,
         );
         aggregate_bitmap |= &sub_bitmap;
@@ -215,6 +234,8 @@ pub(super) fn build_trie_subtree(
     include_files: bool,
     in_action_branch: bool,
     is_root: bool,
+    admissibility: Option<&omni_core::tag_admissibility::TagAdmissibility>,
+    concept_cache: &mut HashMap<String, Option<omni_core::concepts::Concept>>,
     visited: &mut HashSet<String>,
 ) -> Option<(Vec<(TaxonomyNode, roaring::RoaringBitmap)>, roaring::RoaringBitmap, HashSet<String>)> {
     if !visited.insert(path.to_string()) {
@@ -237,7 +258,7 @@ pub(super) fn build_trie_subtree(
         is_root,
         in_action_branch,
     };
-    let mut policy = evaluate_node_policy(&ctx);
+    let mut policy = evaluate_node_policy_with_config(&ctx, admissibility);
 
     // 内容标签分支内单传空目录紧凑坍缩 (Zero-Entropy Node Collapse)
     if policy == TaxonomyFoldPolicy::Keep
@@ -271,6 +292,7 @@ pub(super) fn build_trie_subtree(
                     resolved_names,
                     lang,
                     include_files,
+                    admissibility,
                     &mut action_visited,
                 );
                 aggregate_bitmap |= &child_bm;
@@ -308,6 +330,8 @@ pub(super) fn build_trie_subtree(
                     include_files,
                     in_action_branch,
                     false,
+                    admissibility,
+                    concept_cache,
                     visited,
                 ) {
                     aggregate_bitmap |= &child_bm;
@@ -338,6 +362,8 @@ pub(super) fn build_trie_subtree(
                     include_files,
                     next_in_action_branch,
                     false,
+                    admissibility,
+                    concept_cache,
                     visited,
                 ) {
                     aggregate_bitmap |= &child_bm;
@@ -409,15 +435,10 @@ pub(super) fn build_trie_subtree(
                 if let Some(existing) = sibling_map.get_mut(&key) {
                     existing.3 = true;
                     // 优先保留受控正统码作为合并后的主节点 code，防止副码节点吞并正统码节点后导致下游 codePath/viaParentCode 错位
-                    let is_canonical_code = |c: &str| -> bool {
-                        if c.starts_with("_ext.") || c.starts_with("user.") {
-                            return false;
-                        }
-                        omni_core::tag_identity::concept_from_code(c)
-                            .map_or(false, |concept_item| concept_item.code() == c)
-                    };
-                    let existing_is_canonical = is_canonical_code(&existing.0.code);
-                    let child_is_canonical = is_canonical_code(&child.code);
+                    let existing_is_canonical = resolve_concept_cached(concept_cache, &existing.0.code)
+                        .map_or(false, |concept_item| concept_item.code() == existing.0.code);
+                    let child_is_canonical = resolve_concept_cached(concept_cache, &child.code)
+                        .map_or(false, |concept_item| concept_item.code() == child.code);
                     let old_existing_code = existing.0.code.clone();
                     let old_child_code = child.code.clone();
                     let realign_parent = |node: &mut TaxonomyNode, old_code: &str, new_code: &str| {

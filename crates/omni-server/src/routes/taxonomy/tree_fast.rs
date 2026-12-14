@@ -5,7 +5,9 @@ use super::pool::{
     global_pack_lookup_cache, is_private_free_tag, PackCacheIdentity, SemanticPackLookupCache,
     PACK_SQL_IN_CHUNK_SIZE,
 };
-use super::tree_assemble::{TrieNode, build_trie_subtree, count_nodes, is_root_dimension_fast};
+use super::tree_assemble::{
+    TrieNode, build_trie_subtree, count_nodes, is_root_dimension_fast, resolve_concept_cached,
+};
 use super::utils::*;
 use std::collections::{HashMap, HashSet};
 
@@ -417,20 +419,9 @@ pub fn query_taxonomy_tree_fast_with_cache(
     let name_file_type = omni_core::concepts::Concept::文件类型.zh_name();
     let name_document = omni_core::concepts::Concept::文档.zh_name();
 
-    // 按唯一 code 记忆化 concept_from_code 查询，并直接跳过开放自由标签 (_ext.* / user.*)，
-    // 消除数万路径段重复扫描 3,000+ 分支 Concept 枚举造成的 O(paths × depth × concepts) 热点。
+    // 按唯一 code 记忆化 concept_from_code 查询（与 tree_assemble 共享同一请求级缓存），
+    // 并直接跳过开放自由标签 (_ext.* / user.*)。
     let mut concept_cache: HashMap<String, Option<omni_core::concepts::Concept>> = HashMap::new();
-    let mut resolve_concept_cached = |code: &str| -> Option<omni_core::concepts::Concept> {
-        if code.starts_with("_ext.") || code.starts_with("user.") {
-            return None;
-        }
-        if let Some(cached) = concept_cache.get(code) {
-            return *cached;
-        }
-        let resolved = omni_core::tag_identity::concept_from_code(code);
-        concept_cache.insert(code.to_string(), resolved);
-        resolved
-    };
 
     // 2. 仅对唯一 path_id 各做一次 code_path.split('/') 建 Trie（模型 B 核心提速）：
     // path_agg 已把几十万关系行压成数千条唯一 path_id，逐行切串开销从 O(关系行数) 降为 O(唯一 path_id 数)。
@@ -478,7 +469,7 @@ pub fn query_taxonomy_tree_fast_with_cache(
         // 历史兼并副码泛化自愈归一（ISS-01）：将所有受控概念的副码/历史别名（如 omw.06367879.n -> omw.03833065.n,
         // omw.02104190.s -> omw.00747215.n 等）统一归一为正统受控码，杜绝同义副码与正统码分裂为兄弟节点
         for (idx, seg) in code_segs.iter_mut().enumerate() {
-            if let Some(canonical_concept) = resolve_concept_cached(seg) {
+            if let Some(canonical_concept) = resolve_concept_cached(&mut concept_cache, seg) {
                 let canonical_code = canonical_concept.code();
                 if canonical_code != seg.as_str() {
                     let old_seg = seg.clone();
@@ -534,7 +525,7 @@ pub fn query_taxonomy_tree_fast_with_cache(
         if code_segs.len() > 1 && code_segs[0] == code_content_tags {
             let is_subdim_or_root = is_root_dimension_fast(&code_segs[1])
                 || omni_core::get_dimension_policy(&code_segs[1]).is_some()
-                || resolve_concept_cached(&code_segs[1])
+                || resolve_concept_cached(&mut concept_cache, &code_segs[1])
                     .map_or(false, |c_concept| omni_core::get_dimension_policy(c_concept.code()).is_some())
                 || code_segs[1] == code_lang_seg
                 || code_segs[1] == "builtin.language_segmentation"
@@ -604,7 +595,7 @@ pub fn query_taxonomy_tree_fast_with_cache(
         // 受控根维度封闭性与排他门禁 (Spec v2.0 不变式 1 & 不变式 2)
         if !is_root_dimension_fast(&code_segs[0]) && code_segs[0] != code_content_tags {
             let is_subdim = omni_core::get_dimension_policy(&code_segs[0]).is_some()
-                || resolve_concept_cached(&code_segs[0])
+                || resolve_concept_cached(&mut concept_cache, &code_segs[0])
                     .map_or(false, |c_concept| omni_core::get_dimension_policy(c_concept.code()).is_some())
                 || code_segs[0] == code_photo_cat
                 || code_segs[0] == code_text_density;
@@ -774,6 +765,8 @@ pub fn query_taxonomy_tree_fast_with_cache(
     // （语义包 tag_aliases_{lang} canonical + 业务主库 file_tags_private），无需再按 all_codes 二次查词。
 
     // 5. 顶层根节点过滤与排序输出（节点结构转换与子树装配委托 tree_assemble）
+    // 一次性快照标签准入规则（Spec v2.4 §2.5 Slice 1E），消除装配阶段每节点 RwLock + Arc::clone
+    let admissibility = omni_core::tag_admissibility::try_config().ok();
     let mut roots = Vec::new();
     let mut visited = HashSet::new();
 
@@ -800,6 +793,8 @@ pub fn query_taxonomy_tree_fast_with_cache(
                         include_files,
                         false,
                         true, // is_root = true
+                        admissibility.as_deref(),
+                        &mut concept_cache,
                         &mut visited,
                     ) {
                         for (root_node, _) in root_nodes {
@@ -834,6 +829,8 @@ pub fn query_taxonomy_tree_fast_with_cache(
                 include_files,
                 false,
                 true, // is_root = true
+                admissibility.as_deref(),
+                &mut concept_cache,
                 &mut visited,
             ) {
                 for (root_node, _) in root_nodes {
