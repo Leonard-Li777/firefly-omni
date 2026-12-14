@@ -313,4 +313,117 @@ mod cases {
             BUDGET_MS
         );
     }
+
+    /// Ticket 08 (Slice 1E)：使用未命中 `CODE_TABLE` 的真实 14 字节 `omw.XXXXXXXX.n` /
+    /// `hownet.XXXXXXXXXXXX.n` 受控码构造 6,000+ 节点 6 层树，验证全链路 `<= 200ms` 且行为等价，
+    /// 并覆盖 `evaluate_node_policy_with_config` 的 `Some` 与 `None` 两条路径。
+    #[test]
+    fn bench_6k_real_controlled_codes_6lvl_and_admissibility_policy() {
+        use crate::routes::taxonomy::inspect::{evaluate_node_policy, evaluate_node_policy_with_config};
+        use crate::routes::taxonomy::types::{NodeEvaluationContext, TaxonomyFoldPolicy};
+
+        // 1. 验证 evaluate_node_policy_with_config 在 Some(&cfg) 与 None 下均无 panic 且行为正确
+        let ctx_closed_pos = NodeEvaluationContext {
+            code: "omw.99000001.n",
+            pos: Some("u"),
+            lexfile: None,
+            sememe_category: None,
+            is_root: false,
+            in_action_branch: false,
+        };
+        let ctx_normal_noun = NodeEvaluationContext {
+            code: "omw.99000002.n",
+            pos: Some("n"),
+            lexfile: Some("noun.artifact"),
+            sememe_category: None,
+            is_root: false,
+            in_action_branch: false,
+        };
+        let cfg = omni_core::tag_admissibility::try_config().ok();
+        assert_eq!(
+            evaluate_node_policy_with_config(&ctx_closed_pos, cfg.as_deref()),
+            TaxonomyFoldPolicy::RejectSubtree
+        );
+        assert_eq!(
+            evaluate_node_policy_with_config(&ctx_closed_pos, None),
+            TaxonomyFoldPolicy::RejectSubtree
+        );
+        assert_eq!(
+            evaluate_node_policy_with_config(&ctx_normal_noun, cfg.as_deref()),
+            evaluate_node_policy(&ctx_normal_noun)
+        );
+        assert_eq!(
+            evaluate_node_policy_with_config(&ctx_normal_noun, None),
+            TaxonomyFoldPolicy::Keep
+        );
+
+        // 2. 构造 6,000+ 节点 6 层树，全部使用真实 14 字节 omw.* / hownet.* 未命中受控码
+        const BUDGET_MS: u128 = 200;
+        let (master_conn, pack_conn) = setup_test_master_and_pack_conns();
+
+        let mut owned_rows: Vec<(String, String, String, String)> = Vec::with_capacity(6_000);
+        for idx in 0..6_000usize {
+            let l1 = idx % 20;
+            let l2 = (idx / 20) % 10;
+            let l3 = (idx / 200) % 6;
+            let l4 = (idx / 1200) % 5;
+            let l5 = idx % 3;
+
+            let c1 = format!("omw.91{:06}.n", l1);
+            let c2 = format!("omw.92{:06}.n", l2);
+            let c3 = format!("hownet.93{:010}.n", l1 * 100 + l2 * 10 + l3);
+            let c4 = format!("omw.94{:06}.n", l4);
+            let c5 = format!("hownet.95{:010}.n", l5);
+            let leaf_code = if idx % 2 == 0 {
+                format!("omw.96{:06}.n", idx)
+            } else {
+                format!("hownet.97{:010}.n", idx)
+            };
+
+            let code_path = format!("/builtin.content_tags/{c1}/{c2}/{c3}/{c4}/{c5}/{leaf_code}");
+            let name_path = format!("/内容标签/类_{l1}/子_{l2}/三_{l3}/四_{l4}/五_{l5}/叶_{idx}");
+            let fp = format!("fp_ctrl_6k_{}", idx % 300);
+            owned_rows.push((fp, leaf_code, code_path, name_path));
+        }
+
+        let ref_rows: Vec<(&str, &str, &str, &str)> = owned_rows
+            .iter()
+            .map(|(fp, code, cp, np)| (fp.as_str(), code.as_str(), cp.as_str(), np.as_str()))
+            .collect();
+        insert_ftr_rows_b(&master_conn, &ref_rows);
+
+        let t0 = Instant::now();
+        let resp = query_taxonomy_tree_fast(
+            &pack_conn,
+            "zh-CN",
+            None,
+            &master_conn,
+            false,
+            None,
+            None,
+            true,
+        )
+        .expect("真实受控码 6,000 节点 6 层树构建必须成功");
+        let elapsed_ms = t0.elapsed().as_millis();
+
+        assert_eq!(resp.root_nodes.len(), 1);
+        assert_eq!(resp.root_nodes[0].code, "builtin.content_tags");
+        assert_eq!(resp.root_nodes[0].file_count, 300);
+        assert!(
+            resp.total_nodes >= 6_000,
+            "真实受控码树总节点数应 >= 6,000，实际 {}",
+            resp.total_nodes
+        );
+
+        println!(
+            "[bench-6k-real-controlled-6lvl] elapsed={}ms budget={}ms total_nodes={}",
+            elapsed_ms, BUDGET_MS, resp.total_nodes
+        );
+        assert!(
+            elapsed_ms <= BUDGET_MS,
+            "真实受控码 6,000 节点 6 层建树耗时 {}ms 超出 SLO 预算 {}ms",
+            elapsed_ms,
+            BUDGET_MS
+        );
+    }
 }

@@ -297,10 +297,11 @@ impl TagAdmissibility {
         self.banned_lemmas.iter().any(|b| b == &t)
     }
 
-    /// 判定词类域是否被禁止（R-G2-08）
+    /// 判定词类域是否被禁止（R-G2-08，零堆分配）
+    #[inline]
     pub fn is_banned_lexfile(&self, lex: &str) -> bool {
-        let l = lex.trim().to_lowercase();
-        self.banned_lexfiles.iter().any(|b| b == &l)
+        let l = lex.trim();
+        self.banned_lexfiles.iter().any(|b| b.eq_ignore_ascii_case(l))
     }
 
     /// 判定词形是否命中抽象壳名词（R-G2-11；禁止作为独立标签）
@@ -309,10 +310,12 @@ impl TagAdmissibility {
         self.shell_nouns.iter().any(|b| b == &t)
     }
 
-    /// 是否为闭类或清洗词性（禁止作为文件标签标注）
+    /// 是否为闭类或清洗词性（禁止作为文件标签标注，零堆分配）
+    #[inline]
     pub fn is_closed_or_cleaned_pos(&self, pos: &str) -> bool {
-        let p = pos.trim().to_lowercase();
-        self.closed_pos.iter().any(|x| x == &p) || self.cleaned_pos.iter().any(|x| x == &p)
+        let p = pos.trim();
+        self.closed_pos.iter().any(|x| x.eq_ignore_ascii_case(p))
+            || self.cleaned_pos.iter().any(|x| x.eq_ignore_ascii_case(p))
     }
 
 }

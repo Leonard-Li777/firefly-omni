@@ -150,7 +150,7 @@ pub fn seal_alias_builder() {
 }
 
 /// 取当前索引；存在未提交增量时先提交（惰性闸）
-fn current_alias_index() -> Option<Arc<crate::tag_alias_index::TagAliasIndex>> {
+pub(crate) fn current_alias_index() -> Option<Arc<crate::tag_alias_index::TagAliasIndex>> {
     if ALIAS_BUILDER_DIRTY.load(Ordering::Acquire) {
         commit_alias_index();
     }
@@ -485,7 +485,7 @@ fn alias_map() -> &'static HashMap<String, String> {
 }
 
 
-fn code_to_canonical_zh() -> &'static HashMap<String, String> {
+pub(crate) fn code_to_canonical_zh() -> &'static HashMap<String, String> {
     static MAP: OnceLock<HashMap<String, String>> = OnceLock::new();
     MAP.get_or_init(|| {
         let mut m = HashMap::new();
@@ -553,8 +553,7 @@ pub fn unclassified_display(lang: &str) -> String {
 /// 将标准 tag_code 反查对应语言的规范展示名称 (若未查到则提取 slug 兜底)
 pub fn tag_display(code: &str, lang: &str) -> String {
     let clean_code = code.trim();
-    let l = lang.to_lowercase();
-    let is_zh = l.starts_with("zh");
+    let is_zh = lang.trim().to_ascii_lowercase().starts_with("zh");
 
     // 1. 优先查阅 AOT 编译期 Concept 权威枚举字典 (PRD-0058 / 三级本体权威优先)
     // 零堆分配、常数时间，全量覆盖 OMW / HowNet / Builtin 受控体系
@@ -568,6 +567,14 @@ pub fn tag_display(code: &str, lang: &str) -> String {
             }
         }
     }
+
+    tag_display_after_concept_miss(clean_code, lang)
+}
+
+/// 内部快路径：调用方已确认 `Concept::from_code(clean_code)` 未命中时，直接走动态/静态别名与 slug 兜底，
+/// 消除 `concept_from_code` 二次查表开销（Spec v2.4 §2.5 Slice 1E）。
+fn tag_display_after_concept_miss(clean_code: &str, lang: &str) -> String {
+    let is_zh = lang.trim().to_ascii_lowercase().starts_with("zh");
 
     // 2. 动态规范词典：omw.*/hownet.* 的母语规范展示名由 semantic.pack 热载入轨写入 canonical 索引
     //    （原 `dynamic_canonical_by_lang`，PRD 07 后由 `TagAliasIndex::canonical_name` 承载）
@@ -680,7 +687,7 @@ pub fn tag_display_with_fallback(code: &str, lang: &str) -> String {
 pub fn concept_from_code(code: &str) -> Option<crate::concepts::Concept> {
     let clean = code.trim();
     crate::concepts::Concept::from_code(clean).or_else(|| {
-        let canon_zh = tag_display(clean, "zh");
+        let canon_zh = tag_display_after_concept_miss(clean, "zh");
         if canon_zh != clean {
             crate::concepts::Concept::from_zh(&canon_zh)
         } else {

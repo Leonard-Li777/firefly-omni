@@ -53,7 +53,7 @@
 //! 3,431 条 `omw.* → omw.*` 漂移。因此本模块保留**全局索引**（与现网逐条等价）
 //! 并按语言另建索引，**不引入任何仲裁覆盖表**。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
@@ -564,11 +564,13 @@ impl TagAliasBuilder {
         self.global.compact();
         self.by_lang.compact();
         self.canonical.compact();
+        let top_root_alias_codes = compute_top_root_alias_codes(&self.canonical, &self.arena);
         TagAliasIndex {
             arena: self.arena,
             global: self.global,
             by_lang: self.by_lang,
             canonical: self.canonical,
+            top_root_alias_codes,
         }
     }
 
@@ -585,15 +587,72 @@ impl TagAliasBuilder {
         global.compact();
         by_lang.compact();
         canonical.compact();
+        let arena = Arena {
+            buf: self.arena.buf.clone(),
+        };
+        let top_root_alias_codes = compute_top_root_alias_codes(&canonical, &arena);
         TagAliasIndex {
-            arena: Arena {
-                buf: self.arena.buf.clone(),
-            },
+            arena,
             global,
             by_lang,
             canonical,
+            top_root_alias_codes,
         }
     }
+}
+
+/// 在索引构建/热载冷路径合并反演 7 大顶级根维度别名码集（Spec v2.4 §2.5 Slice 1E）：
+/// 1. 跳过已被静态 `Concept::from_code` 直接命中的 code（与 `concept_from_code` / `tag_display` 优先级一致，
+///    其中顶级根静态码已由 `TOP_ROOT_STATIC_CODES` 覆盖，非根静态码不可被别名表提升为根维度）；
+/// 2. 优先扫描 `TagAliasIndex` 自身的 `zh` canonical 映射（修剪后非空且 != clean_code）；
+/// 3. 再补充静态 `code_to_canonical_zh()` 中未被动态 `zh` 映射覆盖（shadow）的顶层根别名。
+fn compute_top_root_alias_codes(canonical: &SlotTable, arena: &Arena) -> HashSet<String> {
+    let zh_lid = language_id("zh");
+    let mut top_root_codes = HashSet::new();
+    let mut shadowed_codes: HashSet<&'static str> = HashSet::new();
+
+    for slot in &canonical.slots {
+        if slot.is_empty() {
+            continue;
+        }
+        if ((slot.key >> 24) as u8) != zh_lid {
+            continue;
+        }
+        let code_idx = slot.key & 0x00FF_FFFF;
+        let Some(code) = code_text(code_idx) else {
+            continue;
+        };
+        let Some(name) = arena.get(slot.off) else {
+            continue;
+        };
+        let clean_code = code.trim();
+        let clean_name = name.trim();
+        if clean_code.is_empty() || clean_name.is_empty() || clean_name == clean_code {
+            continue;
+        }
+        if crate::concepts::Concept::from_code(clean_code).is_some() {
+            continue;
+        }
+        shadowed_codes.insert(clean_code);
+        if crate::concepts::Concept::from_zh(clean_name).is_some_and(|c| c.is_top_root()) {
+            top_root_codes.insert(clean_code.to_string());
+        }
+    }
+
+    for (code, zh) in crate::tag_identity::code_to_canonical_zh() {
+        let clean_code = code.trim();
+        if clean_code.is_empty()
+            || shadowed_codes.contains(clean_code)
+            || crate::concepts::Concept::from_code(clean_code).is_some()
+        {
+            continue;
+        }
+        if crate::concepts::Concept::from_zh(zh.trim()).is_some_and(|c| c.is_top_root()) {
+            top_root_codes.insert(clean_code.to_string());
+        }
+    }
+
+    top_root_codes
 }
 
 impl Clone for SlotTable {
@@ -613,6 +672,8 @@ pub struct TagAliasIndex {
     global: SlotTable,
     by_lang: SlotTable,
     canonical: SlotTable,
+    /// 冷路径预计算的 7 大顶级根维度别名码集（含动态映射与未被动态覆盖的静态 `code_to_canonical_zh` 别名）
+    top_root_alias_codes: HashSet<String>,
 }
 
 impl std::fmt::Debug for TagAliasIndex {
@@ -647,6 +708,12 @@ impl TagAliasIndex {
         let code_idx = code_id(code)?;
         let si = self.canonical.find_key(canon_key(language_id(lang), code_idx))?;
         self.arena.get(self.canonical.off_at(si))
+    }
+
+    /// O(1) 零锁判定指定已修剪的 `code` 是否映射到 7 大顶级根维度之一（Spec v2.4 §2.5 Slice 1E）
+    #[inline]
+    pub fn is_top_root_alias_code(&self, code: &str) -> bool {
+        self.top_root_alias_codes.contains(code)
     }
 
     /// Arena 常驻字节（S5 断言「多次重载不递增」的口径）
