@@ -7192,7 +7192,7 @@ impl Concept {
         }
     }
 
-    /// UTF-8 sorted static slice binary search: zh_name -> Concept
+    /// 从动态中文词形匹配对应的强类型 Concept 枚举（UTF-8 有序静态切片二分查表）
     #[inline]
     pub fn from_zh(name: &str) -> Option<Self> {
         ZH_TABLE
@@ -7201,7 +7201,7 @@ impl Concept {
             .map(|i| ZH_TABLE[i].1)
     }
 
-    /// UTF-8 sorted static slice binary search: controlled code -> Concept
+    /// 从受控 code 匹配对应的规范强类型 Concept 枚举（UTF-8 有序静态切片二分查表）
     #[inline]
     pub fn from_code(code: &str) -> Option<Self> {
         CODE_TABLE
@@ -7226,7 +7226,7 @@ impl Concept {
     }
 }
 
-/// UTF-8 sorted static table for Concept::from_zh
+/// UTF-8 字节序预排序静态只读表：中文词形 -> Concept（供 `Concept::from_zh` 二分查表）
 pub const ZH_TABLE: &[(&str, Concept)] = &[
     (".NET", Concept::NET),
     ("2K", Concept::_2K),
@@ -8662,7 +8662,7 @@ pub const ZH_TABLE: &[(&str, Concept)] = &[
     ("黑色", Concept::黑色),
 ];
 
-/// UTF-8 sorted static table for Concept::from_code
+/// UTF-8 字节序预排序静态只读表：受控码（含兼并副码） -> Concept（供 `Concept::from_code` 二分查表）
 pub const CODE_TABLE: &[(&str, Concept)] = &[
     ("builtin.2k", Concept::_2K),
     ("builtin.3d_ink_wash", Concept::三维水墨),
@@ -30912,7 +30912,7 @@ pub const CODE_TABLE: &[(&str, Concept)] = &[
     ("omw.15169248.n", Concept::日落),
 ];
 
-/// UTF-8 sorted static table of top-root dimension codes (including builtin.fileType)
+/// UTF-8 字节序预排序静态只读表：顶级根维度静态受控码集合（含 `builtin.fileType` 及兼并副码）
 pub const TOP_ROOT_STATIC_CODES: &[&str] = &[
     "builtin.content_rating",
     "builtin.content_tags",
