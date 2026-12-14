@@ -66,11 +66,14 @@ fn test_inverted_trie_direct_and_logical_parent_file_count_axiom() {
     assert_eq!(file_type_root.file_count, 3);
     assert_eq!(file_type_root.files, vec!["fp_1", "fp_2", "fp_3"]);
 
+    let code_image = omni_core::concepts::Concept::图片.code();
+    let code_novel = omni_core::concepts::Concept::小说.code();
+
     let image_node = file_type_root
         .children
         .iter()
-        .find(|n| n.code == "builtin.image")
-        .expect("missing builtin.image");
+        .find(|n| n.code == code_image)
+        .expect("missing canonical image node");
     assert_eq!(image_node.file_count, 3);
 
     let censorship_node = image_node
@@ -98,8 +101,8 @@ fn test_inverted_trie_direct_and_logical_parent_file_count_axiom() {
     let novel_child = content_tags_root
         .children
         .iter()
-        .find(|n| n.code == "builtin.novel")
-        .expect("missing builtin.novel");
+        .find(|n| n.code == code_novel)
+        .expect("missing canonical novel node");
     assert_eq!(novel_child.file_count, 1);
     assert_eq!(novel_child.files, vec!["fp_4"]);
 }
@@ -185,23 +188,31 @@ fn test_inverted_trie_cross_branch_isolation_and_paths() {
     assert_eq!(ft_root.file_count, 2);
     assert_eq!(ft_root.code_path.as_deref(), Some("/builtin.file_type"));
 
+    let code_image = omni_core::concepts::Concept::图片.code();
     let img_node = ft_root
         .children
         .iter()
-        .find(|n| n.code == "builtin.image")
+        .find(|n| n.code == code_image)
         .expect("missing image branch");
     assert_eq!(img_node.file_count, 1);
     assert_eq!(img_node.files, vec!["fp_img"]);
-    assert_eq!(img_node.code_path.as_deref(), Some("/builtin.file_type/builtin.image"));
+    assert_eq!(
+        img_node.code_path.as_deref(),
+        Some(format!("/builtin.file_type/{code_image}").as_str())
+    );
 
+    let code_video = omni_core::concepts::Concept::视频.code();
     let vid_node = ft_root
         .children
         .iter()
-        .find(|n| n.code == "builtin.video")
+        .find(|n| n.code == code_video)
         .expect("missing video branch");
     assert_eq!(vid_node.file_count, 1);
     assert_eq!(vid_node.files, vec!["fp_vid"]);
-    assert_eq!(vid_node.code_path.as_deref(), Some("/builtin.file_type/builtin.video"));
+    assert_eq!(
+        vid_node.code_path.as_deref(),
+        Some(format!("/builtin.file_type/{code_video}").as_str())
+    );
 
     let img_censor = img_node.children.iter().find(|n| n.code == "builtin.censorship").unwrap();
     let img_uncensored = img_censor.children.iter().find(|n| n.code == "builtin.uncensored").unwrap();
@@ -209,7 +220,7 @@ fn test_inverted_trie_cross_branch_isolation_and_paths() {
     assert_eq!(img_uncensored.files, vec!["fp_img"]);
     assert_eq!(
         img_uncensored.code_path.as_deref(),
-        Some("/builtin.file_type/builtin.image/builtin.censorship/builtin.uncensored")
+        Some(format!("/builtin.file_type/{code_image}/builtin.censorship/builtin.uncensored").as_str())
     );
     assert_eq!(
         img_uncensored.name_path.as_deref(),
@@ -222,7 +233,7 @@ fn test_inverted_trie_cross_branch_isolation_and_paths() {
     assert_eq!(vid_uncensored.files, vec!["fp_vid"]);
     assert_eq!(
         vid_uncensored.code_path.as_deref(),
-        Some("/builtin.file_type/builtin.video/builtin.censorship/builtin.uncensored")
+        Some(format!("/builtin.file_type/{code_video}/builtin.censorship/builtin.uncensored").as_str())
     );
     assert_eq!(
         vid_uncensored.name_path.as_deref(),
@@ -284,11 +295,12 @@ fn test_inverted_trie_healing_and_fact_dimension_independence() {
         sec_node.code_path.as_deref(),
         Some("/builtin.file_purpose/builtin.work_documents/builtin.security_level")
     );
+    let code_public = omni_core::concepts::Concept::公开.code();
     assert_eq!(sec_node.children.len(), 1);
-    assert_eq!(sec_node.children[0].code, "omw.01704761.a");
+    assert_eq!(sec_node.children[0].code, code_public);
     assert_eq!(
         sec_node.children[0].code_path.as_deref(),
-        Some("/builtin.file_purpose/builtin.work_documents/builtin.security_level/omw.01704761.a")
+        Some(format!("/builtin.file_purpose/builtin.work_documents/builtin.security_level/{code_public}").as_str())
     );
 
     assert!(
@@ -308,11 +320,12 @@ fn test_inverted_trie_healing_and_fact_dimension_independence() {
         lang_node.code_path.as_deref(),
         Some("/builtin.file_type/builtin.document/builtin.language_segmentation")
     );
+    let code_chinese = omni_core::concepts::Concept::中文.code();
     assert_eq!(lang_node.children.len(), 1);
-    assert_eq!(lang_node.children[0].code, "builtin.chinese");
+    assert_eq!(lang_node.children[0].code, code_chinese);
     assert_eq!(
         lang_node.children[0].code_path.as_deref(),
-        Some("/builtin.file_type/builtin.document/builtin.language_segmentation/builtin.chinese")
+        Some(format!("/builtin.file_type/builtin.document/builtin.language_segmentation/{code_chinese}").as_str())
     );
 
     let content_root = resp.root_nodes.iter().find(|n| n.code == "builtin.content_tags");
@@ -328,8 +341,10 @@ fn test_inverted_trie_healing_and_fact_dimension_independence() {
 #[test]
 fn test_fast_path_backfills_pack_sort_order_for_roots_and_children() {
     let pack_conn = Connection::open_in_memory().unwrap();
+    let code_novel = omni_core::concepts::Concept::小说.code();
+    let code_image = omni_core::concepts::Concept::图片.code();
     pack_conn
-        .execute_batch(
+        .execute_batch(&format!(
             "CREATE TABLE file_tags (
                 code TEXT PRIMARY KEY,
                 parent_codes TEXT NOT NULL DEFAULT '[]',
@@ -340,10 +355,10 @@ fn test_fast_path_backfills_pack_sort_order_for_roots_and_children() {
                 ('builtin.file_type', 1),
                 ('hownet.000000043396.n', 4),
                 ('builtin.content_tags', 28),
-                ('builtin.novel', 1),
-                ('builtin.image', 5),
-                ('builtin.zhangsan', 3);",
-        )
+                ('{code_novel}', 1),
+                ('{code_image}', 5),
+                ('builtin.zhangsan', 3);"
+        ))
         .unwrap();
 
     let master_conn = setup_model_b_master_conn();
@@ -396,7 +411,7 @@ fn test_fast_path_backfills_pack_sort_order_for_roots_and_children() {
         .find(|n| n.code == "builtin.file_type")
         .expect("missing builtin.file_type");
     let child_codes: Vec<&str> = file_type_root.children.iter().map(|n| n.code.as_str()).collect();
-    assert_eq!(child_codes, vec!["builtin.novel", "builtin.image", "builtin.article"]);
+    assert_eq!(child_codes, vec![code_novel, code_image, "builtin.article"]);
     assert_eq!(file_type_root.children[0].sort_order, 1);
     assert_eq!(file_type_root.children[1].sort_order, 5);
     assert_eq!(file_type_root.children[2].sort_order, 0);
