@@ -28,7 +28,7 @@ mod tests {
 
 /// 构造用于只读包打包的最小 SQLite 语义库二进制
 fn create_test_sqlite_bytes() -> Vec<u8> {
-    let conn = Connection::open_in_memory().expect("创建内存数据库失败");
+    let mut conn = Connection::open_in_memory().expect("创建内存数据库失败");
     conn.execute_batch(
         "CREATE TABLE file_tags (
             code TEXT PRIMARY KEY,
@@ -125,7 +125,7 @@ fn create_test_sqlite_bytes() -> Vec<u8> {
     .expect("初始化测试 SQLite 数据失败");
 
     // 序列化导出
-    let data = conn.serialize(rusqlite::DatabaseName::Main).expect("序列化失败");
+    let data = conn.serialize(rusqlite::MAIN_DB).expect("序列化失败");
     data.to_vec()
 }
 
