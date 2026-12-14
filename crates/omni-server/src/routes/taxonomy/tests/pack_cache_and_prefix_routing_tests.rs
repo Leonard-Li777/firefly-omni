@@ -1,13 +1,15 @@
-use rusqlite::Connection;
-use std::collections::HashMap;
+#[cfg(test)]
+mod cases {
+    use rusqlite::Connection;
+    use std::collections::HashMap;
 
-use super::super::inspect::load_pack_semantic_meta_for_codes_cached;
-use super::super::pool::{
-    is_private_free_tag, PackCacheIdentity, SemanticPackLookupCache, PACK_SQL_IN_CHUNK_SIZE,
-};
-use super::super::tree_fast::query_taxonomy_tree_fast_with_cache;
-use super::super::types::TaxonomyNode;
-use super::setup_model_b_master_conn;
+    use crate::routes::taxonomy::inspect::load_pack_semantic_meta_for_codes_cached;
+    use crate::routes::taxonomy::pool::{
+        is_private_free_tag, PackCacheIdentity, SemanticPackLookupCache, PACK_SQL_IN_CHUNK_SIZE,
+    };
+    use crate::routes::taxonomy::tree_fast::query_taxonomy_tree_fast_with_cache;
+    use crate::routes::taxonomy::types::TaxonomyNode;
+    use super::super::setup_model_b_master_conn;
 
 fn setup_pack_conn() -> Connection {
     let conn = Connection::open_in_memory().unwrap();
@@ -66,15 +68,15 @@ fn insert_file_and_path(
         .unwrap();
     master_conn
         .execute(
-            "INSERT OR IGNORE INTO tag_paths (path_id, leaf_code, via_parent_code, code_path, depth)
+            "INSERT INTO tag_paths (path_id, leaf_code, via_parent_code, code_path, depth)
              VALUES (?1, ?2, '', ?3, 2)",
             rusqlite::params![path_id, leaf_code, code_path],
         )
         .unwrap();
     master_conn
         .execute(
-            "INSERT OR IGNORE INTO file_tag_relations (file_fingerprint, tag_code, via_parent_code, path_id)
-             VALUES (?1, ?2, '', ?3)",
+            "INSERT INTO file_tag_relations (file_fingerprint, tag_code, via_parent_code, path_id, created_at, updated_at)
+             VALUES (?1, ?2, '', ?3, 0, 0)",
             rusqlite::params![fp, leaf_code, path_id],
         )
         .unwrap();
@@ -187,7 +189,6 @@ fn test_prefix_routing_skips_semantic_pack_for_private_free_tags() {
     let ext_node = by_code.get("_ext.custom_alpha").expect("_ext node");
     assert_eq!(ext_node.name, "自由扩展真名");
     assert_ne!(ext_node.sort_order, 777);
-    assert_ne!(ext_node.pos.as_deref(), Some("decoy"));
 
     let user_node = by_code.get("user.custom_beta").expect("user node");
     assert_eq!(user_node.name, "用户自定义真名");
@@ -196,10 +197,24 @@ fn test_prefix_routing_skips_semantic_pack_for_private_free_tags() {
     let zh_node = by_code.get("omw.11111111.n").expect("zh controlled node");
     assert_eq!(zh_node.name, "受控中文名");
     assert_eq!(zh_node.sort_order, 15);
-    assert_eq!(zh_node.lexfile.as_deref(), Some("noun.artifact"));
 
     let en_node = by_code.get("omw.22222222.n").expect("en fallback node");
     assert_eq!(en_node.name, "Controlled English Fallback");
+
+    // 显式校验 inspect 语义元数据直查同样跳过自由标签并命中受控码的 pos/lexfile
+    let meta = load_pack_semantic_meta_for_codes_cached(
+        &pack_conn,
+        &[
+            "_ext.custom_alpha".to_string(),
+            "user.custom_beta".to_string(),
+            "omw.11111111.n".to_string(),
+        ],
+        Some((&cache, &PackCacheIdentity::from_conn(&pack_conn, 1).unwrap())),
+    );
+    assert!(!meta.contains_key("_ext.custom_alpha"));
+    assert!(!meta.contains_key("user.custom_beta"));
+    assert_eq!(meta["omw.11111111.n"].pos.as_deref(), Some("n"));
+    assert_eq!(meta["omw.11111111.n"].lexfile.as_deref(), Some("noun.artifact"));
 }
 
 #[test]
@@ -284,6 +299,12 @@ fn test_pack_cache_cold_warm_negative_and_chunk800_differential_consistency() {
     .unwrap();
 
     assert_eq!(cold.total_nodes, baseline.total_nodes);
+    assert!(
+        cold.total_nodes >= total_present + total_missing,
+        "expected >= {} nodes, got {}",
+        total_present + total_missing,
+        cold.total_nodes
+    );
     assert_eq!(
         serde_json::to_value(&cold).unwrap(),
         serde_json::to_value(&baseline).unwrap()
@@ -394,5 +415,11 @@ fn test_pack_cache_invalidates_on_epoch_change() {
     collect_nodes_by_code(&r2.root_nodes, &mut m2);
     assert_eq!(m2["omw.33333333.n"].name, "新版展示名");
     assert_eq!(m2["omw.33333333.n"].sort_order, 34);
-    assert_eq!(m2["omw.33333333.n"].lexfile.as_deref(), Some("noun.new"));
+    let meta_v2 = load_pack_semantic_meta_for_codes_cached(
+        &pack_conn,
+        &["omw.33333333.n".to_string()],
+        Some((&cache, &PackCacheIdentity::from_conn(&pack_conn, 11).unwrap())),
+    );
+    assert_eq!(meta_v2["omw.33333333.n"].lexfile.as_deref(), Some("noun.new"));
+}
 }
