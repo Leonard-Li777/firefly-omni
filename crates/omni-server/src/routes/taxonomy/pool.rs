@@ -86,7 +86,7 @@ pub fn normalize_dir_prefix_key(prefix: Option<&str>) -> Option<String> {
 /// 判定错误是否属于可恢复的 SQLite DBMOVED / I/O 类错误（触发驱逐并重连一次）
 pub fn is_recoverable_sqlite_io_or_moved_error(err: &anyhow::Error) -> bool {
     if let Some(rusqlite::Error::SqliteFailure(ffi_err, _)) = err.downcast_ref::<rusqlite::Error>() {
-        if ffi_err.extended_code == rusqlite::ffi::SQLITE_READONLY_DBMOVED {
+        if ffi_err.extended_code.get() == rusqlite::ffi::SQLITE_READONLY_DBMOVED {
             return true;
         }
         if matches!(
