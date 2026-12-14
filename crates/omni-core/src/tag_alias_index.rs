@@ -634,7 +634,7 @@ fn compute_top_root_alias_codes(canonical: &SlotTable, arena: &Arena) -> HashSet
             continue;
         }
         shadowed_codes.insert(clean_code);
-        if crate::concepts::Concept::from_zh(clean_name).is_some_and(|c| c.is_top_root()) {
+        if crate::concepts::Concept::from_zh(clean_name).is_some_and(|concept| concept.is_top_root()) {
             top_root_codes.insert(clean_code.to_string());
         }
     }
@@ -647,7 +647,7 @@ fn compute_top_root_alias_codes(canonical: &SlotTable, arena: &Arena) -> HashSet
         {
             continue;
         }
-        if crate::concepts::Concept::from_zh(zh.trim()).is_some_and(|c| c.is_top_root()) {
+        if crate::concepts::Concept::from_zh(zh.trim()).is_some_and(|concept| concept.is_top_root()) {
             top_root_codes.insert(clean_code.to_string());
         }
     }

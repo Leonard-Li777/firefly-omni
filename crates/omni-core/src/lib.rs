@@ -1673,7 +1673,7 @@ pub fn is_root_dimension(code: &str) -> bool {
     tag_identity::code_to_canonical_zh()
         .get(clean)
         .and_then(|zh| concepts::Concept::from_zh(zh.trim()))
-        .is_some_and(|c| c.is_top_root())
+        .is_some_and(|concept| concept.is_top_root())
 }
 
 pub use tag_identity::{concept_from_language_code, detect_fact_language, is_image_exclusive_concept, is_image_exclusive_tag};
@@ -1762,12 +1762,12 @@ mod slice_1e_concept_and_root_tests {
     fn root_dimension_static_trim_and_non_root_boundaries() {
         assert!(is_root_dimension("builtin.fileType"));
         assert!(is_root_dimension("  builtin.fileType \t "));
-        for &c in TOP_ROOT_CONCEPTS {
-            assert!(is_root_dimension(c.code()), "顶级根维度应返回 true: {}", c.code());
+        for &concept in TOP_ROOT_CONCEPTS {
+            assert!(is_root_dimension(concept.code()), "顶级根维度应返回 true: {}", concept.code());
             assert!(
-                is_root_dimension(&format!(" {} ", c.code())),
+                is_root_dimension(&format!(" {} ", concept.code())),
                 "带首尾空白的顶级根维度应返回 true: {}",
-                c.code()
+                concept.code()
             );
         }
         assert!(!is_root_dimension("omw.99999999.n"));
@@ -1799,7 +1799,7 @@ mod slice_1e_concept_and_root_tests {
             .iter()
             .find(|(code, zh)| {
                 Concept::from_code(code.trim()).is_none()
-                    && Concept::from_zh(zh.trim()).is_some_and(|c| c.is_top_root())
+                    && Concept::from_zh(zh.trim()).is_some_and(|concept| concept.is_top_root())
             })
             .map(|(code, _)| code.clone());
         let empty_idx = TagAliasBuilder::new().finish();
