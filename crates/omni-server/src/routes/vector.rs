@@ -290,14 +290,70 @@ fn upsert_rejection(
 
 /// 构造 search 拒绝响应（与校验函数返回的状态码/错误串一一对应）
 
-/// 将底层产生的 OmniError 或 anyhow::Error 映射为统一的 HTTP 状态码与稳定错误码字符串 (Ticket 07)
+/// 判定错误链中是否包含 AEAD 权重解密失败语义（供 `OmniError::ModelLoadFailed` 与非 `OmniError` 分支共用）
+///
+/// 避免单靠裸 `"aead"` 误判无关文本：要求显式错误码/中文关键词，或同一消息中同时出现
+/// `"aead"`（忽略大小写）与 `"decrypt"` / `"解密"` / `"密钥"`。
+fn is_aead_decrypt_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        let msg = cause.to_string();
+        if msg.contains("AEAD_DECRYPT_FAILED")
+            || msg.contains("AeadDecryptFailed")
+            || msg.contains("DECRYPT_FAILED")
+            || msg.contains("解密失败")
+            || msg.contains("密钥版本不匹配")
+        {
+            return true;
+        }
+        let lower = msg.to_ascii_lowercase();
+        lower.contains("aead")
+            && (lower.contains("decrypt") || msg.contains("解密") || msg.contains("密钥"))
+    })
+}
+
+/// 将底层产生的 OmniError 或 anyhow::Error 映射为统一的 HTTP 状态码与稳定错误码字符串 (Ticket 07 / 03)
+///
+/// 遍历完整 `err.chain()` 识别外层 `OmniError`；对非 `OmniError` 的底层错误（如 `ort::Error`），
+/// 优先识别 AEAD 解密失败并映射为 `503 AEAD_DECRYPT_FAILED`，其余统一脱敏为 `500 internal_inference_error`，
+/// 严禁把原始 ORT/CoreML/C++ 错误堆栈透传给客户端。
 pub fn map_omni_error_response(err: &anyhow::Error) -> (StatusCode, String) {
-    if let Some(oe) = err.downcast_ref::<omni_core::OmniError>() {
-        let status = StatusCode::from_u16(oe.http_status_code())
-            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-        (status, oe.kind().to_string())
+    if let Some(oe) = err
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<omni_core::OmniError>())
+    {
+        return match oe {
+            omni_core::OmniError::ModelMissing { .. } => {
+                (StatusCode::NOT_FOUND, "model_missing".to_string())
+            }
+            omni_core::OmniError::ModelLoadFailed { .. } => {
+                let code = if is_aead_decrypt_error(err) {
+                    "AEAD_DECRYPT_FAILED"
+                } else {
+                    "model_load_failed"
+                };
+                (StatusCode::SERVICE_UNAVAILABLE, code.to_string())
+            }
+            omni_core::OmniError::DmlRuntimeFailed { .. } => {
+                (StatusCode::INTERNAL_SERVER_ERROR, "dml_runtime_failed".to_string())
+            }
+            omni_core::OmniError::InvalidInput { .. } => {
+                (StatusCode::BAD_REQUEST, "invalid_input".to_string())
+            }
+            other => {
+                let status = StatusCode::from_u16(other.http_status_code())
+                    .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                (status, other.kind().to_string())
+            }
+        };
+    }
+
+    if is_aead_decrypt_error(err) {
+        (StatusCode::SERVICE_UNAVAILABLE, "AEAD_DECRYPT_FAILED".to_string())
     } else {
-        (StatusCode::BAD_REQUEST, err.to_string())
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_inference_error".to_string(),
+        )
     }
 }
 fn search_rejection(
@@ -1008,12 +1064,29 @@ pub async fn batch_embed_text_handler(
             } else {
                 mapped_status
             };
-            let error_message = if status == StatusCode::SERVICE_UNAVAILABLE
-                && !err_text.contains("ModelUnavailable")
-            {
-                format!("ModelUnavailable: {err_text} ({mapped_code})")
+            // 完整错误链仅写入服务端 tracing 日志（严禁记录 payload.texts），HTTP 响应严禁透传底层 ORT/C++ 原文
+            if status == StatusCode::BAD_REQUEST {
+                tracing::warn!(
+                    profile = %active_profile,
+                    code = %mapped_code,
+                    "batch-embed-text invalid input"
+                );
             } else {
-                err_text
+                tracing::error!(
+                    profile = %active_profile,
+                    code = %mapped_code,
+                    error = %format!("{err:#}"),
+                    "batch-embed-text inference failed"
+                );
+            }
+            let error_message = if status == StatusCode::SERVICE_UNAVAILABLE {
+                if mapped_code == "AEAD_DECRYPT_FAILED" {
+                    "AEAD_DECRYPT_FAILED".to_string()
+                } else {
+                    format!("ModelUnavailable ({mapped_code})")
+                }
+            } else {
+                mapped_code
             };
             Err((
                 status,
@@ -1027,17 +1100,24 @@ pub async fn batch_embed_text_handler(
                 }),
             ))
         }
-        Err(join_err) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(BatchEmbedTextResponse {
-                vectors: Vec::new(),
-                count: 0,
-                dim: target_dim,
-                profile: active_profile,
-                duration_ms,
-                error: Some(format!("Task execution panic: {join_err}")),
-            }),
-        )),
+        Err(join_err) => {
+            tracing::error!(
+                profile = %active_profile,
+                error = %join_err,
+                "batch-embed-text task panicked"
+            );
+            Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(BatchEmbedTextResponse {
+                    vectors: Vec::new(),
+                    count: 0,
+                    dim: target_dim,
+                    profile: active_profile,
+                    duration_ms,
+                    error: Some("internal_inference_error".to_string()),
+                }),
+            ))
+        }
     }
 }
 
@@ -1256,6 +1336,63 @@ mod tests {
         let (status, code) = map_omni_error_response(&e_input);
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(code, "invalid_input");
+
+        // 被 anyhow::context 包装的 OmniError 也必须通过 err.chain() 精确识别
+        let e_wrapped = anyhow::Error::from(omni_core::OmniError::ModelMissing {
+            path: std::path::PathBuf::from("models/gemma.onnx"),
+        })
+        .context("batch-embed-text outer context");
+        let (status, code) = map_omni_error_response(&e_wrapped);
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(code, "model_missing");
+
+        // ModelLoadFailed 携带 AEAD 解密失败语义时必须透出 503 + AEAD_DECRYPT_FAILED
+        let e_load_aead: anyhow::Error = omni_core::OmniError::ModelLoadFailed {
+            path: std::path::PathBuf::from("models/gemma.omnx"),
+            source: "AEAD_DECRYPT_FAILED: key mismatch".into(),
+        }
+        .into();
+        let (status, code) = map_omni_error_response(&e_load_aead);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(code, "AEAD_DECRYPT_FAILED");
+
+        // 模拟未包装的 ORT/CoreML 底层错误：必须映射为 500 + 脱敏错误码，严禁透传原文
+        let e_ort = anyhow::anyhow!(
+            "Non-zero status code returned while running CoreMLExecutionProvider node 'MatMul_12': /Users/dev/onnxruntime/coreml.cc:42"
+        );
+        let (status, code) = map_omni_error_response(&e_ort);
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(code, "internal_inference_error");
+        assert!(!code.contains("CoreML"));
+        assert!(!code.contains("Non-zero"));
+    }
+
+    /// Ticket 03 验收单测：非 OmniError 的 AEAD 解密失败链映射为 503 AEAD_DECRYPT_FAILED，裸 "aead" 不误判
+    #[test]
+    fn test_non_omni_aead_error_maps_to_503_not_500() {
+        for raw in [
+            "AEAD_DECRYPT_FAILED: invalid auth tag",
+            "AeadDecryptFailed in loader",
+            "DECRYPT_FAILED while reading encrypted weights",
+            "权重解密失败: 校验和不匹配",
+            "密钥版本不匹配 (expected v2)",
+            "aead decrypt failed on stream",
+        ] {
+            let err = anyhow::anyhow!("{raw}").context("outer wrapper");
+            let (status, code) = map_omni_error_response(&err);
+            assert_eq!(
+                status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "AEAD 错误不应被归类为 500: {raw}"
+            );
+            assert_eq!(code, "AEAD_DECRYPT_FAILED", "错误码不匹配: {raw}");
+        }
+
+        // 仅含裸 "aead" 而无解密/密钥语义的无关错误不得误判为 503
+        let unrelated = anyhow::anyhow!("unexpected token 'aead' in tensor shape");
+        let (status, code) = map_omni_error_response(&unrelated);
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(code, "internal_inference_error");
     }
 
     use super::*;
