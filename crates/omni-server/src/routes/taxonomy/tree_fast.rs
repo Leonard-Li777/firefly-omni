@@ -1,6 +1,10 @@
 use rusqlite::Connection;
 use super::types::*;
-use super::inspect::load_pack_semantic_meta_for_codes;
+use super::inspect::load_pack_semantic_meta_for_codes_cached;
+use super::pool::{
+    global_pack_lookup_cache, is_private_free_tag, PackCacheIdentity, SemanticPackLookupCache,
+    PACK_SQL_IN_CHUNK_SIZE,
+};
 use super::tree_assemble::{TrieNode, build_trie_subtree, count_nodes, is_root_dimension_fast};
 use super::utils::*;
 use std::collections::{HashMap, HashSet};
@@ -14,6 +18,33 @@ pub fn query_taxonomy_tree_fast(
     workspace_id: Option<i64>,
     directory_prefix: Option<&str>,
     show_missing: bool,
+) -> anyhow::Result<TaxonomyTreeResponse> {
+    let pack_cache = PackCacheIdentity::from_conn_global(conn)
+        .map(|id| (global_pack_lookup_cache(), id));
+    query_taxonomy_tree_fast_with_cache(
+        conn,
+        locale,
+        root_filter,
+        master_conn,
+        include_files,
+        workspace_id,
+        directory_prefix,
+        show_missing,
+        pack_cache,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn query_taxonomy_tree_fast_with_cache(
+    conn: &Connection,
+    locale: &str,
+    root_filter: Option<&str>,
+    master_conn: &Connection,
+    include_files: bool,
+    workspace_id: Option<i64>,
+    directory_prefix: Option<&str>,
+    show_missing: bool,
+    pack_cache: Option<(&SemanticPackLookupCache, PackCacheIdentity)>,
 ) -> anyhow::Result<TaxonomyTreeResponse> {
     let t_start = std::time::Instant::now();
     let lang = locale.split('-').next().unwrap_or("zh");
@@ -203,80 +234,131 @@ pub fn query_taxonomy_tree_fast(
         }
     }
 
-    // 2.2 展示名映射（三层级联，对齐 alias_query.rs slice 03 契约，杜绝向 UI 暴露裸 omw.*/hownet.* code）：
-    //   ① 目标语言分表 tag_aliases_{locale}（is_canonical 优先，次选同表高频词形）
-    //   ② 业务主库 file_tags_private（非受控 _ext.*/user.* 兜底）
-    //   ③ 英文母本 tag_aliases_en_US 展示级联（仅对①②仍未命中的 code 生效，避免 OMW 上位词缺中译时露出裸 code）
+    let t_sql_end = std::time::Instant::now();
+
+    // 2.2 展示名映射（三层级联 + 前缀硬分流 + 语义包只读缓存，Spec v2.1 §2.4 Slice 1D）：
+    //   - `_ext.*` / `user.*` 开放自由标签零访问语义包，直达业务主库 `file_tags_private`；
+    //   - 受控码走 `tag_aliases_{locale}` → `tag_aliases_en_US` 级联并缓存（含负缓存），未命中再兜底 `file_tags_private`。
     let mut resolved_names: HashMap<String, String> = HashMap::new();
     let target_table = omni_pro::resolve_tag_aliases_table(locale);
-    let all_path_codes: Vec<String> = all_path_codes.into_iter().collect();
     if !all_path_codes.is_empty() {
-        let fill_from_alias_table = |table_name: &str,
-                                     codes: &[String],
-                                     out: &mut HashMap<String, String>| {
-            if codes.is_empty() || !table_exists(conn, table_name) {
-                return;
+        let mut controlled_codes: Vec<String> = Vec::new();
+        let mut private_lookup_codes: Vec<String> = Vec::new();
+        for code in all_path_codes {
+            if is_private_free_tag(&code) {
+                private_lookup_codes.push(code);
+            } else {
+                controlled_codes.push(code);
             }
-            for chunk in codes.chunks(200) {
-                let placeholders = vec!["?"; chunk.len()].join(",");
-                let sql = format!(
-                    "SELECT tag_code, lemma FROM {table_name} \
-                     WHERE tag_code IN ({placeholders}) \
-                     ORDER BY is_canonical DESC, count DESC, lemma ASC"
-                );
-                match conn.prepare(&sql) {
-                    Ok(mut stmt) => {
-                        let params: Vec<&dyn rusqlite::ToSql> =
-                            chunk.iter().map(|c| c as &dyn rusqlite::ToSql).collect();
-                        match stmt.query_map(params.as_slice(), |row| {
-                            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                        }) {
-                            Ok(rows) => {
-                                for (c, l) in rows.flatten() {
-                                    if !l.trim().is_empty() {
-                                        out.entry(c).or_insert(l);
+        }
+
+        if !controlled_codes.is_empty() {
+            let (cached_hits, negative_hits, cache_misses) =
+                if let Some((cache, ref id)) = pack_cache {
+                    cache.get_alias_batch(id, target_table, &controlled_codes)
+                } else {
+                    (HashMap::new(), Vec::new(), controlled_codes)
+                };
+            resolved_names.extend(cached_hits);
+            private_lookup_codes.extend(negative_hits);
+
+            if !cache_misses.is_empty() {
+                let mut fetched_aliases: HashMap<String, String> = HashMap::new();
+                let fill_from_alias_table = |table_name: &str,
+                                             codes: &[String],
+                                             out: &mut HashMap<String, String>|
+                 -> bool {
+                    if codes.is_empty() || !table_exists(conn, table_name) {
+                        return true;
+                    }
+                    let mut all_ok = true;
+                    for chunk in codes.chunks(PACK_SQL_IN_CHUNK_SIZE) {
+                        let placeholders = vec!["?"; chunk.len()].join(",");
+                        let sql = format!(
+                            "SELECT tag_code, lemma FROM {table_name} \
+                             WHERE tag_code IN ({placeholders}) \
+                             ORDER BY is_canonical DESC, count DESC, lemma ASC"
+                        );
+                        match conn.prepare(&sql) {
+                            Ok(mut stmt) => {
+                                let params: Vec<&dyn rusqlite::ToSql> =
+                                    chunk.iter().map(|c| c as &dyn rusqlite::ToSql).collect();
+                                match stmt.query_map(params.as_slice(), |row| {
+                                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                                }) {
+                                    Ok(rows) => {
+                                        for row_res in rows {
+                                            match row_res {
+                                                Ok((c, l)) => {
+                                                    if !l.trim().is_empty() {
+                                                        out.entry(c).or_insert(l);
+                                                    }
+                                                }
+                                                Err(_) => {
+                                                    all_ok = false;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        all_ok = false;
+                                        tracing::warn!(
+                                            "[TaxonomyTreeFast] 查询展示名分表 {table_name} 失败: {e}"
+                                        );
                                     }
                                 }
                             }
                             Err(e) => {
+                                all_ok = false;
                                 tracing::warn!(
-                                    "[TaxonomyTreeFast] 查询展示名分表 {table_name} 失败: {e}"
+                                    "[TaxonomyTreeFast] 预编译展示名分表 {table_name} SQL 失败: {e}"
                                 );
                             }
                         }
                     }
-                    Err(e) => {
-                        tracing::warn!(
-                            "[TaxonomyTreeFast] 预编译展示名分表 {table_name} SQL 失败: {e}"
-                        );
+                    all_ok
+                };
+
+                // ① 目标语言分表
+                let target_ok =
+                    fill_from_alias_table(target_table, &cache_misses, &mut fetched_aliases);
+
+                // ② 展示级联兜底：目标语言缺失词条时优先回退语义包 en-US 母本
+                const EN_ALIAS_TABLE: &str = "tag_aliases_en_US";
+                let en_ok = if target_table != EN_ALIAS_TABLE {
+                    let missing_after_target: Vec<String> = cache_misses
+                        .iter()
+                        .filter(|c| !fetched_aliases.contains_key(*c))
+                        .cloned()
+                        .collect();
+                    fill_from_alias_table(
+                        EN_ALIAS_TABLE,
+                        &missing_after_target,
+                        &mut fetched_aliases,
+                    )
+                } else {
+                    true
+                };
+
+                // 仅当两级语义包查询均无 SQL 异常时才回写缓存（防瞬时 SQL 错误污染负缓存）
+                if target_ok && en_ok {
+                    if let Some((cache, ref id)) = pack_cache {
+                        cache.put_alias_batch(id, target_table, &cache_misses, &fetched_aliases);
                     }
                 }
+
+                for code in &cache_misses {
+                    if !fetched_aliases.contains_key(code) {
+                        private_lookup_codes.push(code.clone());
+                    }
+                }
+                resolved_names.extend(fetched_aliases);
             }
-        };
-
-        // ① 目标语言分表
-        fill_from_alias_table(target_table, &all_path_codes, &mut resolved_names);
-
-        // ② 展示级联兜底：目标语言缺失词条时优先回退语义包 en-US 母本，杜绝 UI 暴露裸 omw.* / hownet.* 代码
-        //    （置身于 file_tags_private 之前，防止历史脏行把裸 code 写入 file_tags_private.name 截胡 en-US 兜底）
-        const EN_ALIAS_TABLE: &str = "tag_aliases_en_US";
-        if target_table != EN_ALIAS_TABLE {
-            let missing_after_target: Vec<String> = all_path_codes
-                .iter()
-                .filter(|c| !resolved_names.contains_key(*c))
-                .cloned()
-                .collect();
-            fill_from_alias_table(EN_ALIAS_TABLE, &missing_after_target, &mut resolved_names);
         }
 
-        // ③ 非受控 _ext.* / user.* 展示名统一查 file_tags_private（不依赖已删除的 ftr.name_path）
-        let still_missing: Vec<String> = all_path_codes
-            .iter()
-            .filter(|c| !resolved_names.contains_key(*c))
-            .cloned()
-            .collect();
-        if !still_missing.is_empty() && table_exists(master_conn, "file_tags_private") {
-            for chunk in still_missing.chunks(200) {
+        // ③ 非受控 `_ext.*` / `user.*` 及语义包未命中的编码统一查主库 `file_tags_private`
+        if !private_lookup_codes.is_empty() && table_exists(master_conn, "file_tags_private") {
+            for chunk in private_lookup_codes.chunks(PACK_SQL_IN_CHUNK_SIZE) {
                 let placeholders = vec!["?"; chunk.len()].join(",");
                 let sql = format!(
                     "SELECT code, name FROM file_tags_private WHERE code IN ({placeholders})"
@@ -314,6 +396,8 @@ pub fn query_taxonomy_tree_fast(
             }
         }
     }
+
+    let t_alias_end = std::time::Instant::now();
 
     let mut node_map: HashMap<String, TrieNode> = HashMap::new();
 
@@ -649,10 +733,14 @@ pub fn query_taxonomy_tree_fast(
         s.into_iter().collect()
     };
 
+    let t_trie_end = std::time::Instant::now();
+
     // 2.5 按需回填语义包 file_tags 元数据（sort_order, pos, lexfile, sememe_category）：
-    // 性能优化：仅对当前树出现的 all_codes 通过 PRIMARY KEY B-Tree 索引批量点查，耗时 < 0.1ms；
+    // 性能优化：经前缀分流过滤 `_ext.*` / `user.*` + 进程内只读缓存，缓存命中 < 1ms；
     // 特例：builtin.content_tags 维持硬编码 9999 恒定垫底，不被 pack 值覆盖。
-    let pack_semantic_meta = load_pack_semantic_meta_for_codes(conn, &all_codes);
+    let pack_cache_ref = pack_cache.as_ref().map(|(c, id)| (*c, id));
+    let pack_semantic_meta =
+        load_pack_semantic_meta_for_codes_cached(conn, &all_codes, pack_cache_ref);
     for node in node_map.values_mut() {
         if let Some(meta) = pack_semantic_meta.get(&node.code) {
             if node.code != omni_core::concepts::Concept::内容标签.code() && meta.sort_order > 0 {
@@ -679,6 +767,8 @@ pub fn query_taxonomy_tree_fast(
             }
         }
     }
+
+    let t_meta_end = std::time::Instant::now();
 
     // 3. 展示名已在 2.2 阶段按唯一 path_id 的 code_path 段序批量回译完毕
     // （语义包 tag_aliases_{lang} canonical + 业务主库 file_tags_private），无需再按 all_codes 二次查词。
@@ -780,12 +870,23 @@ pub fn query_taxonomy_tree_fast(
         });
 
     let total_nodes = count_nodes(&roots);
-    let elapsed = t_start.elapsed();
+    let t_end = std::time::Instant::now();
+    let elapsed = t_end.duration_since(t_start);
+    let sql_ms = t_sql_end.duration_since(t_start).as_secs_f64() * 1000.0;
+    let alias_ms = t_alias_end.duration_since(t_sql_end).as_secs_f64() * 1000.0;
+    let trie_ms = t_trie_end.duration_since(t_alias_end).as_secs_f64() * 1000.0;
+    let meta_ms = t_meta_end.duration_since(t_trie_end).as_secs_f64() * 1000.0;
+    let assemble_ms = t_end.duration_since(t_meta_end).as_secs_f64() * 1000.0;
     tracing::info!(
-        "[TaxonomyTreeFast] 倒排 Trie 树装配完成: roots={}, total_nodes={}, 耗时={:?}",
+        "[TaxonomyTreeFast] 倒排 Trie 树装配完成: roots={}, total_nodes={}, 耗时={:?} (sql_ms={:.1}, alias_ms={:.1}, trie_ms={:.1}, meta_ms={:.1}, assemble_ms={:.1})",
         roots.len(),
         total_nodes,
-        elapsed
+        elapsed,
+        sql_ms,
+        alias_ms,
+        trie_ms,
+        meta_ms,
+        assemble_ms
     );
 
     Ok(TaxonomyTreeResponse {

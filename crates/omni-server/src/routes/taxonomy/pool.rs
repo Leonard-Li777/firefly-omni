@@ -10,11 +10,26 @@ use rusqlite::Connection;
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use super::connection::open_omni_readonly_connection;
-use super::types::TaxonomyTreeResponse;
+use super::types::{NodeSemanticMeta, TaxonomyTreeResponse};
+
+/// 语义包与主库批量 `IN (...)` 查询单批上限（远低于 SQLite 32,766 变量上限，显著减少 `prepare` 次数）
+pub const PACK_SQL_IN_CHUNK_SIZE: usize = 800;
+
+/// 进程内语义包查表缓存最多保留的快照身份数（防止热切换/多包路径无限增长）
+const SEMANTIC_PACK_CACHE_MAX_IDENTITIES: usize = 4;
+
+/// 单个缓存分表/元数据映射最大条目上限（防异常输入导致负缓存无限膨胀）
+const SEMANTIC_PACK_CACHE_MAX_ENTRIES_PER_MAP: usize = 65_536;
+
+/// 判断标签编码是否属于业务主库独占的开放自由标签（不在语义包 `tag_aliases_*` / `file_tags` 中）。
+#[inline]
+pub fn is_private_free_tag(code: &str) -> bool {
+    code.starts_with("_ext.") || code.starts_with("user.")
+}
 
 /// 默认连接空闲回收 TTL（Spec §2.1：30s~60s，取中位 45s）
 pub const DEFAULT_READ_POOL_IDLE_TTL: Duration = Duration::from_secs(45);
@@ -369,4 +384,284 @@ impl TaxonomyTreeCache {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+}
+
+/// 语义包 `file_tags` 表的列能力探测缓存（避免每次请求重复执行 `PRAGMA table_info(file_tags)`）
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FileTagsColumns {
+    pub has_table: bool,
+    pub has_sort_order: bool,
+    pub has_pos: bool,
+    pub has_lexfile: bool,
+    pub has_sememe_category: bool,
+}
+
+/// 语义包查表缓存隔离身份键（防多包路径、热重载、同路径替换文件与不同版本混读）
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PackCacheIdentity {
+    pub pack_epoch: u64,
+    pub db_path: String,
+    pub file_mtime_secs: u64,
+    pub file_size: u64,
+    pub data_version: i64,
+    pub schema_version: i64,
+}
+
+impl PackCacheIdentity {
+    /// 用于全局缓存的安全身份提取：仅对具名文件库生效（匿名 `:memory:` 返回 `None` 零碰撞），
+    /// 并统一绑定 `current_pack_epoch()` 与文件 `(mtime, size)` 防同路径热替换脏读。
+    pub fn from_conn_global(conn: &Connection) -> Option<Self> {
+        let raw_path = conn.path().unwrap_or("");
+        if raw_path.trim().is_empty() {
+            return None;
+        }
+        Some(Self::build(conn, current_pack_epoch(), raw_path))
+    }
+
+    /// 显式指定 `pack_epoch` 构建缓存身份键（供 `handlers.rs` 单例 `state.omw` 与隔离单测使用）。
+    /// 当 `db_path` 为空且 `pack_epoch == 0` 时返回 `None`。
+    pub fn from_conn(conn: &Connection, pack_epoch: u64) -> Option<Self> {
+        let raw_path = conn.path().unwrap_or("");
+        if raw_path.trim().is_empty() && pack_epoch == 0 {
+            return None;
+        }
+        Some(Self::build(conn, pack_epoch, raw_path))
+    }
+
+    fn build(conn: &Connection, pack_epoch: u64, raw_path: &str) -> Self {
+        let db_path = if raw_path.trim().is_empty() {
+            String::new()
+        } else {
+            normalize_db_path_key(raw_path)
+        };
+        let (file_mtime_secs, file_size) = if !raw_path.trim().is_empty() {
+            std::fs::metadata(raw_path)
+                .ok()
+                .map(|m| {
+                    let secs = m
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    (secs, m.len())
+                })
+                .unwrap_or((0, 0))
+        } else {
+            (0, 0)
+        };
+        let data_version: i64 = conn
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .unwrap_or(0);
+        let schema_version: i64 = conn
+            .query_row("PRAGMA schema_version", [], |row| row.get(0))
+            .unwrap_or(0);
+        Self {
+            pack_epoch,
+            db_path,
+            file_mtime_secs,
+            file_size,
+            data_version,
+            schema_version,
+        }
+    }
+}
+
+#[derive(Default)]
+struct PackCacheEntry {
+    file_tags_cols: Option<FileTagsColumns>,
+    /// 受控码语义元数据缓存：`Some(meta)` 表示命中，`None` 表示负缓存（语义包中不存在）
+    meta_by_code: HashMap<String, Option<NodeSemanticMeta>>,
+    /// 按目标分表名（如 `tag_aliases_zh_CN`）隔离的展示名级联缓存（含负缓存）
+    alias_by_table: HashMap<String, HashMap<String, Option<String>>>,
+}
+
+/// Omni 进程内只读语义包查表缓存（按 `PackCacheIdentity` 隔离，支持热切换自动失效）
+pub struct SemanticPackLookupCache {
+    inner: RwLock<HashMap<PackCacheIdentity, PackCacheEntry>>,
+}
+
+impl Default for SemanticPackLookupCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SemanticPackLookupCache {
+    pub fn new() -> Self {
+        Self {
+            inner: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub fn clear(&self) {
+        let mut guard = match self.inner.write() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.clear();
+    }
+
+    pub fn get_file_tags_columns(&self, id: &PackCacheIdentity) -> Option<FileTagsColumns> {
+        let guard = match self.inner.read() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.get(id).and_then(|e| e.file_tags_cols)
+    }
+
+    pub fn set_file_tags_columns(&self, id: &PackCacheIdentity, cols: FileTagsColumns) {
+        let mut guard = match self.inner.write() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if !guard.contains_key(id) && guard.len() >= SEMANTIC_PACK_CACHE_MAX_IDENTITIES {
+            guard.clear();
+        }
+        guard.entry(id.clone()).or_default().file_tags_cols = Some(cols);
+    }
+
+    /// 批量读取语义元数据缓存，返回 `(已命中映射, 未命中编码列表)`
+    pub fn get_meta_batch(
+        &self,
+        id: &PackCacheIdentity,
+        codes: &[String],
+    ) -> (HashMap<String, NodeSemanticMeta>, Vec<String>) {
+        let guard = match self.inner.read() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let mut hits = HashMap::new();
+        let mut misses = Vec::new();
+        if let Some(entry) = guard.get(id) {
+            for code in codes {
+                match entry.meta_by_code.get(code) {
+                    Some(Some(meta)) => {
+                        hits.insert(code.clone(), meta.clone());
+                    }
+                    Some(None) => {
+                        // 负缓存命中：明确不存在于语义包中，跳过查库
+                    }
+                    None => misses.push(code.clone()),
+                }
+            }
+        } else {
+            misses.extend_from_slice(codes);
+        }
+        (hits, misses)
+    }
+
+    /// 批量回写语义元数据缓存（对 `queried_codes` 中未出现在 `found` 的编码写入负缓存 `None`）
+    pub fn put_meta_batch(
+        &self,
+        id: &PackCacheIdentity,
+        queried_codes: &[String],
+        found: &HashMap<String, NodeSemanticMeta>,
+    ) {
+        if queried_codes.is_empty() {
+            return;
+        }
+        let mut guard = match self.inner.write() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if !guard.contains_key(id) && guard.len() >= SEMANTIC_PACK_CACHE_MAX_IDENTITIES {
+            guard.clear();
+        }
+        let entry = guard.entry(id.clone()).or_default();
+        for code in queried_codes {
+            if entry.meta_by_code.len() >= SEMANTIC_PACK_CACHE_MAX_ENTRIES_PER_MAP
+                && !entry.meta_by_code.contains_key(code)
+            {
+                break;
+            }
+            entry
+                .meta_by_code
+                .insert(code.clone(), found.get(code).cloned());
+        }
+    }
+
+    /// 批量读取展示名级联缓存，返回 `(已命中展示名, 负缓存未命中需回退主库列表, 缓存未命中需查语义包列表)`
+    pub fn get_alias_batch(
+        &self,
+        id: &PackCacheIdentity,
+        target_table: &str,
+        codes: &[String],
+    ) -> (HashMap<String, String>, Vec<String>, Vec<String>) {
+        let guard = match self.inner.read() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let mut hits = HashMap::new();
+        let mut negative_hits = Vec::new();
+        let mut misses = Vec::new();
+        if let Some(table_map) = guard.get(id).and_then(|e| e.alias_by_table.get(target_table)) {
+            for code in codes {
+                match table_map.get(code) {
+                    Some(Some(name)) => {
+                        hits.insert(code.clone(), name.clone());
+                    }
+                    Some(None) => negative_hits.push(code.clone()),
+                    None => misses.push(code.clone()),
+                }
+            }
+        } else {
+            misses.extend_from_slice(codes);
+        }
+        (hits, negative_hits, misses)
+    }
+
+    /// 批量回写展示名级联缓存（未命中语义包目标语言与 en-US 兜底的受控码记录负缓存 `None`）
+    pub fn put_alias_batch(
+        &self,
+        id: &PackCacheIdentity,
+        target_table: &str,
+        queried_codes: &[String],
+        found: &HashMap<String, String>,
+    ) {
+        if queried_codes.is_empty() {
+            return;
+        }
+        let mut guard = match self.inner.write() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if !guard.contains_key(id) && guard.len() >= SEMANTIC_PACK_CACHE_MAX_IDENTITIES {
+            guard.clear();
+        }
+        let table_map = guard
+            .entry(id.clone())
+            .or_default()
+            .alias_by_table
+            .entry(target_table.to_string())
+            .or_default();
+        for code in queried_codes {
+            if table_map.len() >= SEMANTIC_PACK_CACHE_MAX_ENTRIES_PER_MAP
+                && !table_map.contains_key(code)
+            {
+                break;
+            }
+            table_map.insert(code.clone(), found.get(code).cloned());
+        }
+    }
+}
+
+static GLOBAL_PACK_EPOCH: AtomicU64 = AtomicU64::new(1);
+static GLOBAL_PACK_LOOKUP_CACHE: OnceLock<SemanticPackLookupCache> = OnceLock::new();
+
+/// 获取当前全局语义包缓存代际（从 1 开始，供生产 `handlers.rs` 启用进程内语义包缓存）
+pub fn current_pack_epoch() -> u64 {
+    GLOBAL_PACK_EPOCH.load(Ordering::SeqCst)
+}
+
+/// 获取全局进程内只读语义包查表缓存实例
+pub fn global_pack_lookup_cache() -> &'static SemanticPackLookupCache {
+    GLOBAL_PACK_LOOKUP_CACHE.get_or_init(SemanticPackLookupCache::new)
+}
+
+/// 原子递增语义包代际并清空全局语义包查表缓存（语义包重载或释放时调用）
+pub fn invalidate_semantic_pack_cache() -> u64 {
+    let next = GLOBAL_PACK_EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
+    global_pack_lookup_cache().clear();
+    next
 }
