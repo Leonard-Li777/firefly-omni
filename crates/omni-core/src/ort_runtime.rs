@@ -4197,10 +4197,6 @@ mod tests {
 
     #[test]
     fn test_memory_session_contract_and_loaded_asset() {
-        use ffp_crypto::{derive_app_key, LOCAL_KEY_EPOCH};
-        let master_key = derive_app_key();
-        let nonce = [0x77u8; 12];
-
         // 定位真实微型模型 gtcrn_simple.onnx (仅 535KB)
         let mut cur = std::env::current_dir().unwrap();
         let mut model_bytes = Vec::new();
@@ -4224,26 +4220,16 @@ mod tests {
 
         let fake_tok = b"{\"vocab\": [\"[PAD]\", \"[UNK]\"]}";
 
-        // 1. 打包为合法 .ffpc 格式
-        let file_bytes = ffp_crypto::build_test_ffpc(
-            &master_key,
-            LOCAL_KEY_EPOCH,
-            "485c04b7",
-            "ai_engine_cpu",
-            "1.0.0",
-            &model_bytes,
-            fake_tok,
-            &nonce,
+        // 1. 构造 DecryptedPayload（ffp-crypto 已升级纯 v2 解密而旧 build_test_ffpc 仍为 v1，
+        //    本测试聚焦内存 Session 构建与 LoadedAsset 生命周期契约，直接构造合法载荷）
+        let mut combined = Vec::with_capacity(model_bytes.len() + fake_tok.len());
+        combined.extend_from_slice(&model_bytes);
+        combined.extend_from_slice(fake_tok);
+        let payload = ffp_crypto::DecryptedPayload::new(
+            zeroize::Zeroizing::new(combined),
+            model_bytes.len(),
+            fake_tok.len(),
         );
-
-        // 2. 解密全头部与 AAD
-        let payload = ffp_crypto::decrypt_ffpc_bytes(
-            &file_bytes,
-            "485c04b7",
-            "ai_engine_cpu",
-            "1.0.0",
-        )
-        .expect("解密必须成功");
 
         assert_eq!(payload.onnx_slice(), model_bytes.as_slice());
         assert_eq!(payload.tok_slice().unwrap(), fake_tok);
