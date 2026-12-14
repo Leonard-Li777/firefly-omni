@@ -358,8 +358,21 @@ mod cases {
         );
 
         // 2. 构造 6,000+ 节点 6 层树，全部使用真实 14 字节 omw.* / hownet.* 未命中受控码
-        const BUDGET_MS: u128 = 200;
-        let (master_conn, pack_conn) = setup_test_master_and_pack_conns();
+        // debug 未优化构建受零内联与调试断言影响预算放宽至 500ms（回归线性扫描会 >10,000ms）；release 严守 <= 200ms
+        const BUDGET_MS: u128 = if cfg!(debug_assertions) { 500 } else { 200 };
+        let (pack_conn, master_conn) = setup_test_master_and_pack_conns();
+
+        {
+            let tx = master_conn.unchecked_transaction().unwrap();
+            for f in 0..300usize {
+                tx.execute(
+                    "INSERT INTO workspace_files (file_fingerprint, path) VALUES (?1, ?2)",
+                    rusqlite::params![format!("fp_ctrl_6k_{f}"), format!("D:\\bench6k_ctrl\\doc_{f}.txt")],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
 
         let mut owned_rows: Vec<(String, String, String, String)> = Vec::with_capacity(6_000);
         for idx in 0..6_000usize {
