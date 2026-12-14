@@ -5,8 +5,11 @@ use axum::{
 use std::sync::atomic::Ordering;
 use crate::AppState;
 use super::types::*;
-use super::pool::{normalize_db_path_key, normalize_dir_prefix_key, TaxonomyTreeCacheKey};
-use super::tree_fast::query_taxonomy_tree_fast;
+use super::pool::{
+    current_pack_epoch, global_pack_lookup_cache, invalidate_semantic_pack_cache,
+    normalize_db_path_key, normalize_dir_prefix_key, PackCacheIdentity, TaxonomyTreeCacheKey,
+};
+use super::tree_fast::query_taxonomy_tree_fast_with_cache;
 use super::tree_query::*;
 use super::alias_query::*;
 use super::inspect::*;
@@ -55,8 +58,11 @@ pub async fn taxonomy_tree_handler(
                         if let Some(cached) = state.taxonomy_tree_cache.get(&cache_key) {
                             return Ok(cached);
                         }
+                        let pack_epoch = current_pack_epoch();
                         let resp = state.omw.with_conn(|pack_conn| {
-                            query_taxonomy_tree_fast(
+                            let pack_cache = PackCacheIdentity::from_conn(pack_conn, pack_epoch)
+                                .map(|id| (global_pack_lookup_cache(), id));
+                            query_taxonomy_tree_fast_with_cache(
                                 pack_conn,
                                 &locale,
                                 root_filter.as_deref(),
@@ -65,6 +71,7 @@ pub async fn taxonomy_tree_handler(
                                 workspace_id,
                                 directory_prefix.as_deref(),
                                 show_missing,
+                                pack_cache,
                             )
                         })?;
                         state.taxonomy_tree_cache.insert(cache_key, resp.clone());
@@ -121,6 +128,7 @@ pub async fn taxonomy_release_db_handler(
         .filter(|s| !s.is_empty())
         .map(std::path::PathBuf::from);
     let released = state.taxonomy_read_pool.release(target_path.as_deref());
+    invalidate_semantic_pack_cache();
     tracing::info!(
         "[taxonomy_release_db_handler] 已主动释放主库只读连接: target={:?}, released={}",
         target_path,

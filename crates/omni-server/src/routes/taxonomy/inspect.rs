@@ -316,63 +316,150 @@ pub fn evaluate_node_policy(ctx: &NodeEvaluationContext) -> TaxonomyFoldPolicy {
     TaxonomyFoldPolicy::Keep
 }
 
-pub fn load_pack_semantic_meta_for_codes(conn: &Connection, codes: &[String]) -> HashMap<String, NodeSemanticMeta> {
-    if codes.is_empty() || !table_exists(conn, "file_tags") {
+pub fn load_pack_semantic_meta_for_codes(
+    conn: &Connection,
+    codes: &[String],
+) -> HashMap<String, NodeSemanticMeta> {
+    let cache_id = super::pool::PackCacheIdentity::from_conn_global(conn);
+    let cache_ref = cache_id
+        .as_ref()
+        .map(|id| (super::pool::global_pack_lookup_cache(), id));
+    load_pack_semantic_meta_for_codes_cached(conn, codes, cache_ref)
+}
+
+/// 带前缀分流与进程内只读缓存的语义包 `file_tags` 元数据批量查询（Spec v2.1 §2.4 Slice 1D）。
+///
+/// 1. 自动过滤 `_ext.*` / `user.*` 开放自由标签并去重，零访问语义包；
+/// 2. 缓存 `PRAGMA table_info(file_tags)` 列能力位与受控码元数据（含负缓存，仅在 SQL 无错误时回写）；
+/// 3. 未命中批次采用 `PACK_SQL_IN_CHUNK_SIZE`（800）大幅减少 `prepare` 次数。
+pub fn load_pack_semantic_meta_for_codes_cached(
+    conn: &Connection,
+    codes: &[String],
+    cache: Option<(&super::pool::SemanticPackLookupCache, &super::pool::PackCacheIdentity)>,
+) -> HashMap<String, NodeSemanticMeta> {
+    let mut seen = std::collections::HashSet::new();
+    let controlled_codes: Vec<String> = codes
+        .iter()
+        .filter(|c| !super::pool::is_private_free_tag(c) && seen.insert(c.as_str()))
+        .cloned()
+        .collect();
+    if controlled_codes.is_empty() {
         return HashMap::new();
     }
 
-    let mut has_sort_order = false;
-    let mut has_pos = false;
-    let mut has_lexfile = false;
-    let mut has_sememe_category = false;
-
-    if let Ok(mut info_stmt) = conn.prepare("PRAGMA table_info(file_tags)") {
-        if let Ok(rows) = info_stmt.query_map([], |r| r.get::<_, String>(1)) {
-            for col in rows.flatten() {
-                match col.as_str() {
-                    "sort_order" => has_sort_order = true,
-                    "pos" => has_pos = true,
-                    "lexfile" => has_lexfile = true,
-                    "sememe_category" => has_sememe_category = true,
-                    _ => {}
-                }
-            }
+    let cols = if let Some((c, id)) = cache {
+        if let Some(cached_cols) = c.get_file_tags_columns(id) {
+            cached_cols
+        } else {
+            let Some(detected) = detect_file_tags_columns(conn) else {
+                return HashMap::new();
+            };
+            c.set_file_tags_columns(id, detected);
+            detected
         }
+    } else {
+        match detect_file_tags_columns(conn) {
+            Some(detected) => detected,
+            None => return HashMap::new(),
+        }
+    };
+
+    if !cols.has_table {
+        return HashMap::new();
     }
 
-    let sort_expr = if has_sort_order { "sort_order" } else { "0 AS sort_order" };
-    let pos_expr = if has_pos { "pos" } else { "NULL AS pos" };
-    let lex_expr = if has_lexfile { "lexfile" } else { "NULL AS lexfile" };
-    let sem_expr = if has_sememe_category { "sememe_category" } else { "NULL AS sememe_category" };
+    let (mut map, to_query) = if let Some((c, id)) = cache {
+        c.get_meta_batch(id, &controlled_codes)
+    } else {
+        (HashMap::new(), controlled_codes)
+    };
 
-    let mut map = HashMap::new();
-    for chunk in codes.chunks(200) {
+    if to_query.is_empty() {
+        return map;
+    }
+
+    let sort_expr = if cols.has_sort_order { "sort_order" } else { "0 AS sort_order" };
+    let pos_expr = if cols.has_pos { "pos" } else { "NULL AS pos" };
+    let lex_expr = if cols.has_lexfile { "lexfile" } else { "NULL AS lexfile" };
+    let sem_expr = if cols.has_sememe_category { "sememe_category" } else { "NULL AS sememe_category" };
+
+    let mut fetched = HashMap::new();
+    let mut all_chunks_ok = true;
+    for chunk in to_query.chunks(super::pool::PACK_SQL_IN_CHUNK_SIZE) {
         let placeholders = vec!["?"; chunk.len()].join(",");
         let sql = format!(
             "SELECT code, {sort_expr}, {pos_expr}, {lex_expr}, {sem_expr} FROM file_tags WHERE code IN ({placeholders})"
         );
-        if let Ok(mut stmt) = conn.prepare(&sql) {
-            let params: Vec<&dyn rusqlite::ToSql> = chunk.iter().map(|c| c as &dyn rusqlite::ToSql).collect();
-            if let Ok(rows) = stmt.query_map(params.as_slice(), |row| {
-                let code: String = row.get(0)?;
-                let sort_order: i64 = row.get(1).unwrap_or(0);
-                let pos: Option<String> = row.get(2).ok();
-                let lexfile: Option<String> = row.get(3).ok();
-                let sememe_category: Option<u8> = row.get(4).ok();
-                Ok((code, NodeSemanticMeta {
-                    sort_order,
-                    pos,
-                    lexfile,
-                    sememe_category,
-                }))
-            }) {
-                for (code, meta) in rows.flatten() {
-                    map.insert(code, meta);
+        match conn.prepare(&sql) {
+            Ok(mut stmt) => {
+                let params: Vec<&dyn rusqlite::ToSql> =
+                    chunk.iter().map(|c| c as &dyn rusqlite::ToSql).collect();
+                match stmt.query_map(params.as_slice(), |row| {
+                    let code: String = row.get(0)?;
+                    let sort_order: i64 = row.get(1).unwrap_or(0);
+                    let pos: Option<String> = row.get(2).ok();
+                    let lexfile: Option<String> = row.get(3).ok();
+                    let sememe_category: Option<u8> = row.get(4).ok();
+                    Ok((code, NodeSemanticMeta {
+                        sort_order,
+                        pos,
+                        lexfile,
+                        sememe_category,
+                    }))
+                }) {
+                    Ok(rows) => {
+                        for row_res in rows {
+                            match row_res {
+                                Ok((code, meta)) => {
+                                    fetched.insert(code, meta);
+                                }
+                                Err(_) => {
+                                    all_chunks_ok = false;
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        all_chunks_ok = false;
+                    }
                 }
+            }
+            Err(_) => {
+                all_chunks_ok = false;
             }
         }
     }
+
+    if all_chunks_ok {
+        if let Some((c, id)) = cache {
+            c.put_meta_batch(id, &to_query, &fetched);
+        }
+    }
+    map.extend(fetched);
     map
+}
+
+fn detect_file_tags_columns(conn: &Connection) -> Option<super::pool::FileTagsColumns> {
+    if !table_exists(conn, "file_tags") {
+        return Some(super::pool::FileTagsColumns::default());
+    }
+    let mut cols = super::pool::FileTagsColumns {
+        has_table: true,
+        ..Default::default()
+    };
+    let mut info_stmt = conn.prepare("PRAGMA table_info(file_tags)").ok()?;
+    let rows = info_stmt.query_map([], |r| r.get::<_, String>(1)).ok()?;
+    for row_res in rows {
+        let col = row_res.ok()?;
+        match col.as_str() {
+            "sort_order" => cols.has_sort_order = true,
+            "pos" => cols.has_pos = true,
+            "lexfile" => cols.has_lexfile = true,
+            "sememe_category" => cols.has_sememe_category = true,
+            _ => {}
+        }
+    }
+    Some(cols)
 }
 
 pub static SHELL_NOUN_CODES: &[&str] = &[
