@@ -27,8 +27,6 @@ ignore = [
   "RUSTSEC-2026-0546",
   "RUSTSEC-2026-0547",
   "RUSTSEC-2026-0548",
-  # cfb 0.14.0 由 anydoc 0.1.9 / czkawka_core -> infer 0.22.0 锁死版本；待上游升级后移除
-  "RUSTSEC-2026-0436",
   # chrono 标记为 unmaintained（非安全漏洞），待后续统一迁移至 jiff 后移除
   "RUSTSEC-2026-0543",
 ]

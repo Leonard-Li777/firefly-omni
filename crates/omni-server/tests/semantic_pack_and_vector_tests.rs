@@ -573,10 +573,10 @@ async fn test_http_taxonomy_and_vector_endpoints() {
     }
     let upsert_payload = serde_json::json!({
         "items": [
-            { "fileFingerprint": "fp-unit-test-1", "vector": test_vec },
-            { "fileFingerprint": "fp-unit-test-1", "vector": test_vec_384 },
-            { "fileFingerprint": "fp-unit-test-2", "vector": test_vec_384 },
-            { "fileFingerprint": "fp-unit-test-3", "vector": test_vec_384 }
+            { "fileFingerprint": "fp-unit-test-1", "vector": test_vec, "encoderId": 2 },
+            { "fileFingerprint": "fp-unit-test-1", "vector": test_vec_384, "encoderId": 1 },
+            { "fileFingerprint": "fp-unit-test-2", "vector": test_vec_384, "encoderId": 1 },
+            { "fileFingerprint": "fp-unit-test-3", "vector": test_vec_384, "encoderId": 1 }
         ]
     });
 
@@ -650,7 +650,8 @@ async fn test_http_taxonomy_and_vector_endpoints() {
     // 4. POST /api/v1/vector/search (512d)
     let search_payload = serde_json::json!({
         "vector": test_vec,
-        "topK": 5
+        "topK": 5,
+        "encoderFilter": [2]
     });
 
     let req = Request::builder()
