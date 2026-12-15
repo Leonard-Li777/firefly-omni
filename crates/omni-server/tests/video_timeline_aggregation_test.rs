@@ -109,6 +109,7 @@ fn test_ac1_coverage_ranking_dirty_json_blank_skip_and_sidebar_isolation() {
     assert_eq!(structured_visual_tags.len(), 1, "structured_visual_tags 绝不可被污染");
     assert_eq!(mm_tags.len(), 3);
     assert_eq!(mm_tags[0].code, "omw.02121620.n");
+    assert!(!mm_tags[0].name.starts_with("omw."), "展示名绝不可退化为裸 code: {}", mm_tags[0].name);
     assert_eq!(mm_tags[0].engine.as_deref(), Some("visual_timeline"));
     assert!((mm_tags[0].confidence - 0.70).abs() < 1e-4);
     assert_eq!(mm_tags[1].code, "omw.04490091.n");
