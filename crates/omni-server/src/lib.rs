@@ -2578,34 +2578,46 @@ where
         candidates.iter().map(|c| c.code.clone()).collect()
     };
 
-    // 2. 按 ranking_score 降序解析为 TagChainItem（过 G1 词形闸 + enrich_tag + 安全/物理二道过滤）
+    // 2. 按 ranking_score 降序解析为 TagChainItem（经 tag_display 实时译名 + G1 词形闸 + enrich_tag + 安全/物理二道过滤）
+    let lang_str = language.unwrap_or("zh-CN");
+    let is_code_like = |s: &str| {
+        s.starts_with("omw.")
+            || s.starts_with("hownet.")
+            || s.starts_with("builtin.")
+            || s.starts_with("_ext.")
+            || s.starts_with("dim.")
+    };
     let mut timeline_items: Vec<omni_core::TagChainItem> = Vec::with_capacity(candidates.len());
     for cand in &candidates {
         if !allowed_codes.contains(&cand.code) {
             continue;
         }
         let confidence = cand.max_conf.clamp(0.0, 0.99);
-        let mut item = if is_pro {
-            let mut resolved = omni_pro::OmniVisionEngine::resolve_tag_to_chain_item_with_lang(
-                &cand.code,
-                confidence,
-                language,
-            );
-            if omni_core::tag_admissibility::is_rejected_code(&resolved.code) {
-                continue;
+        // 严禁把受控 code 直接传给 resolve_tag_to_chain_item_with_lang（该函数仅收词形 lemma，收 code 会原样回吐 code 为 name）。
+        // 必须通过 tag_display(code, lang) 查 Concept + semantic.pack 动态规范词典 + en 兜底解析母语展示名。
+        let mut display_name = omni_core::tag_identity::tag_display(&cand.code, lang_str);
+        if (display_name.is_empty() || display_name == cand.code || is_code_like(&display_name))
+            && !lang_str.trim().to_ascii_lowercase().starts_with("en")
+        {
+            let en_fallback = omni_core::tag_identity::tag_display(&cand.code, "en");
+            if !en_fallback.is_empty() && en_fallback != cand.code && !is_code_like(&en_fallback) {
+                display_name = en_fallback;
             }
-            resolved.code = cand.code.clone();
-            resolved
-        } else {
-            omni_core::TagChainItem {
-                code: cand.code.clone(),
-                name: cand.code.clone(),
-                confidence,
-                ..Default::default()
-            }
+        }
+        // Pro 生产路径严禁裸受控 code 泄漏进 item.name（否则命名与描述会吐出 omw.xxxx.n.mp4）
+        if is_pro && (display_name.is_empty() || display_name == cand.code || is_code_like(&display_name)) {
+            continue;
+        }
+        if is_pro && omni_core::tag_admissibility::is_g1_rejected(&display_name) {
+            continue;
+        }
+        let mut item = omni_core::TagChainItem {
+            code: cand.code.clone(),
+            name: display_name,
+            confidence,
+            engine: Some("visual_timeline".to_string()),
+            ..Default::default()
         };
-        item.confidence = confidence;
-        item.engine = Some("visual_timeline".to_string());
         enrich_tag(&mut item);
         // 富化后再按完整父级链执行一次物理/安全隔离守卫，并将 slice_hits 写入 sort_order 供下游统一门槛使用
         let via_excluded = item
