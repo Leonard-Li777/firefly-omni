@@ -18,6 +18,18 @@ on:
         description: '发布版本号（如 v0.1.0），留空则使用 Cargo.toml 中的版本'
         required: false
         default: ''
+      publish_mode:
+        description: '编排器传入的发布模式 (candidate / official)'
+        required: false
+        default: 'official'
+      candidate_version:
+        description: '编排器传入的联合发版候选版本号'
+        required: false
+        default: ''
+      correlation_id:
+        description: '编排器 Stage 1 跨仓关联 ID'
+        required: false
+        default: ''
 
 # 防止同一分支并发构建
 concurrency:
