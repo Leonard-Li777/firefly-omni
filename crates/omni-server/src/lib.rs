@@ -2328,7 +2328,7 @@ fn is_video_timeline_excluded_code(code: &str) -> bool {
         return true;
     }
     omni_core::concepts::Concept::from_code(code)
-        .is_some_and(|c| VIDEO_TIMELINE_EXCLUDED_CONCEPTS.contains(&c))
+        .is_some_and(|concept| VIDEO_TIMELINE_EXCLUDED_CONCEPTS.contains(&concept))
 }
 
 /// 纯内存零额外前向聚合视频时间轴受控视觉标签（Spec §3.1.1 / Ticket 03）
