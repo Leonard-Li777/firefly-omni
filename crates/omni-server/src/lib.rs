@@ -2204,6 +2204,462 @@ pub fn filter_video_visual_tags(tags: &mut Vec<String>) {
     tags.retain(|t| !omni_core::is_image_exclusive_tag(t));
 }
 
+/// 视频时间轴聚合视觉标签候选（Spec §3.1.1）
+///
+/// 严守 Processing 只认 code 铁律：严禁携带原始展示名 `name`，展示名仅在 Egress 阶段
+/// 经 `resolve_tag_to_chain_item_with_lang` 按 `req.language` 实时解析。
+#[derive(Debug, Clone, PartialEq)]
+pub struct VideoTimelineTagCandidate {
+    pub code: String,
+    pub max_conf: f32,
+    pub mean_conf: f32,
+    pub slice_hits: usize,
+    pub ranking_score: f32,
+}
+
+/// 视频时间轴命名池应排除的物理元数据与安全/分级受控概念（纯强类型 Concept，严禁自然语言词串比对）
+const VIDEO_TIMELINE_EXCLUDED_CONCEPTS: &[omni_core::concepts::Concept] = &[
+    // 物理元数据（画幅/文字存在性）
+    omni_core::concepts::Concept::画幅,
+    omni_core::concepts::Concept::横屏,
+    omni_core::concepts::Concept::竖屏,
+    omni_core::concepts::Concept::正方形,
+    omni_core::concepts::Concept::超宽长条,
+    omni_core::concepts::Concept::有字图,
+    omni_core::concepts::Concept::无字图,
+    // 安全分级 / 内容分级 / 打码 / 敏感内容 / 水印维度与叶子
+    omni_core::concepts::Concept::内容分级,
+    omni_core::concepts::Concept::色情分级,
+    omni_core::concepts::Concept::打码程度,
+    omni_core::concepts::Concept::敏感内容,
+    omni_core::concepts::Concept::安全等级,
+    omni_core::concepts::Concept::水印程度,
+    omni_core::concepts::Concept::全年龄,
+    omni_core::concepts::Concept::PG_13,
+    omni_core::concepts::Concept::R_15,
+    omni_core::concepts::Concept::R_18,
+    omni_core::concepts::Concept::R_18G,
+    omni_core::concepts::Concept::软色情,
+    omni_core::concepts::Concept::半肉,
+    omni_core::concepts::Concept::纯肉,
+    omni_core::concepts::Concept::特殊XP,
+    omni_core::concepts::Concept::重度猎奇,
+    omni_core::concepts::Concept::无码,
+    omni_core::concepts::Concept::薄码,
+    omni_core::concepts::Concept::有码,
+    omni_core::concepts::Concept::暴恐,
+    omni_core::concepts::Concept::血腥,
+    omni_core::concepts::Concept::涉政,
+    omni_core::concepts::Concept::违规,
+    omni_core::concepts::Concept::辱骂,
+    omni_core::concepts::Concept::公开,
+    omni_core::concepts::Concept::内部,
+    omni_core::concepts::Concept::机密,
+    omni_core::concepts::Concept::绝密,
+    omni_core::concepts::Concept::无水印,
+    omni_core::concepts::Concept::轻水印,
+    omni_core::concepts::Concept::有水印,
+    // 泛载体词：禁止占位时间轴 Top 12 命名池
+    omni_core::concepts::Concept::视频,
+];
+
+/// BFS 传递闭包父子祖先剪枝（支持多跳 `A -> B -> C` 且对任意 2+/3+ 节点环路防互杀）
+fn collect_pruned_ancestors(
+    surviving_codes: &std::collections::HashSet<String>,
+    parent_map: &std::collections::HashMap<String, std::collections::HashSet<String>>,
+) -> std::collections::HashSet<String> {
+    use std::collections::{HashSet, VecDeque};
+
+    let reaches = |start: &str, target: &str| -> bool {
+        let mut visited: HashSet<&str> = HashSet::new();
+        let mut queue: VecDeque<&str> = VecDeque::new();
+        if let Some(ps) = parent_map.get(start) {
+            for p in ps {
+                if visited.insert(p.as_str()) {
+                    queue.push_back(p.as_str());
+                }
+            }
+        }
+        while let Some(curr) = queue.pop_front() {
+            if curr == target {
+                return true;
+            }
+            if let Some(ps) = parent_map.get(curr) {
+                for p in ps {
+                    if visited.insert(p.as_str()) {
+                        queue.push_back(p.as_str());
+                    }
+                }
+            }
+        }
+        false
+    };
+
+    let mut pruned: HashSet<String> = HashSet::new();
+    for code in surviving_codes {
+        let mut visited: HashSet<&str> = HashSet::new();
+        let mut queue: VecDeque<&str> = VecDeque::new();
+        if let Some(ps) = parent_map.get(code) {
+            for p in ps {
+                if p != code && visited.insert(p.as_str()) {
+                    queue.push_back(p.as_str());
+                }
+            }
+        }
+        while let Some(anc) = queue.pop_front() {
+            if anc != code.as_str() && surviving_codes.contains(anc) && !reaches(anc, code) {
+                pruned.insert(anc.to_string());
+            }
+            if let Some(ps) = parent_map.get(anc) {
+                for p in ps {
+                    if p != code && visited.insert(p.as_str()) {
+                        queue.push_back(p.as_str());
+                    }
+                }
+            }
+        }
+    }
+    pruned
+}
+
+/// 判定单个受控 code 或其父级链是否属于视频时间轴命名池应排除的物理元数据/安全分级/纯图片概念
+fn is_video_timeline_excluded_code(code: &str) -> bool {
+    if omni_core::is_image_exclusive_tag(code) || omni_core::is_sensitive_subtree_code(code) {
+        return true;
+    }
+    omni_core::concepts::Concept::from_code(code)
+        .is_some_and(|c| VIDEO_TIMELINE_EXCLUDED_CONCEPTS.contains(&c))
+}
+
+/// 纯内存零额外前向聚合视频时间轴受控视觉标签（Spec §3.1.1 / Ticket 03）
+///
+/// - 脏 JSON 容错：逐条安全解析 `chunk.meta`（禁止 `unwrap`），兼容对象形态与 JSON 字符串形态；
+/// - 分母解耦：`N` 为合法 JSON 且 `degenerate_blank != true` 的唯一 `chunk_index` 总数（不要求存在 `visual_tags`）；
+/// - 覆盖率评分：`ranking_score = mean_conf * sqrt(slice_hits / N)`（全程 `f64` 计算，排序前按 `1e-4` 量化）；
+/// - 单帧噪声阻尼：`N >= 3` 时 `slice_hits == 1 && max_conf < 0.75` 不入选；
+/// - 截断前父子祖先剪枝：在 Top 12 截断前剔除已有更具体子节点共现的宽泛父节点。
+pub fn aggregate_video_chunk_visual_tags(
+    video_chunks: &[omni_core::OmniVideoChunk],
+) -> Vec<VideoTimelineTagCandidate> {
+    use std::cmp::Reverse;
+    use std::collections::{HashMap, HashSet};
+
+    // 1. 按唯一 chunk_index 解耦统计有效切片分母 N 与单切片内同 code 最大置信度
+    let mut valid_chunk_indices: HashSet<usize> = HashSet::new();
+    let mut per_slice_max_conf: HashMap<usize, HashMap<String, f64>> = HashMap::new();
+    let mut code_parents: HashMap<String, HashSet<String>> = HashMap::new();
+
+    for chunk in video_chunks {
+        let parsed_owned: serde_json::Value;
+        let Some(meta_obj) = (match chunk.meta.as_ref() {
+            Some(serde_json::Value::Object(map)) => Some(map),
+            Some(serde_json::Value::String(raw)) => match serde_json::from_str::<serde_json::Value>(raw) {
+                Ok(val) => {
+                    parsed_owned = val;
+                    parsed_owned.as_object()
+                }
+                Err(_) => None,
+            },
+            _ => None,
+        }) else {
+            continue;
+        };
+
+        let is_blank = meta_obj
+            .get("degenerate_blank")
+            .and_then(|v| {
+                v.as_bool()
+                    .or_else(|| v.as_i64().map(|n| n == 1))
+            })
+            .unwrap_or(false);
+        if is_blank {
+            continue;
+        }
+
+        // 有效非黑屏切片计入分母 N（不要求存在 visual_tags 数组）
+        valid_chunk_indices.insert(chunk.chunk_index);
+
+        let Some(tags_arr) = meta_obj.get("visual_tags").and_then(|v| v.as_array()) else {
+            continue;
+        };
+
+        let slice_map = per_slice_max_conf.entry(chunk.chunk_index).or_default();
+
+        for entry in tags_arr {
+            let Some(obj) = entry.as_object() else {
+                continue;
+            };
+            let Some(code) = obj
+                .get("code")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let Some(conf) = obj.get("confidence").and_then(|v| v.as_f64()) else {
+                continue;
+            };
+            // 入口严格校验有限性与合法区间 [0.0, 1.0]，再过 >= 0.50 门限
+            if !conf.is_finite() || !(0.0..=1.0).contains(&conf) || conf < 0.50 {
+                continue;
+            }
+            // 仅保留受控三分区码（自动排除 _ext.{hash8} / dim.* / 裸词面）
+            if !omni_core::is_controlled_code(code) {
+                continue;
+            }
+
+            let via_parent = obj
+                .get("via_parent_code")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mut parents_vec: Vec<&str> = Vec::new();
+            if let Some(vp) = via_parent {
+                parents_vec.push(vp);
+            }
+            if let Some(p_arr) = obj.get("parent_codes").and_then(|v| v.as_array()) {
+                for p in p_arr.iter().filter_map(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                    parents_vec.push(p);
+                }
+            }
+
+            // 过视频域纯图片排他门禁、物理元数据、安全分级与泛载体过滤（零堆分配）
+            if is_video_timeline_excluded_code(code)
+                || parents_vec.iter().any(|p| is_video_timeline_excluded_code(p))
+            {
+                continue;
+            }
+
+            // 单切片内同 code 取 MAX(confidence)
+            let slot = slice_map.entry(code.to_string()).or_insert(conf);
+            if conf > *slot {
+                *slot = conf;
+            }
+
+            // 收集父子关系供截断前祖先剪枝
+            if !parents_vec.is_empty() {
+                let pset = code_parents.entry(code.to_string()).or_default();
+                for p in parents_vec {
+                    if p != code {
+                        pset.insert(p.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let n = valid_chunk_indices.len();
+    if n == 0 {
+        return Vec::new();
+    }
+
+    // 2. 跨唯一 chunk_index 聚合 slice_hits / mean_conf / max_conf / ranking_score
+    struct RawAgg {
+        sum_conf: f64,
+        max_conf: f64,
+        slice_hits: usize,
+    }
+    let mut agg_by_code: HashMap<String, RawAgg> = HashMap::new();
+    for (_chunk_idx, slice_map) in per_slice_max_conf {
+        for (code, conf) in slice_map {
+            let entry = agg_by_code.entry(code).or_insert(RawAgg {
+                sum_conf: 0.0,
+                max_conf: 0.0,
+                slice_hits: 0,
+            });
+            entry.sum_conf += conf;
+            if conf > entry.max_conf {
+                entry.max_conf = conf;
+            }
+            entry.slice_hits += 1;
+        }
+    }
+
+    struct ScoredCandidate {
+        code: String,
+        max_conf: f64,
+        mean_conf: f64,
+        slice_hits: usize,
+        ranking_score: f64,
+    }
+
+    let n_f64 = n as f64;
+    let mut pool: Vec<ScoredCandidate> = agg_by_code
+        .into_iter()
+        .filter_map(|(code, agg)| {
+            if agg.slice_hits == 0 {
+                return None;
+            }
+            // 单帧噪声阻尼：N >= 3 时，slice_hits == 1 && max_conf < 0.75 不进入命名候选池
+            if n >= 3 && agg.slice_hits == 1 && agg.max_conf < 0.75 {
+                return None;
+            }
+            let mean_conf = agg.sum_conf / (agg.slice_hits as f64);
+            let ranking_score = mean_conf * ((agg.slice_hits as f64) / n_f64).sqrt();
+            Some(ScoredCandidate {
+                code,
+                max_conf: agg.max_conf,
+                mean_conf,
+                slice_hits: agg.slice_hits,
+                ranking_score,
+            })
+        })
+        .collect();
+
+    // 3. 截断前父子祖先剪枝（BFS 传递闭包 + 任意环路防互杀）：剔除宽泛上位词保留具体子节点
+    let surviving_codes: HashSet<String> = pool.iter().map(|c| c.code.clone()).collect();
+    let pruned_ancestors = collect_pruned_ancestors(&surviving_codes, &code_parents);
+    pool.retain(|c| !pruned_ancestors.contains(&c.code));
+
+    // 4. 1e-4 量化全序排序（消除 Rust f32 与 SQL/JS f64 浮点尾差）后取 Top 12
+    pool.sort_by(|a, b| {
+        let a_rank_q = (a.ranking_score * 10000.0).round() as i64;
+        let b_rank_q = (b.ranking_score * 10000.0).round() as i64;
+        let a_mean_q = (a.mean_conf * 10000.0).round() as i64;
+        let b_mean_q = (b.mean_conf * 10000.0).round() as i64;
+        (Reverse(a_rank_q), Reverse(a.slice_hits), Reverse(a_mean_q), a.code.as_str())
+            .cmp(&(Reverse(b_rank_q), Reverse(b.slice_hits), Reverse(b_mean_q), b.code.as_str()))
+    });
+    pool.truncate(12);
+
+    pool.into_iter()
+        .map(|c| VideoTimelineTagCandidate {
+            code: c.code,
+            max_conf: (c.max_conf as f32).clamp(0.0, 0.99),
+            mean_conf: c.mean_conf as f32,
+            slice_hits: c.slice_hits,
+            ranking_score: c.ranking_score as f32,
+        })
+        .collect()
+}
+
+/// 构造视频 `MultimodalContext.visual_tags`（消费范围隔离，严禁污染 `detected_visual_tags` / `structured_visual_tags`）
+///
+/// 返回 `(multimodal_visual_tags, timeline_only_codes)`：
+/// - 时间轴命名候选严格按 `ranking_score` 降序置于前部，标记 `engine = Some("visual_timeline")`，
+///   `confidence` 保持原始 `max_conf.clamp(0.0, 0.99)`，`sort_order` 记录 `slice_hits` 供下游统一门槛判定；
+/// - 代表帧独有标签追加其后（不覆盖已评分的时间轴项）；
+/// - `timeline_only_codes` 记录仅来自时间轴命名池的 code，供后续剥离 `fused_tags` 防侧边栏落库污染。
+pub fn build_video_multimodal_visual_tags<F>(
+    video_chunks: &[omni_core::OmniVideoChunk],
+    structured_visual_tags: &[omni_core::TagChainItem],
+    clip_mutual_tags: &[(String, f32, &'static str)],
+    photo_type: Option<&str>,
+    language: Option<&str>,
+    is_pro: bool,
+    mut enrich_tag: F,
+) -> (Vec<omni_core::TagChainItem>, std::collections::HashSet<String>)
+where
+    F: FnMut(&mut omni_core::TagChainItem),
+{
+    use std::collections::{HashMap, HashSet};
+
+    let candidates = aggregate_video_chunk_visual_tags(video_chunks);
+    if candidates.is_empty() {
+        return (structured_visual_tags.to_vec(), HashSet::new());
+    }
+
+    // 1. 过 domain_matrix 门禁（保持 ranking_score 顺序，不对时间轴标签彼此套单帧互斥）
+    let allowed_codes: HashSet<String> = if is_pro {
+        let mut codes_for_gate: Vec<String> = candidates.iter().map(|c| c.code.clone()).collect();
+        let engine_lookup: HashMap<String, String> = codes_for_gate
+            .iter()
+            .map(|c| (c.clone(), "visual_timeline".to_string()))
+            .collect();
+        omni_pro::OmniVisionEngine::apply_domain_matrix_gating(
+            &mut codes_for_gate,
+            clip_mutual_tags,
+            photo_type,
+            &engine_lookup,
+        );
+        codes_for_gate.into_iter().collect()
+    } else {
+        candidates.iter().map(|c| c.code.clone()).collect()
+    };
+
+    // 2. 按 ranking_score 降序解析为 TagChainItem（过 G1 词形闸 + enrich_tag + 安全/物理二道过滤）
+    let mut timeline_items: Vec<omni_core::TagChainItem> = Vec::with_capacity(candidates.len());
+    for cand in &candidates {
+        if !allowed_codes.contains(&cand.code) {
+            continue;
+        }
+        let confidence = cand.max_conf.clamp(0.0, 0.99);
+        let mut item = if is_pro {
+            let mut resolved = omni_pro::OmniVisionEngine::resolve_tag_to_chain_item_with_lang(
+                &cand.code,
+                confidence,
+                language,
+            );
+            if omni_core::tag_admissibility::is_rejected_code(&resolved.code) {
+                continue;
+            }
+            resolved.code = cand.code.clone();
+            resolved
+        } else {
+            omni_core::TagChainItem {
+                code: cand.code.clone(),
+                name: cand.code.clone(),
+                confidence,
+                ..Default::default()
+            }
+        };
+        item.confidence = confidence;
+        item.engine = Some("visual_timeline".to_string());
+        enrich_tag(&mut item);
+        // 富化后再按完整父级链执行一次物理/安全隔离守卫，并将 slice_hits 写入 sort_order 供下游统一门槛使用
+        let via_excluded = item
+            .via_parent_code
+            .as_deref()
+            .is_some_and(is_video_timeline_excluded_code);
+        let parent_excluded = item
+            .parent_codes
+            .iter()
+            .any(|p| is_video_timeline_excluded_code(p));
+        if is_video_timeline_excluded_code(&item.code) || via_excluded || parent_excluded {
+            continue;
+        }
+        item.sort_order = Some(cand.slice_hits as i64);
+        timeline_items.push(item);
+    }
+
+    // 3. 富化后补一次父子祖先剪枝（BFS 传递闭包 + 防环，保留严格 ranking_score 降序）
+    let item_codes: HashSet<String> = timeline_items.iter().map(|t| t.code.clone()).collect();
+    let mut item_parents: HashMap<String, HashSet<String>> = HashMap::new();
+    for item in &timeline_items {
+        let pset = item_parents.entry(item.code.clone()).or_default();
+        if let Some(ref vp) = item.via_parent_code {
+            if vp != &item.code {
+                pset.insert(vp.clone());
+            }
+        }
+        for p in &item.parent_codes {
+            if p != &item.code {
+                pset.insert(p.clone());
+            }
+        }
+    }
+    let post_pruned = collect_pruned_ancestors(&item_codes, &item_parents);
+    timeline_items.retain(|t| !post_pruned.contains(&t.code));
+
+    // 4. 计算仅来自时间轴命名池的 code 集合，并将原始代表帧标签追加其后：
+    //    - AvSalienceRouter 按 code 首次出现去重，故优先消费前置的 visual_timeline（按 ranking_score 排序）；
+    //    - fusion.rs 候选池采集直接跳过 engine="visual_timeline"，故仅消费后置的原始 structured_visual_tags（零侧边栏污染）。
+    let rep_codes: HashSet<&str> = structured_visual_tags
+        .iter()
+        .map(|t| t.code.as_str())
+        .collect();
+    let timeline_only_codes: HashSet<String> = timeline_items
+        .iter()
+        .filter(|t| !rep_codes.contains(t.code.as_str()))
+        .map(|t| t.code.clone())
+        .collect();
+
+    let mut combined = timeline_items;
+    combined.extend(structured_visual_tags.iter().cloned());
+    (combined, timeline_only_codes)
+}
+
 /// 纯内存多核零拷贝并行视觉感知流水线: 支持单张图像与视频代表帧的视觉打标与特征提取
 pub fn run_vision_pipeline_on_image(
     inspect_img: &image::DynamicImage,
@@ -5429,6 +5885,21 @@ async fn perceive_file_handler(
 
     // 9. 第三阶段: 双锚点交叉向量验证与多模态终局融合 (Task 626，迁入 spawn_blocking 防阻塞 Tokio worker)
     // 汇聚第二阶段收集到的所有多模态异构信息为 MultimodalContext（含 Ticket 01 structural_signals 直通）
+    // 视频时间轴聚合视觉标签仅注入命名融合池（按 ranking_score 降序前置，代表帧独有标签追加其后），
+    // 严禁写入 detected_visual_tags / structured_visual_tags 污染用户侧边栏（Spec §3.1.1）
+    let (multimodal_visual_tags, timeline_only_codes) = if is_video && !video_chunks.is_empty() {
+        build_video_multimodal_visual_tags(
+            &video_chunks,
+            &structured_visual_tags,
+            &clip_mutual_tags,
+            photo_type.as_deref(),
+            req.language.as_deref(),
+            is_pro,
+            &enrich_tag,
+        )
+    } else {
+        (structured_visual_tags.clone(), std::collections::HashSet::new())
+    };
     let current_policies = state.dimension_policies.read().unwrap_or_else(|e| e.into_inner()).clone();
     let structural_signals = build_structural_signals(
         &metadata,
@@ -5453,7 +5924,7 @@ async fn perceive_file_handler(
         // 对外契约字段为 `asr`（Issue 0046 §1），MultimodalContext 内部沿用历史名 audio_transcript
         audio_transcript: asr.clone(),
         lrc_text: lrc.clone(),
-        visual_tags: structured_visual_tags.clone(),
+        visual_tags: multimodal_visual_tags,
         text_tags: extracted_text_tags.clone(),
         exif_metadata: metadata.clone(),
         is_image,
@@ -5613,6 +6084,17 @@ async fn perceive_file_handler(
     let fused_tags = if !fusion_outcome.fused_tags.is_empty() {
         let mut filtered = fusion_outcome.fused_tags;
         filtered.retain(|t| t.confidence >= EXIT_CONFIDENCE_THRESHOLD);
+        // 消费范围隔离（Spec §3.1.1 / AC-10）：仅来自视频时间轴命名池（未出现在代表帧或文本标签）的标签
+        // 严禁经 fused_tags 透出落库至桌面端 file_tag_relations 污染侧边栏
+        if !timeline_only_codes.is_empty() {
+            let text_tag_codes: std::collections::HashSet<&str> = extracted_text_tags
+                .iter()
+                .map(|t| t.code.as_str())
+                .collect();
+            filtered.retain(|t| {
+                !timeline_only_codes.contains(&t.code) || text_tag_codes.contains(t.code.as_str())
+            });
+        }
         filtered
     } else {
         // ADR-0045：融合引擎无产出时**不得**回退为 visual_tags 整份拷贝。
