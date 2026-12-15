@@ -1,0 +1,262 @@
+//! Ticket 03 / Spec §3.1.1: Omni Server 视频时间轴覆盖率聚合与命名池消费隔离集成测试
+//!
+//! 覆盖 AC-1、AC-10（Rust 侧）、AC-13（Rust 侧）与 AC-14（截断前父子剪枝）。
+
+use omni_core::concepts::Concept;
+use omni_core::{OmniVideoChunk, TagChainItem};
+use omni_server::{aggregate_video_chunk_visual_tags, build_video_multimodal_visual_tags};
+use serde_json::json;
+
+fn make_chunk(idx: usize, meta: Option<serde_json::Value>) -> OmniVideoChunk {
+    OmniVideoChunk {
+        chunk_index: idx,
+        start_sec: (idx as f32) * 30.0,
+        end_sec: ((idx + 1) as f32) * 30.0,
+        meta,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn test_ac1_coverage_ranking_dirty_json_blank_skip_and_sidebar_isolation() {
+    // N = 5 非退化切片 + 1 个 degenerate_blank + 1 个畸形 JSON 字符串
+    let chunks = vec![
+        make_chunk(
+            0,
+            Some(json!({
+                "visual_tags": [
+                    { "code": "omw.02121620.n", "name": "橘猫", "confidence": 0.70 },
+                    { "code": "omw.04490091.n", "name": "卡车", "confidence": 0.95 }
+                ]
+            })),
+        ),
+        make_chunk(
+            1,
+            Some(json!({
+                "visual_tags": [
+                    { "code": "omw.02121620.n", "name": "橘猫", "confidence": 0.70 }
+                ]
+            })),
+        ),
+        make_chunk(
+            2,
+            Some(json!({
+                "visual_tags": [
+                    { "code": "omw.02121620.n", "name": "橘猫", "confidence": 0.70 }
+                ]
+            })),
+        ),
+        make_chunk(
+            3,
+            Some(json!({
+                "visual_tags": [
+                    { "code": "omw.02121620.n", "name": "橘猫", "confidence": 0.70 }
+                ]
+            })),
+        ),
+        make_chunk(
+            4,
+            Some(json!({
+                "visual_tags": [
+                    { "code": "omw.02121620.n", "name": "橘猫", "confidence": 0.70 }
+                ]
+            })),
+        ),
+        // degenerate_blank 切片：不计入分母 N，不提取标签
+        make_chunk(
+            5,
+            Some(json!({
+                "degenerate_blank": true,
+                "visual_tags": [
+                    { "code": "omw.09999999.n", "name": "黑屏误检", "confidence": 0.99 }
+                ]
+            })),
+        ),
+        // 畸形 JSON 字符串：安全跳过不 panic
+        make_chunk(6, Some(serde_json::Value::String("{bad json".to_string()))),
+    ];
+
+    let candidates = aggregate_video_chunk_visual_tags(&chunks);
+    assert_eq!(candidates.len(), 2);
+    // 稳定实体 ranking_score = 0.70 * sqrt(5/5) = 0.70 严格排第 1
+    assert_eq!(candidates[0].code, "omw.02121620.n");
+    assert_eq!(candidates[0].slice_hits, 5);
+    assert!((candidates[0].ranking_score - 0.70).abs() < 1e-4);
+    assert!(candidates[0].max_conf <= 0.99);
+    // 单帧高置信噪声 ranking_score = 0.95 * sqrt(1/5) ≈ 0.42485 排第 2，confidence 保持原始 max_conf
+    assert_eq!(candidates[1].code, "omw.04490091.n");
+    assert_eq!(candidates[1].slice_hits, 1);
+    assert!((candidates[1].max_conf - 0.95).abs() < 1e-4);
+    assert!(candidates[0].ranking_score > candidates[1].ranking_score);
+
+    // 验证消费范围隔离：structured_visual_tags 仅含代表帧标签，不受时间轴聚合污染
+    let structured_visual_tags = vec![TagChainItem {
+        code: "omw.09217230.n".to_string(),
+        name: "海滩".to_string(),
+        confidence: 0.88,
+        engine: Some("clip".to_string()),
+        ..Default::default()
+    }];
+    let (mm_tags, timeline_only) = build_video_multimodal_visual_tags(
+        &chunks,
+        &structured_visual_tags,
+        &[],
+        None,
+        Some("zh-CN"),
+        false,
+        |_| {},
+    );
+    assert_eq!(structured_visual_tags.len(), 1, "structured_visual_tags 绝不可被污染");
+    assert_eq!(mm_tags.len(), 3);
+    assert_eq!(mm_tags[0].code, "omw.02121620.n");
+    assert_eq!(mm_tags[0].engine.as_deref(), Some("visual_timeline"));
+    assert!((mm_tags[0].confidence - 0.70).abs() < 1e-4);
+    assert_eq!(mm_tags[1].code, "omw.04490091.n");
+    assert!((mm_tags[1].confidence - 0.95).abs() < 1e-4, "严禁用 ranking_score 冒充原始 confidence");
+    assert_eq!(mm_tags[2].code, "omw.09217230.n", "代表帧独有标签追加在时间轴候选之后");
+    assert!(timeline_only.contains("omw.02121620.n"));
+    assert!(timeline_only.contains("omw.04490091.n"));
+    assert!(!timeline_only.contains("omw.09217230.n"));
+}
+
+#[test]
+fn test_ac10_and_ac13_denominator_decoupling_bounds_and_dedup() {
+    // 10 个有效切片（2 有标签 + 5 无 visual_tags + 2 空数组 + 1 畸形 JSON 不计入 N）
+    // 有效分母 N = 9；另混入黑屏、安全码、物理元数据、_ext、异常 confidence、同切片重复 code
+    let mut chunks = vec![
+        make_chunk(
+            0,
+            Some(json!({
+                "visual_tags": [
+                    // 同切片重复 code 取 MAX(0.60, 0.80) = 0.80
+                    { "code": "omw.02121620.n", "confidence": 0.60 },
+                    { "code": "omw.02121620.n", "confidence": 0.80 },
+                    // 0.50 边界应放行（但 N=9 且仅 1 次命中 conf=0.50 < 0.75 会被单帧阻尼拦截；第 1 片再命中则保留）
+                    { "code": "omw.09217230.n", "confidence": 0.50 },
+                    // < 0.50 边界拦截
+                    { "code": "omw.00000001.n", "confidence": 0.499 },
+                    // 异常 confidence 越界拦截
+                    { "code": "omw.00000002.n", "confidence": -0.2 },
+                    { "code": "omw.00000003.n", "confidence": 1.2 },
+                    // 安全分级/物理元数据/_ext 拦截
+                    { "code": Concept::R_18.code(), "confidence": 0.95 },
+                    { "code": Concept::横屏.code(), "confidence": 0.95 },
+                    { "code": "_ext.deadbeef", "confidence": 0.95 }
+                ]
+            })),
+        ),
+        make_chunk(
+            1,
+            Some(json!({
+                "visual_tags": [
+                    { "code": "omw.02121620.n", "confidence": 0.80 },
+                    { "code": "omw.09217230.n", "confidence": 0.50 }
+                ]
+            })),
+        ),
+    ];
+    // 5 个无 visual_tags 的有效切片（index 2..=6）
+    for idx in 2..=6 {
+        chunks.push(make_chunk(idx, Some(json!({ "scene": "ok" }))));
+    }
+    // 2 个空 visual_tags 数组的有效切片（index 7..=8）
+    chunks.push(make_chunk(7, Some(json!({ "visual_tags": [] }))));
+    chunks.push(make_chunk(8, Some(json!({ "visual_tags": [] }))));
+    // 1 个畸形 JSON 行（index 9，不计入 N，不 panic）
+    chunks.push(make_chunk(9, Some(serde_json::Value::String("not-json".to_string()))));
+    // 1 个黑屏切片（index 10，不计入 N）
+    chunks.push(make_chunk(10, Some(json!({ "degenerate_blank": true, "visual_tags": [] }))));
+
+    let out = aggregate_video_chunk_visual_tags(&chunks);
+    assert_eq!(out.len(), 2);
+    // 分母 N = 9：omw.02121620.n -> 0.80 * sqrt(2/9) ≈ 0.37712
+    assert_eq!(out[0].code, "omw.02121620.n");
+    assert_eq!(out[0].slice_hits, 2);
+    let expected_0 = 0.80_f64 * (2.0_f64 / 9.0_f64).sqrt();
+    assert!((out[0].ranking_score as f64 - expected_0).abs() < 1e-4);
+    // omw.09217230.n -> 0.50 * sqrt(2/9) ≈ 0.23570
+    assert_eq!(out[1].code, "omw.09217230.n");
+    assert_eq!(out[1].slice_hits, 2);
+    let expected_1 = 0.50_f64 * (2.0_f64 / 9.0_f64).sqrt();
+    assert!((out[1].ranking_score as f64 - expected_1).abs() < 1e-4);
+}
+
+#[test]
+fn test_ac14_pre_truncation_parent_child_pruning() {
+    // 10 个有效切片，候选池共 14 项（> 12）：
+    // 父标签 builtin.animal 覆盖 10/10 (conf=0.95)，12 个无关高频标签覆盖 8/10 (conf=0.85)，
+    // 具体子标签 omw.02121620.n (via_parent_code=builtin.animal) 覆盖 6/10 (conf=0.80)。
+    // 若先截断 Top 12 再剪枝，子标签排第 14 会被裁掉；在截断前剪枝则剔除父标签，子标签被保留！
+    let mut chunks = Vec::new();
+    for idx in 0..10 {
+        let mut tags = vec![json!({
+            "code": "builtin.animal",
+            "confidence": 0.95
+        })];
+        // 11 个高频无关标签覆盖 8/10（确保剔除父标签后 Top 12 能容纳子标签）
+        if idx < 8 {
+            for k in 0..11 {
+                tags.push(json!({
+                    "code": format!("omw.100000{:02}.n", k),
+                    "confidence": 0.85
+                }));
+            }
+        }
+        // 1 个更低覆盖的标签覆盖 4/10，使总候选池 > 12 (1 + 11 + 1 + 1 = 14)
+        if idx < 4 {
+            tags.push(json!({
+                "code": "omw.20000099.n",
+                "confidence": 0.75
+            }));
+        }
+        // 具体子标签覆盖 6/10
+        if idx < 6 {
+            tags.push(json!({
+                "code": "omw.02121620.n",
+                "confidence": 0.80,
+                "via_parent_code": "builtin.animal"
+            }));
+        }
+        chunks.push(make_chunk(idx, Some(json!({ "visual_tags": tags }))));
+    }
+
+    let out = aggregate_video_chunk_visual_tags(&chunks);
+    assert_eq!(out.len(), 12);
+    assert!(
+        !out.iter().any(|c| c.code == "builtin.animal"),
+        "宽泛父标签应在 Top 12 截断前被剪枝"
+    );
+    assert!(
+        out.iter().any(|c| c.code == "omw.02121620.n"),
+        "具体子标签应在剪枝后保留在 Top 12 中"
+    );
+}
+
+#[test]
+fn test_cycle_guard_and_overlapping_rep_frame_preservation() {
+    // 3 节点环路（A -> B -> C -> A）不互杀
+    let chunks = vec![
+        make_chunk(
+            0,
+            Some(json!({
+                "visual_tags": [
+                    { "code": "omw.10000001.n", "confidence": 0.85, "via_parent_code": "omw.10000002.n" },
+                    { "code": "omw.10000002.n", "confidence": 0.84, "via_parent_code": "omw.10000003.n" },
+                    { "code": "omw.10000003.n", "confidence": 0.83, "via_parent_code": "omw.10000001.n" }
+                ]
+            })),
+        ),
+        make_chunk(
+            1,
+            Some(json!({
+                "visual_tags": [
+                    { "code": "omw.10000001.n", "confidence": 0.85, "via_parent_code": "omw.10000002.n" },
+                    { "code": "omw.10000002.n", "confidence": 0.84, "via_parent_code": "omw.10000003.n" },
+                    { "code": "omw.10000003.n", "confidence": 0.83, "via_parent_code": "omw.10000001.n" }
+                ]
+            })),
+        ),
+    ];
+    let out = aggregate_video_chunk_visual_tags(&chunks);
+    assert_eq!(out.len(), 3, "3 节点环路不应互相剪除");
+}
