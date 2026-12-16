@@ -37,3 +37,23 @@ unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = []
+
+[licenses]
+# Rust crate 许可证唯一事实源（Spec §1.2 / §2.1；既有外部工具 ExifTool Artistic-2.0 在第三方声明中独立登记）
+# 严禁引入 GPL / AGPL / LGPL / MPL-2.0（例如 resvg <= 0.44）进入 omni-pro 核心二进制
+confidence-threshold = 0.8
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Unicode-3.0",
+  "Unicode-DFS-2016",
+  "Zlib",
+  "BSL-1.0",
+  "CC0-1.0",
+  "Unlicense",
+  "OpenSSL",
+]
