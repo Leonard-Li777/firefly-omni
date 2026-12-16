@@ -24,7 +24,7 @@ pub struct VectorUpsertItem {
     #[serde(alias = "file_fingerprint")]
     pub file_fingerprint: String,
     pub vector: Vec<f32>,
-    /// 编码器身份（0=Unknown/Legacy, 1=Bekko, 2=ChineseCLIP, 3=MobileCLIP, 4=Gemma）。
+    /// 编码器身份（0=Unknown/Legacy, 1=Bekko, 2=ChineseCLIP, 3=MobileCLIP, 4=Gemma, 5=WeMM-Omni-0.9B）。
     /// HTTP 层用 `Option<u8>` 接收以便区分缺省；缺省一律 400 `encoder_id_required`
     /// （缺字节默认 0 只适用于旧落盘文件读取，不适用于 HTTP 入参）。
     #[serde(default)]
@@ -263,14 +263,40 @@ fn resolve_upsert_batch(
 }
 
 /// 检索入参校验：`encoderFilter` 必填且不得为空数组，缺省/空数组一律
-/// 400 `encoder_filter_required`。纯校验，由 handler 在 `spawn_blocking` 与检索之前调用。
+/// 400 `encoder_filter_required`；仅接受已注册编码器身份（`0..=5`），
+/// 且严格禁止 WeMM-Omni-0.9B (`[5]`) 与 Gemma (`[4]`) 或其他编码器跨空间混查。
+/// 纯校验，由 handler 在 `spawn_blocking` 与检索之前调用。
 fn resolve_encoder_filter(
     filter: Option<Vec<u8>>,
 ) -> Result<Vec<u8>, (StatusCode, &'static str)> {
-    match filter {
-        Some(list) if !list.is_empty() => Ok(list),
-        _ => Err((StatusCode::BAD_REQUEST, "encoder_filter_required")),
+    use omni_pro::vector_engine::encoder_id;
+
+    let list = match filter {
+        Some(list) if !list.is_empty() => list,
+        _ => return Err((StatusCode::BAD_REQUEST, "encoder_filter_required")),
+    };
+
+    for &id in &list {
+        match id {
+            encoder_id::UNKNOWN
+            | encoder_id::BEKKO
+            | encoder_id::CHINESE_CLIP
+            | encoder_id::MOBILE_CLIP
+            | encoder_id::GEMMA
+            | encoder_id::WEMM_OMNI_0_9B => {}
+            _ => return Err((StatusCode::BAD_REQUEST, "encoder_filter_invalid")),
+        }
     }
+
+    // 同源隔离铁律（v4-end-to-end-architecture.md §4.7 / WeMM Spec v1.10.0 §3.3）：
+    // WeMM-Omni-0.9B [5] 必须独立检索，严禁与 Gemma [4] 或其他编码器混查。
+    if list.contains(&encoder_id::WEMM_OMNI_0_9B)
+        && list.iter().any(|&id| id != encoder_id::WEMM_OMNI_0_9B)
+    {
+        return Err((StatusCode::BAD_REQUEST, "encoder_filter_mixed_space"));
+    }
+
+    Ok(list)
 }
 
 /// 构造 upsert 拒绝响应（与校验函数返回的状态码/错误串一一对应）
@@ -1743,5 +1769,248 @@ mod tests {
         assert_eq!(light_enc, full.1);
         assert_eq!(light_enc, 4);
         assert_eq!(engine.get_vector_encoder_id("fp_missing", 512), None);
+    }
+
+    /* ---------------- WeMM Spec v1.10.0 Ticket 05：[5] 路白名单、同源隔离与精确批量删 ---------------- */
+
+    /// 构造指定维度的单元测试向量（在给定主轴上置高权，确保不同向量可控区分相似度）
+    fn unit_512_vec(primary_idx: usize, secondary_idx: usize, secondary_weight: f32) -> Vec<f32> {
+        let mut v = vec![0.0_f32; 512];
+        v[primary_idx % 512] = 1.0;
+        v[secondary_idx % 512] += secondary_weight;
+        v
+    }
+
+    /// Ticket 05 AC: `encoder_id::WEMM_OMNI_0_9B = 5` 与 `WEMM_OMNI_ALLOWED` 白名单校验，
+    /// 同时保证空/缺省仍 400 `encoder_filter_required`、严禁 `[4]`/`[5]` 混查与未注册编码器。
+    #[test]
+    fn wemm_omni_encoder_filter_whitelist_and_rejection() {
+        assert_eq!(encoder_id::WEMM_OMNI_0_9B, 5);
+        assert_eq!(encoder_id::WEMM_OMNI_ALLOWED, &[5u8]);
+
+        // upsert 接受 encoderId = 5
+        let batch = resolve_upsert_batch(vec![VectorUpsertItem {
+            file_fingerprint: "fp_av:w1:v5:s0:v1:0".to_string(),
+            vector: unit_512_vec(0, 1, 0.2),
+            encoder_id: Some(encoder_id::WEMM_OMNI_0_9B),
+        }])
+        .expect("WeMM encoderId=5 必须通过 upsert 校验");
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].encoder_id, encoder_id::WEMM_OMNI_0_9B);
+
+        // search 白名单接受 [5] 与 [4]
+        assert_eq!(
+            resolve_encoder_filter(Some(encoder_id::WEMM_OMNI_ALLOWED.to_vec()))
+                .expect("encoderFilter=[5] 必须合法放行"),
+            vec![encoder_id::WEMM_OMNI_0_9B]
+        );
+        assert_eq!(
+            resolve_encoder_filter(Some(encoder_id::GEMMA_ALLOWED.to_vec()))
+                .expect("encoderFilter=[4] 必须合法放行"),
+            vec![encoder_id::GEMMA]
+        );
+
+        // 缺省或空数组仍 100% 返回 400 encoder_filter_required
+        for empty in [None, Some(Vec::new())] {
+            let (status, code) =
+                resolve_encoder_filter(empty).expect_err("缺省或空 encoderFilter 必须拒绝");
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(code, "encoder_filter_required");
+        }
+
+        // 严禁跨编码器 [4]/[5] 或 [5]/[2] 混查
+        for mixed in [
+            vec![encoder_id::GEMMA, encoder_id::WEMM_OMNI_0_9B],
+            vec![encoder_id::WEMM_OMNI_0_9B, encoder_id::GEMMA],
+            vec![encoder_id::WEMM_OMNI_0_9B, encoder_id::CHINESE_CLIP],
+        ] {
+            let (status, code) =
+                resolve_encoder_filter(Some(mixed)).expect_err("跨 [5] 混查必须返回 400");
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(code, "encoder_filter_mixed_space");
+        }
+
+        // 未注册编码器 ID 必须被拒绝
+        let (status, code) =
+            resolve_encoder_filter(Some(vec![99])).expect_err("未注册 encoder_id 必须拒绝");
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(code, "encoder_filter_invalid");
+    }
+
+    /// Ticket 05 AC: 同文件 `[4]`（Gemma）与 `[5]`（WeMM）共用 `vectors_512.bin` 且 100% 物理隔离，
+    /// 支持真前缀键幂等写入与 `k' = 2k` 超取召回返回完整键名和分数。
+    #[test]
+    fn wemm_v5_and_gemma_v4_share_512_slot_with_strict_isolation_and_2k_recall() {
+        let engine = omni_pro::VectorEngine::in_memory();
+        let query = unit_512_vec(10, 11, 0.0);
+
+        // 同文件既写入 [4] Gemma 512 维向量（整文件 + 旧切片），又写入 [5] WeMM 真前缀键 5 条切片
+        let gemma_items = vec![
+            omni_pro::vector_engine::VectorUpsertItem {
+                file_fingerprint: "fp_video_iso".to_string(),
+                vector: query.clone(),
+                encoder_id: encoder_id::GEMMA,
+            },
+            omni_pro::vector_engine::VectorUpsertItem {
+                file_fingerprint: "fp_video_iso:c0".to_string(),
+                vector: unit_512_vec(10, 12, 0.1),
+                encoder_id: encoder_id::GEMMA,
+            },
+        ];
+        let wemm_keys = [
+            "fp_video_iso:w42:v5:s0:m1:0",
+            "fp_video_iso:w42:v5:s0:m1:1",
+            "fp_video_iso:w42:v5:s0:m1:2",
+            "fp_video_iso:w42:v5:s0:m1:3",
+            "fp_video_iso:w42:v5:s0:m1:4",
+        ];
+        let wemm_items: Vec<omni_pro::vector_engine::VectorUpsertItem> = wemm_keys
+            .iter()
+            .enumerate()
+            .map(|(idx, key)| omni_pro::vector_engine::VectorUpsertItem {
+                file_fingerprint: (*key).to_string(),
+                vector: unit_512_vec(10, 20 + idx, (idx as f32) * 0.25),
+                encoder_id: encoder_id::WEMM_OMNI_0_9B,
+            })
+            .collect();
+
+        engine.batch_upsert(&gemma_items).expect("写入 [4] 向量失败");
+        engine.batch_upsert(&wemm_items).expect("写入 [5] 向量失败");
+
+        // 验证零格式变更：直接复用 vectors_512.bin，不存在 1024 维槽位文件
+        assert_eq!(engine.count_by_dim(512), 7);
+        assert!(engine.dir().join("vectors_512.bin").is_file());
+        assert!(!engine.dir().join("vectors_1024.bin").exists());
+
+        // 幂等覆盖写入同一真前缀键：总条数不变，且不影响 [4] 路
+        engine
+            .batch_upsert(&[omni_pro::vector_engine::VectorUpsertItem {
+                file_fingerprint: wemm_keys[0].to_string(),
+                vector: query.clone(),
+                encoder_id: encoder_id::WEMM_OMNI_0_9B,
+            }])
+            .expect("幂等覆写 [5] 键失败");
+        assert_eq!(engine.count_by_dim(512), 7, "幂等覆写不得产生重复记录");
+
+        // 按 encoderFilter=[5] 执行 k' = 2k（k=2 -> k'=4）超取召回：零泄露 [4] 向量
+        let filter_v5 = resolve_encoder_filter(Some(encoder_id::WEMM_OMNI_ALLOWED.to_vec()))
+            .expect("[5] 白名单必须合法");
+        let k = 2usize;
+        let k_prime = 2 * k;
+        let hits_v5 = engine
+            .search_with_scope(&query, k_prime, None, Some(filter_v5.as_slice()), None)
+            .expect("[5] 路检索失败");
+        assert_eq!(hits_v5.len(), k_prime, "k'=2k 超取必须返回 4 条候选");
+        assert!(
+            hits_v5
+                .iter()
+                .all(|m| m.encoder_id == encoder_id::WEMM_OMNI_0_9B),
+            "[5] 路检索严禁泄露 [4] 向量"
+        );
+        assert!(
+            hits_v5
+                .iter()
+                .all(|m| m.file_fingerprint.starts_with("fp_video_iso:w42:v5:s0:m1:")),
+            "[5] 路召回必须保留完整真前缀键名"
+        );
+        assert!(
+            hits_v5.iter().all(|m| m.score.is_finite()),
+            "召回分数必须为有限浮点"
+        );
+        assert!(
+            hits_v5.windows(2).all(|w| w[0].score >= w[1].score),
+            "召回结果必须按相似度降序排列"
+        );
+        assert_eq!(
+            hits_v5[0].file_fingerprint, wemm_keys[0],
+            "与 query 100% 重合的切片必须排首位"
+        );
+
+        // 按 encoderFilter=[4] 检索：零泄露 [5] 向量
+        let filter_v4 = resolve_encoder_filter(Some(encoder_id::GEMMA_ALLOWED.to_vec()))
+            .expect("[4] 白名单必须合法");
+        let hits_v4 = engine
+            .search_with_scope(&query, 10, None, Some(filter_v4.as_slice()), None)
+            .expect("[4] 路检索失败");
+        assert_eq!(hits_v4.len(), 2, "[4] 路应精确召回 2 条 Gemma 记录");
+        assert!(
+            hits_v4.iter().all(|m| m.encoder_id == encoder_id::GEMMA),
+            "[4] 路检索严禁泄露 [5] 向量"
+        );
+    }
+
+    /// Ticket 05 AC-5: 精确批量删除 `{fp}:w{ws}:v5:s0:{ver}:{0..N-1}` 后，
+    /// 目标 `[5]` 键 100% 清零且同文件 `[4]`（Gemma）检索零受损。
+    #[test]
+    fn wemm_v5_exact_batch_delete_preserves_gemma_v4_vectors() {
+        let engine = omni_pro::VectorEngine::in_memory();
+        let vec_512 = unit_512_vec(3, 4, 0.15);
+
+        let gemma_keys = ["fp_ac5", "fp_ac5:c0", "fp_ac5:c1"];
+        let wemm_keys = [
+            "fp_ac5:w7:v5:s0:v1:0",
+            "fp_ac5:w7:v5:s0:v1:1",
+            "fp_ac5:w7:v5:s0:v1:2",
+        ];
+
+        let mut all_items = Vec::new();
+        for key in gemma_keys {
+            all_items.push(omni_pro::vector_engine::VectorUpsertItem {
+                file_fingerprint: key.to_string(),
+                vector: vec_512.clone(),
+                encoder_id: encoder_id::GEMMA,
+            });
+        }
+        for key in wemm_keys {
+            all_items.push(omni_pro::vector_engine::VectorUpsertItem {
+                file_fingerprint: key.to_string(),
+                vector: vec_512.clone(),
+                encoder_id: encoder_id::WEMM_OMNI_0_9B,
+            });
+        }
+        engine.batch_upsert(&all_items).expect("批量写入失败");
+        assert_eq!(engine.count_by_dim(512), 6);
+
+        // 模拟 DELETE /api/v1/vector/delete 精确批量删除 [5] 路真前缀键
+        let delete_json = serde_json::json!({
+            "fileFingerprints": wemm_keys
+        });
+        let payload: VectorDeletePayload =
+            serde_json::from_value(delete_json).expect("DELETE 载荷解析失败");
+        let target_keys = match payload {
+            VectorDeletePayload::List { file_fingerprints } => file_fingerprints,
+            _ => panic!("应解析为 List 载荷"),
+        };
+
+        let deleted = engine.delete(&target_keys).expect("精确批量删除失败");
+        assert_eq!(deleted, 3, "必须精确删除全部 3 条 [5] 路真前缀键");
+
+        // 目标 [5] 键 100% 清零
+        for key in wemm_keys {
+            assert_eq!(
+                engine.get_vector_encoder_id(key, 512),
+                None,
+                "已删 [5] 键不得残留: {key}"
+            );
+        }
+        let hits_v5 = engine
+            .search_with_scope(&vec_512, 10, None, Some(encoder_id::WEMM_OMNI_ALLOWED), None)
+            .expect("删除后 [5] 路检索失败");
+        assert!(hits_v5.is_empty(), "删除后 [5] 路检索必须 100% 为空");
+
+        // 同文件 [4]（Gemma）向量 100% 不受影响
+        assert_eq!(engine.count_by_dim(512), 3);
+        for key in gemma_keys {
+            assert_eq!(
+                engine.get_vector_encoder_id(key, 512),
+                Some(encoder_id::GEMMA),
+                "同文件 [4] 向量不得受损: {key}"
+            );
+        }
+        let hits_v4 = engine
+            .search_with_scope(&vec_512, 10, None, Some(encoder_id::GEMMA_ALLOWED), None)
+            .expect("删除 [5] 后 [4] 路检索失败");
+        assert_eq!(hits_v4.len(), 3, "删除 [5] 后 [4] 路全部 3 条记录必须完好召回");
+        assert!(hits_v4.iter().all(|m| m.encoder_id == encoder_id::GEMMA));
     }
 }

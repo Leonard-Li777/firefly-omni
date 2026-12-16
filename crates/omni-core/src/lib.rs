@@ -135,7 +135,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// zvec v3 编码器身份契约（单字节 `encoder_id`，**不加 modality 位**）
 ///
-/// 取值固定：`0=Unknown/Legacy, 1=Bekko, 2=ChineseCLIP, 3=MobileCLIP, 4=Gemma`。
+/// 取值固定：`0=Unknown/Legacy, 1=Bekko, 2=ChineseCLIP, 3=MobileCLIP, 4=Gemma, 5=WeMM-Omni-0.9B`。
 /// 该字节标识「编码器族 / 向量空间身份」，不标识模态或池化变体；池化口径变更属于空间版本
 /// 变更，必须升 `ZVEC_VERSION`。统一定义在 omni-core，供 `vector_engine` / `omni-vision` /
 /// `omni-server` 复用，禁止各层散落魔数。
@@ -150,11 +150,16 @@ pub mod encoder_id {
     pub const MOBILE_CLIP: u8 = 3;
     /// EmbeddingGemma（MRL 256/512/768）
     pub const GEMMA: u8 = 4;
+    /// WeMM-Omni-0.9B 音画联合嵌入（MRL 锁定 512 维，直接复用 `vectors_512.bin`，
+    /// 通过 `encoder_id = 5` 与同槽位 Gemma `[4]` / CLIP `[2/3]` 严格物理隔离）
+    pub const WEMM_OMNI_0_9B: u8 = 5;
 
     /// classic_light 384 槽位查询/直读白名单：仅 Bekko，允许 v2 旧记录过渡
     pub const CLASSIC_384_ALLOWED: &[u8] = &[UNKNOWN, BEKKO];
-    /// gemma_unified 档位查询/直读白名单：512 槽与 classic CLIP 共用，必须严格排除
+    /// gemma_unified 档位查询/直读白名单：512 槽与 classic CLIP / WeMM 共用，必须严格排除
     pub const GEMMA_ALLOWED: &[u8] = &[GEMMA];
+    /// WeMM-Omni-0.9B 512 维音画检索查询/直读白名单：与同槽位 Gemma `[4]` / CLIP `[2/3]` 严格隔离，严禁混查
+    pub const WEMM_OMNI_ALLOWED: &[u8] = &[WEMM_OMNI_0_9B];
 }
 
 /// 基础分析与配置规范 (对齐 Desktop ConfigKey)
