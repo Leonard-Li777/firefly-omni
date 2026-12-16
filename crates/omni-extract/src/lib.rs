@@ -9,6 +9,8 @@ use std::io::Read;
 use std::path::Path;
 use tracing::{info, warn};
 
+pub mod design_tier0;
+
 /// 原生事实标签抽取引擎 (Task 2)：元数据直读 + 下沉物理事实 → 受控标签链 `fact_tags`
 pub use omni_pro::fact_tags::*;
 
@@ -76,7 +78,15 @@ impl OmniExtractor {
         let metadata_duration_ms = t_meta_start.elapsed().as_millis() as u64;
 
         // 3. 校验文件分类
-        let is_pdf = ext == "pdf" || mime_type == "application/pdf";
+        let is_ai_pdf = ext == "ai"
+            && std::fs::File::open(p)
+                .ok()
+                .and_then(|mut f| {
+                    let mut h = [0u8; 5];
+                    f.read_exact(&mut h).ok().map(|_| &h == b"%PDF-")
+                })
+                .unwrap_or(false);
+        let is_pdf = ext == "pdf" || mime_type == "application/pdf" || is_ai_pdf;
         let is_image = mime_type.starts_with("image/") || matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tiff");
         let is_audio = mime_type.starts_with("audio/") || matches!(ext.as_str(), "mp3" | "flac" | "wav" | "aac" | "ogg" | "m4a");
         let is_video = mime_type.starts_with("video/") || matches!(ext.as_str(), "mp4" | "mkv" | "mov" | "avi");
@@ -84,12 +94,27 @@ impl OmniExtractor {
         let is_unknown_raw = !is_image && !is_audio && !is_video && !is_pdf && !is_office;
         let is_text_or_code = is_plain_text_or_code_ext(&ext) || mime_type.starts_with("text/") || mime_type.contains("json") || mime_type.contains("xml") || is_unknown_raw;
 
+        // 3.5 Tier 0 专业设计/CAD/图表/3D/字体元数据与结构化正文提取
+        let mut handled_by_design_tier0 = false;
+        if let Ok(Some(t0)) = design_tier0::extract_tier0_text_and_meta(p, &ext) {
+            if !t0.markdown_content.is_empty() {
+                result.markdown_content = t0.markdown_content;
+            }
+            if let Some(dm) = t0.design_meta {
+                if let Ok(val) = serde_json::to_value(dm) {
+                    result.metadata["design"] = val;
+                }
+            }
+            handled_by_design_tier0 = true;
+        }
+
         // 4. 根据分析模式 (analysis_mode) 执行文本内容提取
         let mode = config.analysis_mode.to_lowercase();
-        let should_extract_content = match mode.as_str() {
-            "simple" => is_text_or_code,
-            "document" | "full" | _ => is_text_or_code || is_pdf || is_office,
-        };
+        let should_extract_content = !handled_by_design_tier0
+            && match mode.as_str() {
+                "simple" => is_text_or_code,
+                "document" | "full" | _ => is_text_or_code || is_pdf || is_office,
+            };
 
         let mut doc_duration_ms: Option<u64> = None;
         let mut text_duration_ms: Option<u64> = None;
@@ -767,14 +792,18 @@ fn bind_to_kill_on_close_job(child: &std::process::Child) -> Option<JobHandle> {
     }
 }
 
-/// ExifTool -stay_open 守护进程句柄（单进程常驻内存，延迟初始化，原子同步管道通信）
+/// ExifTool -stay_open 守护进程句柄（常驻池 worker，支持空闲 60s 自退与 `--` canonical 路径）
 struct ExifToolDaemon {
     child: std::process::Child,
     stdin: std::process::ChildStdin,
     stdout_reader: std::io::BufReader<std::process::ChildStdout>,
+    last_used: std::time::Instant,
     #[cfg(windows)]
     _job: Option<JobHandle>,
 }
+
+const EXIFTOOL_POOL_MAX_WORKERS: usize = 2;
+const EXIFTOOL_IDLE_RETIRE_SECS: u64 = 60;
 
 impl ExifToolDaemon {
     fn spawn(exe: &std::path::Path) -> Option<Self> {
@@ -804,16 +833,29 @@ impl ExifToolDaemon {
             child,
             stdin,
             stdout_reader,
+            last_used: std::time::Instant::now(),
             #[cfg(windows)]
             _job,
         })
     }
 
-    fn query(&mut self, abs_path: &std::path::Path) -> Option<serde_json::Map<String, serde_json::Value>> {
+    fn is_idle_expired(&self) -> bool {
+        self.last_used.elapsed() >= std::time::Duration::from_secs(EXIFTOOL_IDLE_RETIRE_SECS)
+    }
+
+    fn query(&mut self, canonical_path: &std::path::Path) -> Option<serde_json::Map<String, serde_json::Value>> {
         use std::io::{BufRead, Write};
 
-        // 发送命令：每行一个参数，末尾以 -execute 触发
-        let cmd = format!("-json\n-fast2\n-charset\nfilename=utf8\n{}\n-execute\n", abs_path.display());
+        let path_str = canonical_path.to_str()?;
+        if path_str.contains('\0') || path_str.contains('\n') || path_str.contains('\r') || !canonical_path.is_absolute() {
+            return None;
+        }
+
+        // Spec §3.2: 参数块以 `--` 结束并仅接收 canonical 绝对路径（无 shell）
+        let cmd = format!(
+            "-json\n-fast2\n-charset\nfilename=utf8\n--\n{}\n-execute\n",
+            path_str
+        );
         self.stdin.write_all(cmd.as_bytes()).ok()?;
         self.stdin.flush().ok()?;
 
@@ -832,6 +874,7 @@ impl ExifToolDaemon {
             }
         }
 
+        self.last_used = std::time::Instant::now();
         let trimmed = output.trim();
         if trimmed.is_empty() {
             return None;
@@ -851,27 +894,41 @@ impl Drop for ExifToolDaemon {
     }
 }
 
-/// 全局 ExifTool 守护进程单例
-static EXIFTOOL_DAEMON: std::sync::OnceLock<std::sync::Mutex<Option<ExifToolDaemon>>> = std::sync::OnceLock::new();
+/// 全局 ExifTool 常驻池（并发 ≤ 2，空闲 60s 自退）
+static EXIFTOOL_POOL: std::sync::OnceLock<[std::sync::Mutex<Option<ExifToolDaemon>>; EXIFTOOL_POOL_MAX_WORKERS]> =
+    std::sync::OnceLock::new();
+static EXIFTOOL_POOL_RR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// 显式关闭 ExifTool 守护进程（供 CLI 模式在进程退出前释放所有管道资源，常驻服务模式无需调用）
+fn get_exiftool_pool() -> &'static [std::sync::Mutex<Option<ExifToolDaemon>>; EXIFTOOL_POOL_MAX_WORKERS] {
+    EXIFTOOL_POOL.get_or_init(|| [std::sync::Mutex::new(None), std::sync::Mutex::new(None)])
+}
+
+/// 显式关闭 ExifTool 守护进程池（供 CLI 模式在进程退出前释放所有管道资源）
 pub fn shutdown_exiftool_daemon() {
-    if let Some(mutex) = EXIFTOOL_DAEMON.get() {
-        if let Ok(mut guard) = mutex.lock() {
-            if let Some(mut daemon) = guard.take() {
-                use std::io::Write;
-                let _ = daemon.stdin.write_all(b"-stay_open\nFalse\n");
-                let _ = daemon.stdin.flush();
-                let _ = daemon.child.kill();
+    if let Some(pool) = EXIFTOOL_POOL.get() {
+        for slot in pool {
+            if let Ok(mut guard) = slot.lock() {
+                if let Some(mut daemon) = guard.take() {
+                    use std::io::Write;
+                    let _ = daemon.stdin.write_all(b"-stay_open\nFalse\n");
+                    let _ = daemon.stdin.flush();
+                    let _ = daemon.child.kill();
+                }
             }
         }
     }
 }
 
 /// 提取全量 ExifTool 字典 (包含 Creator, Producer, CreateDate, ModifyDate, PDFVersion, PageCount 等全量 100+ 属性)
-/// 对于 PDF 优先使用 Rust 原生 lopdf 毫秒级提取；对于其他文件使用常驻内存的 ExifTool -stay_open 守护进程（~2ms 响应）
+/// 对于 DICOM (`.dcm`/`.dicom`) 硬性禁用 ExifTool（Spec §2.1 / §3.1 隐私脱敏铁律）；
+/// 对于 PDF 优先使用 Rust 原生 lopdf 毫秒级提取；对于其他文件使用常驻池（并发 ≤ 2，空闲 60s 自退）。
 pub fn extract_full_exiftool_metadata(p: &Path) -> serde_json::Map<String, serde_json::Value> {
     let mut map = serde_json::Map::new();
+
+    // 硬性隐私防线：DICOM 严禁调用 ExifTool
+    if omni_core::is_dicom_extension(p) {
+        return map;
+    }
 
     let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
     // 优先 0：对于 PDF 文件，优先使用 Rust 原生 lopdf 提取（<3ms，彻底避免 ExifTool 在 AES 加密 PDF 上的 3.5s 卡顿）
@@ -881,31 +938,34 @@ pub fn extract_full_exiftool_metadata(p: &Path) -> serde_json::Map<String, serde
         }
     }
 
-    let abs_path = if p.is_relative() {
-        std::env::current_dir().map(|cwd| cwd.join(p)).unwrap_or_else(|_| p.to_path_buf())
-    } else {
-        p.to_path_buf()
+    let canonical_path = match std::fs::canonicalize(p) {
+        Ok(c) => c,
+        Err(_) => return map,
     };
 
-    // 优先 1：调用 exiftool -stay_open 守护进程（常驻内存，响应通常 < 5ms）
+    // 优先 1：调用 exiftool -stay_open 常驻池（并发 ≤ 2，空闲 60s 自退）
     if let Some(exe_path) = find_exiftool_executable() {
-        let daemon_lock = EXIFTOOL_DAEMON.get_or_init(|| {
-            std::sync::Mutex::new(ExifToolDaemon::spawn(&exe_path))
-        });
+        let pool = get_exiftool_pool();
+        let slot_idx = EXIFTOOL_POOL_RR.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % EXIFTOOL_POOL_MAX_WORKERS;
 
         let mut first_obj_opt = None;
-        if let Ok(mut guard) = daemon_lock.lock() {
+        if let Ok(mut guard) = pool[slot_idx].lock() {
+            if let Some(daemon) = guard.as_ref() {
+                if daemon.is_idle_expired() {
+                    *guard = None;
+                }
+            }
             if guard.is_none() {
                 *guard = ExifToolDaemon::spawn(&exe_path);
             }
             if let Some(daemon) = guard.as_mut() {
-                if let Some(obj) = daemon.query(&abs_path) {
+                if let Some(obj) = daemon.query(&canonical_path) {
                     first_obj_opt = Some(obj);
                 } else {
                     // 查询失败可能子进程异常，尝试重启一次
                     *guard = ExifToolDaemon::spawn(&exe_path);
                     if let Some(daemon) = guard.as_mut() {
-                        first_obj_opt = daemon.query(&abs_path);
+                        first_obj_opt = daemon.query(&canonical_path);
                     }
                 }
             }

@@ -110,6 +110,11 @@ fn main() -> anyhow::Result<()> {
         std::process::exit(exit_code);
     }
 
+    // Spec v1.8.4 §3.2 / Ticket 03：--decode-worker 常驻受限子进程首行短路（零 Tokio / HTTP / SQLite / ORT）
+    if let Some(exit_code) = omni_server::try_run_decode_worker_from_env_args() {
+        std::process::exit(exit_code);
+    }
+
     let cli = Cli::parse();
     // 零 I/O / 零日志 / 零 DB / 零 ORT 极速诊断拦截
     if let Some(exit_code) = handle_fast_diagnostic_command(&cli) {

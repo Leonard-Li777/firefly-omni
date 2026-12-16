@@ -6,3 +6,5 @@ pub mod vector;
 pub mod fs_search;
 pub mod modules;
 pub mod nsfw;
+pub mod design_middleware;
+pub mod vision_pure;
