@@ -1384,9 +1384,112 @@ pub fn to_native_path_str<P: AsRef<std::path::Path>>(path: P) -> String {
     }
 }
 
+/// BFS 传递闭包父子祖先剪枝（支持多跳 `A -> B -> C` 且对任意 2+/3+ 节点环路防互杀）
+///
+/// 作为 `omni-server` 与 `omni-text` 共用的单一事实源（SSOT，Backlog #281）：
+/// 若某个存活子节点经单跳或多跳 `parent_map` 可达某存活祖先，且该祖先无法反向到达该子节点（不在同一强连通环路中），
+/// 则将该宽泛祖先加入返回集合供调用方剔除。
+pub fn collect_pruned_ancestors<K>(
+    surviving_codes: &std::collections::HashSet<K>,
+    parent_map: &std::collections::HashMap<K, std::collections::HashSet<K>>,
+) -> std::collections::HashSet<String>
+where
+    K: std::borrow::Borrow<str> + Eq + std::hash::Hash,
+{
+    use std::collections::{HashSet, VecDeque};
+
+    let reaches = |start: &str, target: &str| -> bool {
+        let mut visited: HashSet<&str> = HashSet::new();
+        let mut queue: VecDeque<&str> = VecDeque::new();
+        if let Some(ps) = parent_map.get(start) {
+            for p in ps {
+                let p_str = p.borrow();
+                if visited.insert(p_str) {
+                    queue.push_back(p_str);
+                }
+            }
+        }
+        while let Some(curr) = queue.pop_front() {
+            if curr == target {
+                return true;
+            }
+            if let Some(ps) = parent_map.get(curr) {
+                for p in ps {
+                    let p_str = p.borrow();
+                    if visited.insert(p_str) {
+                        queue.push_back(p_str);
+                    }
+                }
+            }
+        }
+        false
+    };
+
+    let mut pruned: HashSet<String> = HashSet::new();
+    for code_key in surviving_codes {
+        let code = code_key.borrow();
+        let mut visited: HashSet<&str> = HashSet::new();
+        let mut queue: VecDeque<&str> = VecDeque::new();
+        if let Some(ps) = parent_map.get(code) {
+            for p in ps {
+                let p_str = p.borrow();
+                if p_str != code && visited.insert(p_str) {
+                    queue.push_back(p_str);
+                }
+            }
+        }
+        while let Some(anc) = queue.pop_front() {
+            if anc != code && surviving_codes.contains(anc) && !reaches(anc, code) {
+                pruned.insert(anc.to_string());
+            }
+            if let Some(ps) = parent_map.get(anc) {
+                for p in ps {
+                    let p_str = p.borrow();
+                    if p_str != code && visited.insert(p_str) {
+                        queue.push_back(p_str);
+                    }
+                }
+            }
+        }
+    }
+    pruned
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_collect_pruned_ancestors_transitive_and_cycle_safe() {
+        use std::collections::{HashMap, HashSet};
+
+        // 1. 多跳传递闭包 A -> B -> C，其中 B 未存活，C 应被 A 剪枝
+        let surviving: HashSet<String> = ["A", "C"].into_iter().map(String::from).collect();
+        let mut parents: HashMap<String, HashSet<String>> = HashMap::new();
+        parents.insert("A".into(), ["B".into()].into_iter().collect());
+        parents.insert("B".into(), ["C".into()].into_iter().collect());
+        let pruned = collect_pruned_ancestors(&surviving, &parents);
+        assert!(pruned.contains("C"));
+        assert!(!pruned.contains("A"));
+
+        // 2. 二节点互环 X <-> Y 防互杀（均保留）
+        let surviving_2cycle: HashSet<String> = ["X", "Y"].into_iter().map(String::from).collect();
+        let mut parents_2cycle: HashMap<String, HashSet<String>> = HashMap::new();
+        parents_2cycle.insert("X".into(), ["Y".into()].into_iter().collect());
+        parents_2cycle.insert("Y".into(), ["X".into()].into_iter().collect());
+        assert!(collect_pruned_ancestors(&surviving_2cycle, &parents_2cycle).is_empty());
+
+        // 3. 三节点强连通环 P -> Q -> R -> P 防互杀，但环外祖先 ROOT 应被剪枝
+        let surviving_3cycle: HashSet<String> =
+            ["P", "Q", "R", "ROOT"].into_iter().map(String::from).collect();
+        let mut parents_3cycle: HashMap<String, HashSet<String>> = HashMap::new();
+        parents_3cycle.insert("P".into(), ["Q".into()].into_iter().collect());
+        parents_3cycle.insert("Q".into(), ["R".into()].into_iter().collect());
+        parents_3cycle.insert("R".into(), ["P".into(), "ROOT".into()].into_iter().collect());
+        let pruned_3cycle = collect_pruned_ancestors(&surviving_3cycle, &parents_3cycle);
+        assert_eq!(pruned_3cycle.len(), 1);
+        assert!(pruned_3cycle.contains("ROOT"));
+    }
 
     #[test]
     fn test_audio_transcribe_response_truncated_serde_default() {

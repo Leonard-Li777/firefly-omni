@@ -2312,65 +2312,6 @@ const VIDEO_TIMELINE_EXCLUDED_CONCEPTS: &[omni_core::concepts::Concept] = &[
     omni_core::concepts::Concept::视频,
 ];
 
-/// BFS 传递闭包父子祖先剪枝（支持多跳 `A -> B -> C` 且对任意 2+/3+ 节点环路防互杀）
-fn collect_pruned_ancestors(
-    surviving_codes: &std::collections::HashSet<String>,
-    parent_map: &std::collections::HashMap<String, std::collections::HashSet<String>>,
-) -> std::collections::HashSet<String> {
-    use std::collections::{HashSet, VecDeque};
-
-    let reaches = |start: &str, target: &str| -> bool {
-        let mut visited: HashSet<&str> = HashSet::new();
-        let mut queue: VecDeque<&str> = VecDeque::new();
-        if let Some(ps) = parent_map.get(start) {
-            for p in ps {
-                if visited.insert(p.as_str()) {
-                    queue.push_back(p.as_str());
-                }
-            }
-        }
-        while let Some(curr) = queue.pop_front() {
-            if curr == target {
-                return true;
-            }
-            if let Some(ps) = parent_map.get(curr) {
-                for p in ps {
-                    if visited.insert(p.as_str()) {
-                        queue.push_back(p.as_str());
-                    }
-                }
-            }
-        }
-        false
-    };
-
-    let mut pruned: HashSet<String> = HashSet::new();
-    for code in surviving_codes {
-        let mut visited: HashSet<&str> = HashSet::new();
-        let mut queue: VecDeque<&str> = VecDeque::new();
-        if let Some(ps) = parent_map.get(code) {
-            for p in ps {
-                if p != code && visited.insert(p.as_str()) {
-                    queue.push_back(p.as_str());
-                }
-            }
-        }
-        while let Some(anc) = queue.pop_front() {
-            if anc != code.as_str() && surviving_codes.contains(anc) && !reaches(anc, code) {
-                pruned.insert(anc.to_string());
-            }
-            if let Some(ps) = parent_map.get(anc) {
-                for p in ps {
-                    if p != code && visited.insert(p.as_str()) {
-                        queue.push_back(p.as_str());
-                    }
-                }
-            }
-        }
-    }
-    pruned
-}
-
 /// 判定单个受控 code 或其父级链是否属于视频时间轴命名池应排除的物理元数据/安全分级/纯图片概念
 fn is_video_timeline_excluded_code(code: &str) -> bool {
     if omni_core::is_image_exclusive_tag(code) || omni_core::is_sensitive_subtree_code(code) {
@@ -2556,9 +2497,9 @@ pub fn aggregate_video_chunk_visual_tags(
         })
         .collect();
 
-    // 3. 截断前父子祖先剪枝（BFS 传递闭包 + 任意环路防互杀）：剔除宽泛上位词保留具体子节点
+    // 3. 截断前父子祖先剪枝（复用 omni_core SSOT：BFS 传递闭包 + 任意环路防互杀）
     let surviving_codes: HashSet<String> = pool.iter().map(|c| c.code.clone()).collect();
-    let pruned_ancestors = collect_pruned_ancestors(&surviving_codes, &code_parents);
+    let pruned_ancestors = omni_core::collect_pruned_ancestors(&surviving_codes, &code_parents);
     pool.retain(|c| !pruned_ancestors.contains(&c.code));
 
     // 4. 1e-4 量化全序排序（消除 Rust f32 与 SQL/JS f64 浮点尾差）后取 Top 12
@@ -2653,9 +2594,31 @@ where
                 display_name = en_fallback;
             }
         }
-        // Pro 生产路径严禁裸受控 code 泄漏进 item.name（否则命名与描述会吐出 omw.xxxx.n.mp4）
-        if is_pro && (display_name.is_empty() || display_name == cand.code || is_code_like(&display_name)) {
-            continue;
+        // Pro 生产路径严禁裸受控 code 泄漏进 item.name（否则命名与描述会吐出 omw.xxxx.n.mp4）；
+        // 非 Pro（Lite / 无 semantic.pack 单测环境）若 tag_display 均未命中，回落切片自带的非裸码 name
+        if display_name.is_empty() || display_name == cand.code || is_code_like(&display_name) {
+            if is_pro {
+                continue;
+            }
+            if let Some(chunk_name) = video_chunks.iter().find_map(|ch| {
+                let meta_obj = ch.meta.as_ref()?.as_object()?;
+                let tags_arr = meta_obj.get("visual_tags")?.as_array()?;
+                tags_arr.iter().find_map(|entry| {
+                    let obj = entry.as_object()?;
+                    let code = obj.get("code")?.as_str()?.trim();
+                    if code != cand.code {
+                        return None;
+                    }
+                    let name = obj.get("name")?.as_str()?.trim();
+                    if !name.is_empty() && name != cand.code && !is_code_like(name) {
+                        Some(name.to_string())
+                    } else {
+                        None
+                    }
+                })
+            }) {
+                display_name = chunk_name;
+            }
         }
         if is_pro && omni_core::tag_admissibility::is_g1_rejected(&display_name) {
             continue;
@@ -2700,7 +2663,7 @@ where
             }
         }
     }
-    let post_pruned = collect_pruned_ancestors(&item_codes, &item_parents);
+    let post_pruned = omni_core::collect_pruned_ancestors(&item_codes, &item_parents);
     timeline_items.retain(|t| !post_pruned.contains(&t.code));
 
     // 4. 计算仅来自时间轴命名池的 code 集合，并将原始代表帧标签追加其后：
