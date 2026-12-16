@@ -31,8 +31,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use tracing::{debug, info};
 
 pub use omni_pro::{
-    encoder_id, OmwDb, SemanticPackLoader, VectorEngine, VectorMatch, VECTOR_DIM, VECTOR_DIM_512,
-    VECTOR_DIM_384, VECTOR_DIM_DENSE,
+    encoder_id, try_run_decode_worker_from_env_args, OmwDb, SemanticPackLoader, VectorEngine,
+    VectorMatch, VECTOR_DIM, VECTOR_DIM_512, VECTOR_DIM_384, VECTOR_DIM_DENSE,
 };
 use omni_pro::omw_query;
 use omni_pro::{
@@ -221,6 +221,9 @@ pub struct FilePreviewRequest {
     /// Office 封面开关（`enableCover` 为历史别名），优先级高于全局 cfg
     #[serde(default, alias = "enableCover")]
     pub enable_office_cover: Option<bool>,
+    /// 可选目标长边档位（仅允许 256 / 512 / 1024，缺省 1024；非法值返回 400 INVALID_MAX_EDGE）
+    #[serde(default)]
+    pub max_edge: Option<u16>,
 }
 
 impl RequestOverrideProvider for FilePreviewRequest {
@@ -305,8 +308,20 @@ pub fn create_app_router(state: AppState) -> Router {
     // 2. 闭源专业版专享接口 (Closed-Source Pro Endpoints 🔒: 一次开发闭源优先)
     // 依据项目架构准则：除以上四个基础接口外，其余全部归属 Pro 闭源优先体系
     if omni_pro::is_pro_enabled() {
-        router = router
+        let protected_perception_routes = Router::new()
             .route("/api/perceive", post(perceive_file_handler))
+            .route("/api/cover", get(cover_handler))
+            .route(
+                "/api/vision",
+                post(routes::vision_pure::vision_pure_handler).layer(
+                    axum::extract::DefaultBodyLimit::max(omni_core::VISION_API_MAX_PAYLOAD_BYTES),
+                ),
+            )
+            .layer(axum::middleware::from_fn(
+                routes::design_middleware::enforce_local_origin_host,
+            ));
+        router = router
+            .merge(protected_perception_routes)
             .route("/api/audio/transcribe", post(audio_transcribe_handler))
             .route("/api/audio/convert", post(audio_convert_handler))
             .route("/api/audio/analyze-voice", post(audio_analyze_voice_handler))
@@ -326,7 +341,6 @@ pub fn create_app_router(state: AppState) -> Router {
             .route("/api/duplicate/scan/stream", post(cleanup_scan_stream_handler))
             .route("/api/duplicate/fix", post(cleanup_fix_handler))
             .route("/api/file/preview", get(file_preview_handler))
-            .route("/api/cover", get(cover_handler))
             .route("/api/geo/reverse", post(geo_reverse_handler))
             .route("/api/hownet/describe", post(hownet_describe_handler))
             .route("/api/text/analyze", post(text_analyze_handler))
@@ -1315,40 +1329,9 @@ async fn file_preview_handler(Query(req): Query<FilePreviewRequest>) -> Response
     }
 }
 
-/// 封面渲染前置支持格式白名单（与 `CoverRenderer` 路由对齐，同时保留 `.mp3` 等可能含内嵌 ID3 封面的音频格式走渲染器判定）
+/// 封面渲染前置支持格式判定（Spec §3.1：彻底移除硬编码白名单，经由 `ProCoverGate` 委派读取 SSOT 策略）
 fn is_cover_candidate_extension(path: &std::path::Path) -> bool {
-    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-        return false;
-    };
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "pdf"
-            | "doc"
-            | "docx"
-            | "ppt"
-            | "pptx"
-            | "xls"
-            | "xlsx"
-            | "wps"
-            | "odt"
-            | "rtf"
-            | "psd"
-            | "mp4"
-            | "mov"
-            | "avi"
-            | "mkv"
-            | "webm"
-            | "flv"
-            | "m4v"
-            | "mp3"
-            | "flac"
-            | "m4a"
-            | "ogg"
-            | "wav"
-            | "aac"
-            | "wma"
-            | "opus"
-    )
+    omni_pro::pro_cover_gate().is_cover_candidate_extension(path)
 }
 
 /// 判定 `CoverRenderer` 返回错误是否属于「不支持的格式 / 无封面跳过」（应降级为 debug 而非 warn）。
@@ -1371,9 +1354,8 @@ fn is_cover_unsupported_format_error(err: &anyhow::Error) -> bool {
     false
 }
 
-/// 通用文件封面截取接口: GET /api/cover?path=<urlencoded 绝对路径>
-/// 支持 PDF、PSD、视频（MP4/MOV/AVI/MKV）等格式的高清封面截取（WebP 格式返回）
-/// 对于 Office 格式，仅在 enable_office_cover = true 时提取，未开启或暂不支持的格式返回 204 No Content
+/// 通用文件封面截取接口: GET /api/cover?path=<urlencoded 绝对路径>&max_edge=256|512|1024
+/// 无磁盘缓存，纯按需渲染，成功响应强制附带 `X-File-Fingerprint` 与 `X-Cover-Meta`（JSON）
 async fn cover_handler(
     State(state): State<AppState>,
     Query(req): Query<FilePreviewRequest>,
@@ -1390,50 +1372,117 @@ async fn cover_handler(
             .into_response();
     }
 
+    // 校验 max_edge ∈ {256, 512, 1024}，缺省 1024
+    let max_edge = match req.max_edge {
+        None => 1024u16,
+        Some(v @ (256 | 512 | 1024)) => v,
+        Some(_) => {
+            return routes::design_middleware::api_error_response(
+                StatusCode::BAD_REQUEST,
+                "INVALID_MAX_EDGE",
+            );
+        }
+    };
+
+    // 路径安全校验：拒空字节与相对越界段
+    if req.path.contains('\0')
+        || req
+            .path
+            .split(['/', '\\'])
+            .any(|seg| seg == "..")
+    {
+        return routes::design_middleware::api_error_response(
+            StatusCode::FORBIDDEN,
+            "PATH_NOT_ALLOWED",
+        );
+    }
+
     let path = PathBuf::from(&req.path);
 
-    // 非支持格式白名单前置短路：直接返回 204 No Content + debug，避免对 .lrc/.txt 等刷屏 WARN
+    // 非支持格式前置短路：经由 ProCoverGate 判定，直接返回 204 No Content + debug
     if !is_cover_candidate_extension(&path) {
         tracing::debug!("Cover rendering skipped (unsupported extension) for {}", req.path);
         return StatusCode::NO_CONTENT.into_response();
     }
 
-    // 逐请求遮蔽全局 cfg：GET /api/cover 优先消费 req.enable_office_cover，
-    // 未传时才回退全局配置；绝不触碰其它全局字段，也不触发模型装卸。
+    // 逐请求遮蔽全局 cfg：GET /api/cover 优先消费 req.enable_office_cover
     let global_cfg = state.config.lock().map(|c| c.clone()).unwrap_or_default();
     let cfg = global_cfg.with_request_overrides(&req);
     let enable_office_cover = cfg.enable_office_cover;
 
-    // 交由 CoverRenderer 按扩展名路由：
-    // 对于 Office 文档，内部会默认先解压提取压缩包中的首张图；无图时仅在 enable_office_cover = true 时才执行 LO 渲染
     let t_cover = std::time::Instant::now();
     let outcome = tokio::task::spawn_blocking(move || {
-        omni_pro::CoverRenderer::render_cover_with_options(&path, enable_office_cover)
+        let canonical = std::fs::canonicalize(&path).map_err(|_| {
+            (StatusCode::NOT_FOUND, "FILE_NOT_FOUND".to_string())
+        })?;
+        let file = std::fs::File::open(&canonical).map_err(|_| {
+            (StatusCode::NOT_FOUND, "FILE_NOT_FOUND".to_string())
+        })?;
+        let fp = omni_core::file_fingerprint(&file).map_err(|e| {
+            (StatusCode::CONFLICT, e.to_string())
+        })?;
+        drop(file);
+
+        let (bytes, cover_meta) = omni_pro::CoverRenderer::render_cover_with_meta(
+            &canonical,
+            max_edge,
+            enable_office_cover,
+            Some(fp.clone()),
+        )
+        .map_err(|err| match err {
+            omni_pro::CoverError::NoPreview { .. } | omni_pro::CoverError::UnsupportedFormat(_) => {
+                (StatusCode::NO_CONTENT, err.to_string())
+            }
+            omni_pro::CoverError::Layer(omni_core::LayerErrorCode::COVER_UNAVAILABLE, msg)
+                if msg.contains("WORKER_POOL_UNAVAILABLE") =>
+            {
+                (StatusCode::SERVICE_UNAVAILABLE, msg)
+            }
+            omni_pro::CoverError::Layer(_, msg) => (StatusCode::NO_CONTENT, msg),
+        })?;
+        Ok::<(Vec<u8>, String, omni_core::CoverMeta), (StatusCode, String)>((bytes, fp, cover_meta))
     })
     .await;
     let cover_ms = t_cover.elapsed().as_millis() as u64;
 
     match outcome {
-        Ok(Ok(bytes)) => {
+        Ok(Ok((bytes, fp, cover_meta))) => {
             let body = Body::from(bytes);
             let mut resp = Response::new(body);
-            // CoverRenderer 统一返回 WebP 格式
             resp.headers_mut()
                 .insert(header::CONTENT_TYPE, HeaderValue::from_static("image/webp"));
             if let Ok(val) = HeaderValue::from_str(&cover_ms.to_string()) {
                 resp.headers_mut()
                     .insert(axum::http::HeaderName::from_static("x-cover-duration-ms"), val);
             }
+            if let Ok(val) = HeaderValue::from_str(&fp) {
+                resp.headers_mut()
+                    .insert(axum::http::HeaderName::from_static("x-file-fingerprint"), val);
+            }
+            if let Ok(meta_json) = serde_json::to_string(&cover_meta) {
+                if let Ok(val) = HeaderValue::from_str(&meta_json) {
+                    resp.headers_mut()
+                        .insert(axum::http::HeaderName::from_static("x-cover-meta"), val);
+                }
+            }
             resp
         }
-        Ok(Err(err)) => {
-            if is_cover_unsupported_format_error(&err) {
-                // 不支持的格式（如当前无内嵌封面提取实现的 .mp3）→ 204 静默降级，仅记 debug
-                tracing::debug!("Cover rendering skipped (unsupported format) for {}: {}", req.path, err);
-            } else {
-                // 受支持格式的真实渲染失败 → 204 静默降级并保留 warn
-                tracing::warn!("Cover rendering failed for {}: {}", req.path, err);
-            }
+        Ok(Err((StatusCode::SERVICE_UNAVAILABLE, _))) => {
+            routes::design_middleware::api_error_with_retry(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "COVER_UNAVAILABLE",
+                300,
+            )
+        }
+        Ok(Err((StatusCode::NOT_FOUND, _))) => {
+            routes::design_middleware::api_error_response(StatusCode::NOT_FOUND, "FILE_NOT_FOUND")
+        }
+        Ok(Err((StatusCode::NO_CONTENT, msg))) => {
+            tracing::debug!("Cover rendering skipped/empty for {}: {}", req.path, msg);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(Err((status, msg))) => {
+            tracing::warn!("Cover rendering failed for {}: {} ({})", req.path, msg, status);
             StatusCode::NO_CONTENT.into_response()
         }
         Err(err) => {
@@ -3814,6 +3863,19 @@ async fn perceive_file_handler(
     Json(req): Json<OmniPerceptionRequest>,
 ) -> Result<Json<OmniPerceptionResult>, (StatusCode, Json<serde_json::Value>)> {
     let e2e_diag_enabled = is_e2e_diagnostics_authorized(&headers);
+    let perceive_deadline_ms = match routes::design_middleware::clamp_deadline_ms(&headers, 20_000) {
+        Ok(ms) => ms,
+        Err(()) => {
+            return Err((
+                StatusCode::REQUEST_TIMEOUT,
+                Json(serde_json::json!({
+                    "code": "TIMEOUT",
+                    "error": "X-Deadline-Remaining-Ms <= 0",
+                })),
+            ));
+        }
+    };
+    let mut layer_errors: Vec<omni_core::LayerError> = Vec::new();
     let req_vision_counters = std::sync::Arc::new(omni_core::runtime_asset::RequestVisionCounters::default());
     let global_cfg = state.config.lock().unwrap().clone();
     // 单向遮蔽全局 cfg：后续全链路（DBNet / 纯图 OCR / 代表帧 OCR / NSFW / 人脸 / 视频视觉 / ASR）
@@ -3845,19 +3907,26 @@ async fn perceive_file_handler(
 
     let is_pro = omni_pro::is_pro_enabled();
 
-    // 1. 前置步骤 1: 文件元数据 + Magika 文件类型精准识别（迁入 spawn_blocking，严禁在 Tokio worker 同步盘查）
+    // 1. 前置步骤 1: 文件元数据 + 单 fd 版本指纹 + Magika 文件类型精准识别（迁入 spawn_blocking，严禁在 Tokio worker 同步盘查）
     let fp_probe = file_path.clone();
-    let (file_meta, mime_type, magika_ms) = tokio::task::spawn_blocking(move || {
+    let (file_meta, computed_file_fingerprint, mime_type, magika_ms) = tokio::task::spawn_blocking(move || {
         let p = std::path::Path::new(&fp_probe);
-        let file_meta = std::fs::metadata(p).ok();
+        let (file_meta, computed_fp) = match std::fs::File::open(p) {
+            Ok(f) => {
+                let meta = f.metadata().ok();
+                let fp = omni_core::file_fingerprint(&f).ok();
+                (meta, fp)
+            }
+            Err(_) => (std::fs::metadata(p).ok(), None),
+        };
         let t_magika = std::time::Instant::now();
         let mime_type = omni_pro::OmniVisionEngine::detect_mime_type(p)
             .unwrap_or_else(|_| "application/octet-stream".to_string());
         let magika_ms = t_magika.elapsed().as_millis() as u64;
-        (file_meta, mime_type, magika_ms)
+        (file_meta, computed_fp, mime_type, magika_ms)
     })
     .await
-    .unwrap_or_else(|_| (None, "application/octet-stream".to_string(), 0));
+    .unwrap_or_else(|_| (None, None, "application/octet-stream".to_string(), 0));
     let p = std::path::Path::new(&file_path);
     let file_size = file_meta.as_ref().map(|m| m.len()).unwrap_or(0);
     let is_corrupted = file_size == 0;
@@ -3902,7 +3971,7 @@ async fn perceive_file_handler(
         }
     };
 
-    let ((file_source, file_source_code, source_url, ads_ms), (metadata, markdown_content, phash, is_corrupted, vision_res, ocr_text, video_chunks, video_timings, video_cover_webp_base64, audio_cov)) = if is_image {
+    let ((file_source, file_source_code, source_url, ads_ms), (mut metadata, markdown_content, phash, is_corrupted, mut vision_res, mut ocr_text, video_chunks, video_timings, mut video_cover_webp_base64, audio_cov)) = if is_image {
         let f_img = async {
             // 步骤 A1: 前置 ExifTool 全量元数据提取（迁入 spawn_blocking，防外部进程/磁盘 IO 阻塞 Tokio worker）
             let p_meta = p.to_path_buf();
@@ -4915,6 +4984,224 @@ async fn perceive_file_handler(
     };
 
     benchmark.ads_ms = ads_ms;
+
+    // 3. L3 视觉设计资产代表图内存回流（Spec v1.8.4 §3.2）：
+    // 对非纯图/非音视频但受 ProCoverGate 纳管的视觉设计资产，在剩余截止时间（≤ 8s）内
+    // 提取内存代表图，合并 DesignMetadata，原位回流视觉管线，并按降档阶梯产出 WebP + CoverMeta。
+    let mut cover_meta: Option<omni_core::CoverMeta> = None;
+    let mut snapshot_decision = omni_core::SnapshotDecision::NotNeeded;
+    let is_design_cover_candidate = !is_image
+        && !is_video
+        && !is_audio
+        && is_pro
+        && omni_pro::pro_cover_gate().is_cover_candidate_extension(p);
+    if is_design_cover_candidate {
+        let elapsed_ms = t_start.elapsed().as_millis() as u64;
+        let l3_budget_ms = perceive_deadline_ms.saturating_sub(elapsed_ms).min(8_000);
+        if l3_budget_ms == 0 {
+            layer_errors.push(omni_core::LayerError {
+                layer: 3,
+                code: omni_core::LayerErrorCode::DECODE_TIMEOUT,
+                message: Some("L3 视觉设计资产代表图提取超出单次感知截止时间".to_string()),
+            });
+            snapshot_decision = omni_core::SnapshotDecision::Failed;
+        } else {
+            let fp_l3 = file_path.clone();
+            let is_dicom = omni_core::is_dicom_extension(p);
+            let enable_visual_tags_l3 = req.enable_visual_tags.unwrap_or(true);
+            let lang_l3 = req.language.clone();
+            let profile_l3 = cfg.embedding_profile.clone();
+            let enable_nsfw_l3 = cfg.enable_nsfw_perception && !is_dicom;
+            let enable_ocr_l3 = cfg.enable_image_ocr && !is_dicom;
+            let ocr_size_l3 = cfg.ocr_model_size.clone();
+            let omw_l3 = state.omw.clone();
+            let counters_l3 = std::sync::Arc::clone(&req_vision_counters);
+            let file_fp_l3 = computed_file_fingerprint.clone();
+            let fname_l3 = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string();
+
+            let l3_task = tokio::task::spawn_blocking(move || {
+                let _vc_guard = omni_core::runtime_asset::attach_request_vision_counters(counters_l3);
+                let rep = match omni_pro::CoverRenderer::render_representative_image(
+                    std::path::Path::new(&fp_l3),
+                    false,
+                ) {
+                    Ok(r) => r,
+                    Err(err) => return Err(err),
+                };
+
+                let design_meta_opt = rep.design_meta.clone();
+
+                let closure_opt = if enable_visual_tags_l3
+                    && omni_pro::vision::current_runtime_snapshot().is_none()
+                    && omw_l3.is_available()
+                {
+                    omw_l3.build_visual_semantic_closure().ok()
+                } else {
+                    None
+                };
+
+                let vision_computed = run_vision_pipeline_on_image_with_context(
+                    &rep.image,
+                    None,
+                    enable_visual_tags_l3,
+                    lang_l3.as_deref(),
+                    &profile_l3,
+                    enable_nsfw_l3,
+                    enable_ocr_l3,
+                    Some(ocr_size_l3.as_str()),
+                    omni_pro::vision::MediaDomain::Image,
+                    &fname_l3,
+                    closure_opt.as_ref(),
+                )
+                .ok();
+
+                let l3_ocr = if enable_ocr_l3
+                    && vision_computed
+                        .as_ref()
+                        .and_then(|v| v.has_text)
+                        == Some(true)
+                {
+                    omni_pro::OmniVisionEngine::recognize_ocr_dynamic_image(
+                        &rep.image,
+                        &ocr_size_l3,
+                    )
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                } else {
+                    None
+                };
+
+                let webp_res = rep.into_webp_with_meta(1024, file_fp_l3);
+                Ok((design_meta_opt, vision_computed, l3_ocr, webp_res))
+            });
+
+            match tokio::time::timeout(
+                std::time::Duration::from_millis(l3_budget_ms),
+                l3_task,
+            )
+            .await
+            {
+                Ok(Ok(Ok((design_meta_opt, vision_computed_opt, l3_ocr_opt, webp_res)))) => {
+                    if let Some(mut dm) = design_meta_opt {
+                        dm.normalize_and_truncate();
+                        if !dm.is_empty() {
+                            if let Ok(val) = serde_json::to_value(&dm) {
+                                if let serde_json::Value::Object(ref mut map) = metadata {
+                                    map.insert("design".to_string(), val);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(vc) = vision_computed_opt {
+                        vision_res = vc;
+                    }
+                    if ocr_text.is_none() && l3_ocr_opt.is_some() {
+                        ocr_text = l3_ocr_opt;
+                    }
+                    match webp_res {
+                        Ok((webp_bytes, meta)) => {
+                            use base64::Engine;
+                            video_cover_webp_base64 = Some(
+                                base64::engine::general_purpose::STANDARD.encode(&webp_bytes),
+                            );
+                            cover_meta = Some(meta);
+                            snapshot_decision = omni_core::SnapshotDecision::NotNeeded;
+                        }
+                        Err(code) => {
+                            layer_errors.push(omni_core::LayerError {
+                                layer: 3,
+                                code,
+                                message: Some(format!("代表图 WebP 编码失败: {}", code.as_str())),
+                            });
+                            snapshot_decision = omni_core::SnapshotDecision::Failed;
+                        }
+                    }
+                }
+                Ok(Ok(Err(cover_err))) => {
+                    let (code, dm_opt) = match &cover_err {
+                        omni_pro::CoverError::NoPreview { design_meta } => (
+                            omni_core::LayerErrorCode::UNSUPPORTED_DESIGN_FORMAT,
+                            design_meta.clone(),
+                        ),
+                        omni_pro::CoverError::Layer(c, _) => (*c, None),
+                        omni_pro::CoverError::UnsupportedFormat(_) => (
+                            omni_core::LayerErrorCode::UNSUPPORTED_DESIGN_FORMAT,
+                            None,
+                        ),
+                    };
+                    if let Some(mut dm) = dm_opt {
+                        dm.normalize_and_truncate();
+                        if !dm.is_empty() {
+                            if let Ok(val) = serde_json::to_value(&dm) {
+                                if let serde_json::Value::Object(ref mut map) = metadata {
+                                    map.insert("design".to_string(), val);
+                                }
+                            }
+                        }
+                    }
+                    layer_errors.push(omni_core::LayerError {
+                        layer: 3,
+                        code,
+                        message: Some(cover_err.to_string()),
+                    });
+                    snapshot_decision = if code == omni_core::LayerErrorCode::UNSUPPORTED_DESIGN_FORMAT {
+                        if matches!(
+                            ext.as_str(),
+                            "svg"
+                                | "ai"
+                                | "cdr"
+                                | "indd"
+                                | "dwg"
+                                | "dxf"
+                                | "blend"
+                                | "3mf"
+                                | "obj"
+                                | "stl"
+                                | "glb"
+                                | "gltf"
+                                | "fbx"
+                                | "dae"
+                                | "ply"
+                                | "psd"
+                                | "psb"
+                                | "xcf"
+                                | "kra"
+                                | "clip"
+                                | "afdesign"
+                                | "afphoto"
+                                | "afpub"
+                        ) {
+                            omni_core::SnapshotDecision::Requested
+                        } else {
+                            omni_core::SnapshotDecision::Unsupported
+                        }
+                    } else {
+                        omni_core::SnapshotDecision::Failed
+                    };
+                }
+                Ok(Err(_join_err)) => {
+                    layer_errors.push(omni_core::LayerError {
+                        layer: 3,
+                        code: omni_core::LayerErrorCode::DECODE_WORKER_CRASH,
+                        message: Some("L3 代表图提取任务异常终止".to_string()),
+                    });
+                    snapshot_decision = omni_core::SnapshotDecision::Failed;
+                }
+                Err(_elapsed) => {
+                    layer_errors.push(omni_core::LayerError {
+                        layer: 3,
+                        code: omni_core::LayerErrorCode::DECODE_TIMEOUT,
+                        message: Some(format!("L3 代表图提取超时 ({}ms)", l3_budget_ms)),
+                    });
+                    snapshot_decision = omni_core::SnapshotDecision::Failed;
+                }
+            }
+        }
+    }
 
     // 用户铁律：Page 1\2\3 一行一个，需要先过滤文本（前置整行过滤分页标识，防止 OCR 结构噪音污染全链路）
     let markdown_content = strip_pagination_lines(&markdown_content);
@@ -6625,6 +6912,10 @@ async fn perceive_file_handler(
         audio_analyzed_duration_sec: audio_cov.analyzed_duration_sec,
         audio_truncated,
         nsfw_completeness: Some(nsfw_completeness),
+        file_fingerprint: computed_file_fingerprint,
+        snapshot_decision: Some(snapshot_decision),
+        cover_meta,
+        layer_errors,
     });
 
     // 统一就地单次原子批量落盘 (Zero-Boomerang IPC)
@@ -10497,6 +10788,7 @@ Page Fault 异常处理
                     path: sample.to_string(),
                     skip_if_exists: None,
                     enable_office_cover: None,
+                    max_edge: None,
                 }),
             )
             .await;
@@ -10517,6 +10809,7 @@ Page Fault 异常处理
                     path: "C:\\nonexistent\\missing_real_failure.pdf".to_string(),
                     skip_if_exists: None,
                     enable_office_cover: None,
+                    max_edge: None,
                 }),
             )
             .await;

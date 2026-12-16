@@ -70,6 +70,10 @@ pub use dimension_policies_generated::*;
 pub mod error;
 pub use error::OmniError;
 
+/// 专业设计资产解析与多模态感知管线核心契约 (Spec v1.8.4)
+pub mod design;
+pub use design::*;
+
 /// ONNX Runtime 统一动态底座、EP 两阶段路由与分级看门狗 (Ticket 2)
 pub mod ort_runtime;
 pub use ort_runtime::*;
@@ -863,6 +867,18 @@ pub struct OmniPerceptionResult {
     /// 本次请求对 NSFW 判定的完备性状态：complete / partial / disabled
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nsfw_completeness: Option<NsfwCompletenessState>,
+    /// 单 fd O(1) 快速版本变更指纹（"v1:{size}:{mtime_ms}:{head_hex64}:{tail_hex64}"）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_fingerprint: Option<String>,
+    /// Omni 侧 L3 离屏抓拍路由决策（NotNeeded | Requested | Unsupported | Failed）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_decision: Option<SnapshotDecision>,
+    /// 封面 WebP 元数据（仅在 cover_webp_base64 非空时返回）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_meta: Option<CoverMeta>,
+    /// 分层局部失败错误列表（必填 #[serde(default)] 保持旧 JSON 反序列化兼容）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layer_errors: Vec<LayerError>,
 }
 
 /// NSFW 判定完备性状态枚举（严禁对 Partial / Disabled 文件主动签发「全年龄」）

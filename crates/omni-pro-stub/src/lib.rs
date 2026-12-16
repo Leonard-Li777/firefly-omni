@@ -126,32 +126,216 @@ pub mod cleanup {
 }
 
 pub mod cover {
+    use omni_core::{CoverMeta, DesignMetadata, LayerErrorCode, ProCoverGate};
+    use std::path::Path;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum RepresentativeSource {
+        EmbeddedPreview,
+        NativeRaster,
+        OffscreenSnapshot,
+        PluginFallback,
+    }
+
+    #[must_use]
+    pub struct RepresentativeImage {
+        pub image: image::DynamicImage,
+        pub source: RepresentativeSource,
+        pub color_space: &'static str,
+        pub page_index: u32,
+        pub original_width: Option<u32>,
+        pub original_height: Option<u32>,
+        pub design_meta: Option<DesignMetadata>,
+    }
+
+    impl RepresentativeImage {
+        pub fn into_webp(self, _max_edge: u16, _quality: u8) -> anyhow::Result<Vec<u8>> {
+            anyhow::bail!("Open-core mode: cover extraction requires omni-pro");
+        }
+
+        pub fn into_webp_with_meta(
+            self,
+            _max_edge: u16,
+            _file_fingerprint: Option<String>,
+        ) -> Result<(Vec<u8>, CoverMeta), LayerErrorCode> {
+            Err(LayerErrorCode::COVER_UNAVAILABLE)
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    pub enum CoverError {
+        NoPreview { design_meta: Option<DesignMetadata> },
+        Layer(LayerErrorCode, String),
+        UnsupportedFormat(String),
+    }
+
+    impl std::fmt::Display for CoverError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Self::NoPreview { .. } => write!(f, "无内嵌预览图"),
+                Self::Layer(code, msg) => write!(f, "{}: {}", code.as_str(), msg),
+                Self::UnsupportedFormat(ext) => write!(f, "不支持的格式: .{}", ext),
+            }
+        }
+    }
+
+    impl std::error::Error for CoverError {}
+
     pub struct CoverRenderer;
 
     impl CoverRenderer {
-        pub fn render_cover<P: AsRef<std::path::Path>>(_file_path: P) -> anyhow::Result<Vec<u8>> {
+        pub fn render_representative_image<P: AsRef<Path>>(
+            _file_path: P,
+            _allow_libreoffice: bool,
+        ) -> Result<RepresentativeImage, CoverError> {
+            Err(CoverError::Layer(
+                LayerErrorCode::COVER_UNAVAILABLE,
+                "Open-core mode: cover extraction requires omni-pro".to_string(),
+            ))
+        }
+
+        pub fn render_cover<P: AsRef<Path>>(_file_path: P) -> anyhow::Result<Vec<u8>> {
             anyhow::bail!("Open-core mode: cover extraction requires omni-pro");
         }
 
-        pub fn render_cover_with_options<P: AsRef<std::path::Path>>(_file_path: P, _allow_libreoffice: bool) -> anyhow::Result<Vec<u8>> {
+        pub fn render_cover_with_options<P: AsRef<Path>>(
+            _file_path: P,
+            _allow_libreoffice: bool,
+        ) -> anyhow::Result<Vec<u8>> {
             anyhow::bail!("Open-core mode: cover extraction requires omni-pro");
         }
 
-        pub fn render_pdf_page_images<P: AsRef<std::path::Path>>(_file_path: P, _max_pages: usize) -> anyhow::Result<Vec<image::DynamicImage>> {
+        pub fn render_cover_with_meta<P: AsRef<Path>>(
+            _file_path: P,
+            _max_edge: u16,
+            _allow_libreoffice: bool,
+            _file_fingerprint: Option<String>,
+        ) -> Result<(Vec<u8>, CoverMeta), CoverError> {
+            Err(CoverError::Layer(
+                LayerErrorCode::COVER_UNAVAILABLE,
+                "Open-core mode: cover extraction requires omni-pro".to_string(),
+            ))
+        }
+
+        pub fn render_pdf_page_images<P: AsRef<Path>>(
+            _file_path: P,
+            _max_pages: usize,
+        ) -> anyhow::Result<Vec<image::DynamicImage>> {
             Ok(Vec::new())
         }
 
-        pub fn render_pdf_page_png_buffers<P: AsRef<std::path::Path>>(_file_path: P, _max_pages: usize) -> anyhow::Result<Vec<Vec<u8>>> {
+        pub fn render_pdf_page_png_buffers<P: AsRef<Path>>(
+            _file_path: P,
+            _max_pages: usize,
+        ) -> anyhow::Result<Vec<Vec<u8>>> {
             Ok(Vec::new())
         }
     }
 
-    pub fn raw_to_webp(_samples: &[u8], _width: u32, _height: u32, _channels: u8) -> anyhow::Result<Vec<u8>> {
+    pub fn raw_to_webp(
+        _samples: &[u8],
+        _width: u32,
+        _height: u32,
+        _channels: u8,
+    ) -> anyhow::Result<Vec<u8>> {
         anyhow::bail!("Open-core mode: cover extraction requires omni-pro");
+    }
+
+    pub const WORKER_RETRY_AFTER_SECS: u64 = 300;
+
+    #[derive(Debug, Clone)]
+    pub enum WorkerDispatchError {
+        PoolUnavailable(String),
+        WorkerCrash(String),
+        Decoder {
+            code: omni_core::LayerErrorCode,
+            message: String,
+            design_meta: Option<omni_core::DesignMetadata>,
+        },
+    }
+
+    impl WorkerDispatchError {
+        pub fn code(&self) -> omni_core::LayerErrorCode {
+            match self {
+                Self::PoolUnavailable(_) => omni_core::LayerErrorCode::COVER_UNAVAILABLE,
+                Self::WorkerCrash(_) => omni_core::LayerErrorCode::DECODE_WORKER_CRASH,
+                Self::Decoder { code, .. } => *code,
+            }
+        }
+        pub fn is_pool_unavailable(&self) -> bool {
+            matches!(self, Self::PoolUnavailable(_))
+        }
+        pub fn message(&self) -> String {
+            match self {
+                Self::PoolUnavailable(m) | Self::WorkerCrash(m) => m.clone(),
+                Self::Decoder { message, .. } => message.clone(),
+            }
+        }
+    }
+
+    pub fn try_run_decode_worker_from_env_args() -> Option<i32> {
+        None
+    }
+
+    pub fn decode_vision_buffer_via_worker(
+        _bytes: &[u8],
+        _max_edge: u32,
+    ) -> Result<image::DynamicImage, WorkerDispatchError> {
+        Err(WorkerDispatchError::PoolUnavailable(
+            "decode-worker requires Pro edition".to_string(),
+        ))
+    }
+
+    pub fn encode_webp_budgeted(
+        _img: &image::DynamicImage,
+        _ladder: &[u32],
+        _quality: u8,
+        _file_fingerprint: Option<String>,
+    ) -> Result<(Vec<u8>, CoverMeta), LayerErrorCode> {
+        Err(LayerErrorCode::COVER_UNAVAILABLE)
+    }
+
+    /// Open-core stub `ProCoverGate`: only exposes the open-source basic subset.
+    #[derive(Debug, Clone, Copy, Default)]
+    pub struct OpenCoreCoverGate;
+
+    impl ProCoverGate for OpenCoreCoverGate {
+        fn is_cover_candidate_extension(&self, path: &Path) -> bool {
+            let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                return false;
+            };
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "pdf" | "doc" | "docx" | "ppt" | "pptx" | "xls" | "xlsx" | "odt" | "rtf"
+                    | "mp4" | "mov" | "avi" | "mkv" | "webm"
+                    | "mp3" | "flac" | "m4a" | "ogg" | "wav"
+            )
+        }
+
+        fn is_visual_design_asset(&self, _path: &Path) -> bool {
+            false
+        }
+
+        fn is_raw_photo(&self, _path: &Path) -> bool {
+            false
+        }
+
+        fn thumbnail_providers(&self, _path: &Path) -> Vec<String> {
+            vec!["none".to_string()]
+        }
+    }
+
+    pub fn pro_cover_gate() -> &'static dyn ProCoverGate {
+        static GATE: OpenCoreCoverGate = OpenCoreCoverGate;
+        &GATE
     }
 }
 
-pub use cover::{raw_to_webp, CoverRenderer};
+pub use cover::{
+    decode_vision_buffer_via_worker, encode_webp_budgeted, pro_cover_gate, raw_to_webp,
+    try_run_decode_worker_from_env_args, CoverError, CoverRenderer, OpenCoreCoverGate,
+    RepresentativeImage, RepresentativeSource, WorkerDispatchError, WORKER_RETRY_AFTER_SECS,
+};
 
 
 pub mod representative {
