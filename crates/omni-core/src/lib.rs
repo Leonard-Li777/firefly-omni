@@ -596,6 +596,9 @@ pub struct TagChainItem {
     #[serde(alias = "tag")]
     pub name: String,
     pub confidence: f32,
+    /// 视频时间轴聚合平均置信度（与 `confidence` 即 `max_conf` 区分，供单标签统一信息量门槛判定）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_confidence: Option<f32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parent_codes: Vec<String>,
     /// 本次标注实际经由的消歧父级 code（概念 B 消歧锚；真根为 None 或空串，与概念 A parent_codes 标签树多父数组正交，ADR-0047）
