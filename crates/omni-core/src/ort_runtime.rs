@@ -1676,6 +1676,19 @@ impl OmniOrtRuntime {
         false
     }
 
+    /// 平台无关的当前编译目标平台硬件 EP 可用性探测（ADR-0091 单一事实源）
+    ///
+    /// 按 `TargetPlatform::current()` 分发至对应平台探针（各平台探针内部均已内置
+    /// `*_disabled()` 降级闸与 `RUNTIME_INIT` 守卫），`Other` 平台恒返回 `false`。
+    pub fn current_platform_hw_ep_probe_ok() -> bool {
+        match TargetPlatform::current() {
+            TargetPlatform::Windows => Self::directml_probe_ok(),
+            TargetPlatform::MacOs => Self::coreml_probe_ok(),
+            TargetPlatform::Linux => Self::cuda_probe_ok(),
+            TargetPlatform::Other => false,
+        }
+    }
+
     /// 单次构建周期内的 EP 决策采样（消除重复探测与状态漂移）
     fn sample_ep_decision(profile: &ModelProfile) -> EpDecision {
         let platform = TargetPlatform::current();
@@ -3505,6 +3518,10 @@ mod tests {
                 assert!(!cuda_disabled());
             }
         }
+        assert!(
+            !OmniOrtRuntime::current_platform_hw_ep_probe_ok(),
+            "当前平台硬件降级闸置位后 current_platform_hw_ep_probe_ok 必须返回 false"
+        );
     }
 
     /// 生产包装 finalize_warmup_with_fallback 真实置位 COREML_DISABLED，且与 DML/CUDA 严格隔离
