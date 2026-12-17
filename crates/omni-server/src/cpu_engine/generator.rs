@@ -146,7 +146,7 @@ impl PocketCpuGenerator {
                                         match omni_core::ort_runtime::OmniOrtRuntime::build_session_from_memory(
                                             payload.onnx_slice(),
                                             omni_core::ort_runtime::ModelTier::Tier3,
-                                            omni_core::ort_runtime::EpPolicy::CpuOnly,
+                                            &omni_core::ort_runtime::ModelProfile::POCKET_CPU_GENERATOR,
                                             num_threads,
                                         ) {
                                             Ok(sess) => {
@@ -224,7 +224,7 @@ impl PocketCpuGenerator {
             let sess = omni_core::ort_runtime::OmniOrtRuntime::build_session_with_threads(
                 &model_path,
                 omni_core::ort_runtime::ModelTier::Tier3,
-                omni_core::ort_runtime::EpPolicy::CpuOnly,
+                &omni_core::ort_runtime::ModelProfile::POCKET_CPU_GENERATOR,
                 num_threads,
             )
             .map_err(|e| format!("加载 ONNX 模型失败: {e}"))?;

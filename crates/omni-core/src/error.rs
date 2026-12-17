@@ -14,7 +14,7 @@ pub enum OmniError {
     ModelLoadFailed { path: PathBuf, source: String },
 
     /// 硬件加速运行期推理前向失败（触发两阶段回退与同帧 CPU 重建）
-    DmlRuntimeFailed {
+    HardwareEpRuntimeFailed {
         encoder: &'static str,
         source: String,
     },
@@ -42,7 +42,7 @@ impl fmt::Display for OmniError {
             Self::ModelLoadFailed { path, source } => {
                 write!(f, "模型装载失败 ({path:?}): {source}")
             }
-            Self::DmlRuntimeFailed { encoder, source } => {
+            Self::HardwareEpRuntimeFailed { encoder, source } => {
                 write!(f, "编码器 [{encoder}] 运行期推理失败: {source}")
             }
             Self::CpuFallbackFailed { encoder, source } => {
@@ -64,7 +64,7 @@ impl OmniError {
         match self {
             Self::ModelMissing { .. } => "model_missing",
             Self::ModelLoadFailed { .. } => "model_load_failed",
-            Self::DmlRuntimeFailed { .. } => "dml_runtime_failed",
+            Self::HardwareEpRuntimeFailed { .. } => "hardware_ep_runtime_failed",
             Self::CpuFallbackFailed { .. } => "cpu_fallback_failed",
             Self::InvalidInput { .. } => "invalid_input",
             Self::Internal(_) => "internal_error",
@@ -76,7 +76,7 @@ impl OmniError {
         match self {
             Self::ModelMissing { .. } => 404,
             Self::ModelLoadFailed { .. } => 503,
-            Self::DmlRuntimeFailed { .. } => 500,
+            Self::HardwareEpRuntimeFailed { .. } => 500,
             Self::CpuFallbackFailed { .. } => 500,
             Self::InvalidInput { .. } => 400,
             Self::Internal(_) => 500,
@@ -103,11 +103,11 @@ mod tests {
         assert_eq!(e2.kind(), "model_load_failed");
         assert_eq!(e2.http_status_code(), 503);
 
-        let e3 = OmniError::DmlRuntimeFailed {
+        let e3 = OmniError::HardwareEpRuntimeFailed {
             encoder: "gemma.vision",
             source: "dxgi reset".into(),
         };
-        assert_eq!(e3.kind(), "dml_runtime_failed");
+        assert_eq!(e3.kind(), "hardware_ep_runtime_failed");
         assert_eq!(e3.http_status_code(), 500);
 
         let e4 = OmniError::CpuFallbackFailed {

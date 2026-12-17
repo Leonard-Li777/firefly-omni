@@ -204,21 +204,162 @@ pub fn reset_non_windows_ep_gates_for_test() {
 // EP 策略分档（工单 04 §2 / SPEC §3.2）
 // ============================================================================
 
-/// v1 DirectML allowlist（唯一事实源，SPEC §3.2）
+/// 声明式模型标识枚举（ADR-0091 OOS-03）
 ///
-/// 扩档铁律：任何模型加入此表必须附同 harness 实测数据（同形状 CPU/DML ≥1.5x 且数值偏差
-/// ≤1e-4 相对量级），禁止凭直觉扩档。v1 仅 Gemma 视觉塔（文本塔实测中位 ~1.3x 且方差极大，维持 CPU）。
-pub const DML_ALLOWLIST_MODELS: &[&str] = &["gemma.vision_encoder", "moss.codec_decoder"];
+/// 替代历史上按文件路径字符串前缀/后缀匹配硬件加速白名单的脆弱做法。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ModelId {
+    /// EmbeddingGemma 视觉塔（Windows DirectML allowlist）
+    GemmaVisionEncoder,
+    /// EmbeddingGemma 短文本检索塔（全平台纯 CPU，含零元素动态模态端口）
+    GemmaTextEmbedder,
+    /// EmbeddingGemma 多模态文本投影塔（Windows 独立 DirectML 加速通道，140/280 静态分桶）
+    GemmaMultimodalTextProjector,
+    /// MOSS Codec 解码器（硬件白名单保留档位）
+    MossCodecDecoder,
+    /// MOSS TTS 语音克隆分段（全平台纯 CPU）
+    MossTts,
+    /// M5 极速语音合成与朗读分段（全平台纯 CPU）
+    M5Tts,
+    /// Bekko 轻量文本向量模型（全平台纯 CPU）
+    BekkoTextEmbedder,
+    /// 文本 NSFW L3 深度语义模型（全平台纯 CPU）
+    TextNsfwL3,
+    /// 视觉 CLIP 编码器（全平台纯 CPU）
+    ClipVisionOrText,
+    /// 视觉 NSFW 分类器（全平台纯 CPU）
+    VisionNsfw,
+    /// Magika 文件类型探测模型（全平台纯 CPU）
+    MagikaDetector,
+    /// Pocket CPU 文本生成引擎（全平台纯 CPU）
+    PocketCpuGenerator,
+    /// 通用纯 CPU 模型（历史 `build_session` 入口及未单独建档的纯 CPU 模型）
+    GenericCpuOnly,
+}
 
 /// EP 策略档位：与 `ModelTier`（内存驻留分级）**正交**，严禁合并成同一枚举
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EpPolicy {
-    /// v1 DirectML allowlist（仅 Gemma 视觉塔）：Windows 上尝试 DML，
-    /// 闸已置位或探测不可用时自动降档为纯 CPU
-    DmlAllowlist,
+    /// 硬件加速白名单档位（ADR-0091）：仅当模型画像允许当前平台硬件加速且
+    /// 平台通过 DEC-01 门禁时尝试硬件 EP；闸已置位或探测不可用时自动降档为纯 CPU
+    HardwareAllowlist,
     /// 纯 CPU：不注入任何硬件加速 EP（文本塔 / OCR / CLIP / TTS 等全部非 allowlist 模型）
     CpuOnly,
 }
+
+/// 声明式模型硬件加速策略画像（ADR-0091 OOS-03）
+///
+/// 以编译期静态元数据替代文件名白名单，消除 `model.onnx` / `model_q4.onnx` 等泛化文件名误放行隐患。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelProfile {
+    pub id: ModelId,
+    pub canonical_name: &'static str,
+    pub default_policy: EpPolicy,
+    pub hw_allowed_platforms: &'static [TargetPlatform],
+}
+
+impl ModelProfile {
+    pub const GEMMA_VISION_ENCODER: Self = Self {
+        id: ModelId::GemmaVisionEncoder,
+        canonical_name: "gemma.vision_encoder",
+        default_policy: EpPolicy::HardwareAllowlist,
+        hw_allowed_platforms: &[TargetPlatform::Windows],
+    };
+
+    pub const GEMMA_TEXT_EMBEDDER: Self = Self {
+        id: ModelId::GemmaTextEmbedder,
+        canonical_name: "gemma.text_embedder",
+        default_policy: EpPolicy::CpuOnly,
+        hw_allowed_platforms: &[],
+    };
+
+    pub const GEMMA_MULTIMODAL_TEXT_PROJECTOR: Self = Self {
+        id: ModelId::GemmaMultimodalTextProjector,
+        canonical_name: "gemma.multimodal_text_projector",
+        default_policy: EpPolicy::HardwareAllowlist,
+        hw_allowed_platforms: &[TargetPlatform::Windows],
+    };
+
+    pub const MOSS_CODEC_DECODER: Self = Self {
+        id: ModelId::MossCodecDecoder,
+        canonical_name: "moss.codec_decoder",
+        default_policy: EpPolicy::HardwareAllowlist,
+        hw_allowed_platforms: &[TargetPlatform::Windows],
+    };
+
+    pub const MOSS_TTS: Self = Self {
+        id: ModelId::MossTts,
+        canonical_name: "moss.tts",
+        default_policy: EpPolicy::CpuOnly,
+        hw_allowed_platforms: &[],
+    };
+
+    pub const M5_TTS: Self = Self {
+        id: ModelId::M5Tts,
+        canonical_name: "m5.tts",
+        default_policy: EpPolicy::CpuOnly,
+        hw_allowed_platforms: &[],
+    };
+
+    pub const BEKKO_TEXT_EMBEDDER: Self = Self {
+        id: ModelId::BekkoTextEmbedder,
+        canonical_name: "bekko.text_embedder",
+        default_policy: EpPolicy::CpuOnly,
+        hw_allowed_platforms: &[],
+    };
+
+    pub const TEXT_NSFW_L3: Self = Self {
+        id: ModelId::TextNsfwL3,
+        canonical_name: "text.nsfw_l3",
+        default_policy: EpPolicy::CpuOnly,
+        hw_allowed_platforms: &[],
+    };
+
+    pub const CLIP_VISION_OR_TEXT: Self = Self {
+        id: ModelId::ClipVisionOrText,
+        canonical_name: "clip.vision_or_text",
+        default_policy: EpPolicy::CpuOnly,
+        hw_allowed_platforms: &[],
+    };
+
+    pub const VISION_NSFW: Self = Self {
+        id: ModelId::VisionNsfw,
+        canonical_name: "vision.nsfw",
+        default_policy: EpPolicy::CpuOnly,
+        hw_allowed_platforms: &[],
+    };
+
+    pub const MAGIKA_DETECTOR: Self = Self {
+        id: ModelId::MagikaDetector,
+        canonical_name: "magika.detector",
+        default_policy: EpPolicy::CpuOnly,
+        hw_allowed_platforms: &[],
+    };
+
+    pub const POCKET_CPU_GENERATOR: Self = Self {
+        id: ModelId::PocketCpuGenerator,
+        canonical_name: "pocket.cpu_generator",
+        default_policy: EpPolicy::CpuOnly,
+        hw_allowed_platforms: &[],
+    };
+
+    pub const GENERIC_CPU_ONLY: Self = Self {
+        id: ModelId::GenericCpuOnly,
+        canonical_name: "generic.cpu_only",
+        default_policy: EpPolicy::CpuOnly,
+        hw_allowed_platforms: &[],
+    };
+}
+
+/// 硬件加速白名单静态注册表（唯一事实源，ADR-0091）
+///
+/// 扩档铁律：任何模型加入此表必须附同 harness 实测数据（同形状 CPU/硬件 ≥1.5x 且数值偏差
+/// ≤1e-4 相对量级），禁止凭直觉扩档。
+pub const HARDWARE_ALLOWLIST_PROFILES: &[ModelProfile] = &[
+    ModelProfile::GEMMA_VISION_ENCODER,
+    ModelProfile::MOSS_CODEC_DECODER,
+    ModelProfile::GEMMA_MULTIMODAL_TEXT_PROJECTOR,
+];
 
 /// 目标操作系统抽象（纯值类型，用于跨平台 EP 阶梯单测切缝）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -297,58 +438,39 @@ struct EpDecision {
     candidates: Vec<EpKind>,
 }
 
-/// 跨平台白名单强校验（纯函数切缝；单调性契约：只降不升，`f(_, _, CpuOnly)` 恒返回 `CpuOnly`）
+/// 跨平台声明式策略解析纯函数（ADR-0091，单调性契约：只降不升）
 ///
-/// - `Windows`：逐字保留既有 `DML_ALLOWLIST_MODELS` 匹配规则，确保 Windows DirectML 零回归；
+/// - `requested == EpPolicy::CpuOnly` 或 `profile.default_policy == EpPolicy::CpuOnly` 时恒返回 `EpPolicy::CpuOnly`；
 /// - `MacOs` / `Linux` / `Other`（DEC-01）：本期统一收口返回 `EpPolicy::CpuOnly`，待基准包达标后单点放行；
-/// - 仅对 `path.file_name().and_then(|n| n.to_str())` 匹配；`None` 或非 UTF-8 保守拒绝并返回 `EpPolicy::CpuOnly`。
-pub fn normalize_ep_policy_for_platform(
+/// - `Windows`：仅当 `profile.hw_allowed_platforms` 包含 `TargetPlatform::Windows` 时放行 `EpPolicy::HardwareAllowlist`。
+pub fn resolve_profile_ep_policy(
     platform: TargetPlatform,
-    path: &Path,
-    policy: EpPolicy,
+    profile: &ModelProfile,
+    requested: EpPolicy,
 ) -> EpPolicy {
-    if policy == EpPolicy::CpuOnly {
+    if requested == EpPolicy::CpuOnly || profile.default_policy == EpPolicy::CpuOnly {
         return EpPolicy::CpuOnly;
     }
 
-    let Some(file_name) = path.file_name().and_then(|f| f.to_str()) else {
-        tracing::warn!(
-            "OmniOrtRuntime: 模型路径 {:?} 缺少合法 UTF-8 文件名，保守降级为纯 CPU 策略 (platform={:?})",
-            path,
-            platform
+    if platform != TargetPlatform::Windows {
+        // DEC-01：非 Windows 本期统一收口纯 CPU，避免无基准验证的 CoreML/CUDA 注入
+        tracing::debug!(
+            "OmniOrtRuntime: 非 Windows 平台 ({:?}) 按 DEC-01 收口为纯 CPU 策略 (profile={})",
+            platform,
+            profile.canonical_name
         );
         return EpPolicy::CpuOnly;
-    };
+    }
 
-    match platform {
-        TargetPlatform::Windows => {
-            // 【工单 04/05/06 & P2 扩档门禁：DML 白名单强校验 — 逐字保留】
-            let is_allowed = file_name.starts_with("vision_encoder")
-                || file_name.starts_with("vision_model")
-                || (file_name.starts_with("visual.") && file_name.ends_with(".ffpc"))
-                || (file_name.starts_with("text.") && file_name.ends_with(".ffpc"))
-                || file_name == "model_q4.onnx"
-                || file_name == "model.onnx"
-                || file_name.starts_with("moss_audio_tokenizer_decode");
-            if !is_allowed {
-                tracing::warn!(
-                    "OmniOrtRuntime: 模型 {:?} 不在 DML_ALLOWLIST_MODELS 白名单中，强制打回纯 CPU 策略",
-                    path
-                );
-                EpPolicy::CpuOnly
-            } else {
-                EpPolicy::DmlAllowlist
-            }
-        }
-        TargetPlatform::MacOs | TargetPlatform::Linux | TargetPlatform::Other => {
-            // DEC-01：非 Windows 本期统一收口纯 CPU，避免无基准验证的 CoreML/CUDA 注入
-            tracing::debug!(
-                "OmniOrtRuntime: 非 Windows 平台 ({:?}) 按 DEC-01 白名单收口为纯 CPU 策略 (model={:?})",
-                platform,
-                path
-            );
-            EpPolicy::CpuOnly
-        }
+    if profile.hw_allowed_platforms.contains(&platform) {
+        EpPolicy::HardwareAllowlist
+    } else {
+        tracing::warn!(
+            "OmniOrtRuntime: 模型画像 {} 不在 {:?} 硬件白名单中，强制打回纯 CPU 策略",
+            profile.canonical_name,
+            platform
+        );
+        EpPolicy::CpuOnly
     }
 }
 
@@ -1248,6 +1370,10 @@ impl OmniOrtRuntime {
                 }
                 None => "<not-loaded>".to_string(),
             };
+            let allowlist_names: Vec<&str> = HARDWARE_ALLOWLIST_PROFILES
+                .iter()
+                .map(|p| p.canonical_name)
+                .collect();
             tracing::debug!(
                 "OmniOrtRuntime: [RUNTIME-B] path={} FileVersion={} ORTVersion={} DirectML.dll(内存)={} DML符号={} allowlist={:?} 闸={}{}",
                 runtime_b,
@@ -1255,7 +1381,7 @@ impl OmniOrtRuntime {
                 report.runtime_version.as_deref().unwrap_or("<unknown>"),
                 directml_desc,
                 report.dml_capable,
-                DML_ALLOWLIST_MODELS,
+                allowlist_names,
                 gate,
                 gate_reason
             );
@@ -1492,9 +1618,9 @@ impl OmniOrtRuntime {
 
     /// 获取当前平台优先推荐的硬件加速 Execution Provider 候选列表（按优先级排序）
     ///
-    /// 语义等价于 `preferred_hardware_eps_for(EpPolicy::DmlAllowlist)`（历史入口）。
+    /// 语义等价于 `preferred_hardware_eps_for(EpPolicy::HardwareAllowlist)`（历史入口）。
     pub fn preferred_hardware_eps() -> Vec<ort::execution_providers::ExecutionProviderDispatch> {
-        Self::preferred_hardware_eps_for(EpPolicy::DmlAllowlist)
+        Self::preferred_hardware_eps_for(EpPolicy::HardwareAllowlist)
     }
 
     /// macOS CoreML 可用性保守探测（异常时返回 false，避免触发无谓初始化失败）
@@ -1538,22 +1664,9 @@ impl OmniOrtRuntime {
     }
 
     /// 单次构建周期内的 EP 决策采样（消除重复探测与状态漂移）
-    fn sample_ep_decision(path: &Path, raw_policy: EpPolicy) -> EpDecision {
+    fn sample_ep_decision(profile: &ModelProfile) -> EpDecision {
         let platform = TargetPlatform::current();
-        let policy = normalize_ep_policy_for_platform(platform, path, raw_policy);
-        Self::sample_ep_decision_normalized(platform, policy)
-    }
-
-    /// 针对无路径入参的内存构建入口（如 `build_session_from_memory`）的单次决策采样：
-    /// 非 Windows 按 DEC-01 统一收口为 `CpuOnly`，Windows 保留既有 `ep_policy` 语义。
-    fn sample_ep_decision_for_policy(raw_policy: EpPolicy) -> EpDecision {
-        let platform = TargetPlatform::current();
-        let policy = match platform {
-            TargetPlatform::Windows => raw_policy,
-            TargetPlatform::MacOs | TargetPlatform::Linux | TargetPlatform::Other => {
-                EpPolicy::CpuOnly
-            }
-        };
+        let policy = resolve_profile_ep_policy(platform, profile, profile.default_policy);
         Self::sample_ep_decision_normalized(platform, policy)
     }
 
@@ -1639,29 +1752,29 @@ impl OmniOrtRuntime {
 
     /// 执行提供商 (EP) 两阶段降级路由工厂
     ///
-    /// 历史入口：默认 `EpPolicy::CpuOnly` —— 文本塔 / OCR / CLIP / TTS 等全部非 allowlist
-    /// 模型一律纯 CPU（SPEC §3.2 v1 裁定）。需要 DML 的模型必须显式走
-    /// `build_session_verified(..., EpPolicy::DmlAllowlist, warmup)`。
+    /// 历史入口：默认 `&ModelProfile::GENERIC_CPU_ONLY`（纯 CPU）—— 文本塔 / OCR / CLIP / TTS 等
+    /// 非白名单模型一律纯 CPU（SPEC §3.2 v1 裁定）。需要硬件加速的模型必须显式走
+    /// `build_session_verified(..., &ModelProfile::GEMMA_VISION_ENCODER, warmup)`。
     pub fn build_session<P: AsRef<Path>>(
         model_path: P,
         tier: ModelTier,
     ) -> Result<ort::session::Session, ort::Error> {
-        Self::build_session_verified(model_path, tier, EpPolicy::CpuOnly, |_| Ok(()))
+        Self::build_session_verified(model_path, tier, &ModelProfile::GENERIC_CPU_ONLY, |_| Ok(()))
     }
 
     /// 执行提供商 (EP) 两阶段降级路由工厂（支持指定 intra_threads，如 TTS 锁定 4 线程）
     pub fn build_session_with_threads<P: AsRef<Path>>(
         model_path: P,
         tier: ModelTier,
-        ep_policy: EpPolicy,
+        profile: &ModelProfile,
         intra_threads: usize,
     ) -> Result<ort::session::Session, ort::Error> {
-        Self::build_session_verified_with_threads(model_path, tier, ep_policy, intra_threads, |_| Ok(()))
+        Self::build_session_verified_with_threads(model_path, tier, profile, intra_threads, |_| Ok(()))
     }
 
     /// 三段回退主入口（构建期 → warmup → 纯 CPU 重建）
     ///
-    /// - 构建期：按 `ep_policy` 阶梯构建，DML 分支显式关闭 memory pattern 与并行执行；
+    /// - 构建期：按 `profile` 声明式策略阶梯构建，DML 分支显式关闭 memory pattern 与并行执行；
     /// - warmup 期：构建成功后立即执行闭包（Gemma 视觉传生产形状哑输入），
     ///   DML 失败时丢弃并**原地重建纯 CPU Session 复验**，复验通过才置降级闸；
     /// - **严禁触发熔断器**：本函数在 DML 故障时返回 `Ok(cpu_session)`，上层不会进入
@@ -1669,7 +1782,7 @@ impl OmniOrtRuntime {
     pub fn build_session_verified<P, W>(
         model_path: P,
         tier: ModelTier,
-        ep_policy: EpPolicy,
+        profile: &ModelProfile,
         warmup: W,
     ) -> Result<ort::session::Session, ort::Error>
     where
@@ -1679,7 +1792,7 @@ impl OmniOrtRuntime {
         Self::build_session_verified_with_threads(
             model_path,
             tier,
-            ep_policy,
+            profile,
             Self::recommended_intra_threads(),
             warmup,
         )
@@ -1689,7 +1802,7 @@ impl OmniOrtRuntime {
     pub fn build_session_verified_with_threads<P, W>(
         model_path: P,
         tier: ModelTier,
-        ep_policy: EpPolicy,
+        profile: &ModelProfile,
         intra_threads: usize,
         warmup: W,
     ) -> Result<ort::session::Session, ort::Error>
@@ -1702,7 +1815,7 @@ impl OmniOrtRuntime {
         // 会直接终止进程，绝不能让「静默降级」演变成进程崩溃。
         Self::ensure_bound_for_session()?;
         let path = model_path.as_ref();
-        let (session, origin) = Self::build_with_policy(path, tier, ep_policy, intra_threads)?;
+        let (session, origin) = Self::build_with_policy(path, tier, profile, intra_threads)?;
         finalize_warmup_with_fallback(
             session,
             origin,
@@ -1717,11 +1830,6 @@ impl OmniOrtRuntime {
         Self::init().map_err(ort::Error::new)
     }
 
-    /// 跨平台白名单策略校验：委托给 `normalize_ep_policy_for_platform(TargetPlatform::current(), ...)`
-    fn normalize_ep_policy(path: &Path, policy: EpPolicy) -> EpPolicy {
-        normalize_ep_policy_for_platform(TargetPlatform::current(), path, policy)
-    }
-
     /// 内存加载互斥锁：防止多模型并发从内存构建 Session 触发轻薄本 OOM 崩溃
     fn mem_load_lock() -> &'static Mutex<()> {
         static MEM_LOAD_LOCK: Mutex<()> = Mutex::new(());
@@ -1731,10 +1839,10 @@ impl OmniOrtRuntime {
     fn build_with_policy(
         path: &Path,
         _tier: ModelTier,
-        policy: EpPolicy,
+        profile: &ModelProfile,
         intra_threads: usize,
     ) -> Result<(ort::session::Session, SessionEpOrigin), ort::Error> {
-        let decision = Self::sample_ep_decision(path, policy);
+        let decision = Self::sample_ep_decision(profile);
         let hw_dispatches = hardware_eps_for_candidates(decision.platform, &decision.candidates);
         let effective = effective_candidates_for_dispatch(&decision.candidates, hw_dispatches.len());
         let mut dispatch_iter = hw_dispatches.into_iter();
@@ -1941,13 +2049,13 @@ impl OmniOrtRuntime {
     pub fn build_session_from_memory(
         model_bytes: &[u8],
         _tier: ModelTier,
-        ep_policy: EpPolicy,
+        profile: &ModelProfile,
         intra_threads: usize,
     ) -> Result<ort::session::Session, ort::Error> {
         Self::ensure_bound_for_session()?;
         let _guard = Self::mem_load_lock().lock().unwrap_or_else(|p| p.into_inner());
 
-        let decision = Self::sample_ep_decision_for_policy(ep_policy);
+        let decision = Self::sample_ep_decision(profile);
         let hw_dispatches = hardware_eps_for_candidates(decision.platform, &decision.candidates);
         let effective = effective_candidates_for_dispatch(&decision.candidates, hw_dispatches.len());
         let mut dispatch_iter = hw_dispatches.into_iter();
@@ -1969,7 +2077,8 @@ impl OmniOrtRuntime {
         )?;
 
         tracing::debug!(
-            "OmniOrtRuntime: 成功从内存构建 Session (platform={:?}, policy={:?}, origin={:?}, bytes={})",
+            "OmniOrtRuntime: 成功从内存构建 Session (model={}, platform={:?}, policy={:?}, origin={:?}, bytes={})",
+            profile.canonical_name,
             decision.platform,
             decision.policy,
             origin,
@@ -1983,7 +2092,7 @@ impl OmniOrtRuntime {
         model_bytes: &[u8],
         model_label: &Path,
         tier: ModelTier,
-        ep_policy: EpPolicy,
+        profile: &ModelProfile,
         warmup: W,
     ) -> Result<ort::session::Session, ort::Error>
     where
@@ -1993,7 +2102,7 @@ impl OmniOrtRuntime {
             model_bytes,
             model_label,
             tier,
-            ep_policy,
+            profile,
             Self::recommended_intra_threads(),
             warmup,
         )
@@ -2004,7 +2113,7 @@ impl OmniOrtRuntime {
         model_bytes: &[u8],
         model_label: &Path,
         tier: ModelTier,
-        ep_policy: EpPolicy,
+        profile: &ModelProfile,
         intra_threads: usize,
         warmup: W,
     ) -> Result<ort::session::Session, ort::Error>
@@ -2019,7 +2128,7 @@ impl OmniOrtRuntime {
                 model_bytes,
                 model_label,
                 tier,
-                ep_policy,
+                profile,
                 intra_threads,
             )?
         };
@@ -2044,7 +2153,7 @@ impl OmniOrtRuntime {
         load_bytes: L,
         model_label: &Path,
         tier: ModelTier,
-        ep_policy: EpPolicy,
+        profile: &ModelProfile,
         warmup: W,
     ) -> Result<ort::session::Session, String>
     where
@@ -2056,7 +2165,7 @@ impl OmniOrtRuntime {
             load_bytes,
             model_label,
             tier,
-            ep_policy,
+            profile,
             Self::recommended_intra_threads(),
             warmup,
         )
@@ -2067,7 +2176,7 @@ impl OmniOrtRuntime {
         load_bytes: L,
         model_label: &Path,
         tier: ModelTier,
-        ep_policy: EpPolicy,
+        profile: &ModelProfile,
         intra_threads: usize,
         warmup: W,
     ) -> Result<ort::session::Session, String>
@@ -2085,7 +2194,7 @@ impl OmniOrtRuntime {
                 bytes.as_ref(),
                 model_label,
                 tier,
-                ep_policy,
+                profile,
                 intra_threads,
             )
             .map_err(|e| format!("{e}"))?
@@ -2112,6 +2221,7 @@ impl OmniOrtRuntime {
     pub fn try_build_dml_session_verified_from_loader<L, B, W>(
         load_bytes: L,
         model_label: &Path,
+        profile: &ModelProfile,
         warmup: W,
     ) -> Result<Option<ort::session::Session>, String>
     where
@@ -2122,8 +2232,11 @@ impl OmniOrtRuntime {
         if !cfg!(target_os = "windows")
             || !Self::directml_probe_ok()
             || directml_disabled()
-            || Self::normalize_ep_policy(model_label, EpPolicy::DmlAllowlist)
-                != EpPolicy::DmlAllowlist
+            || resolve_profile_ep_policy(
+                TargetPlatform::current(),
+                profile,
+                EpPolicy::HardwareAllowlist,
+            ) != EpPolicy::HardwareAllowlist
         {
             return Ok(None);
         }
@@ -2173,10 +2286,10 @@ impl OmniOrtRuntime {
         model_bytes: &[u8],
         model_label: &Path,
         _tier: ModelTier,
-        policy: EpPolicy,
+        profile: &ModelProfile,
         intra_threads: usize,
     ) -> Result<(ort::session::Session, SessionEpOrigin), ort::Error> {
-        let decision = Self::sample_ep_decision(model_label, policy);
+        let decision = Self::sample_ep_decision(profile);
         let hw_dispatches = hardware_eps_for_candidates(decision.platform, &decision.candidates);
         let effective = effective_candidates_for_dispatch(&decision.candidates, hw_dispatches.len());
         let mut dispatch_iter = hw_dispatches.into_iter();
@@ -2202,8 +2315,9 @@ impl OmniOrtRuntime {
         )?;
 
         tracing::debug!(
-            "OmniOrtRuntime: 内存 Session 构建完成 (model={}, platform={:?}, policy={:?}, origin={:?}, bytes={})",
+            "OmniOrtRuntime: 内存 Session 构建完成 (model={}, profile={}, platform={:?}, policy={:?}, origin={:?}, bytes={})",
             model_label.display(),
+            profile.canonical_name,
             decision.platform,
             decision.policy,
             origin,
@@ -2973,7 +3087,7 @@ mod tests {
         None
     }
 
-    /// T1：EP allowlist 分档 —— Gemma 视觉（DmlAllowlist）尝试 DML，文本塔/OCR（CpuOnly）恒 CPU，
+    /// T1：EP allowlist 分档 —— Gemma 视觉（HardwareAllowlist）尝试 DML，文本塔/OCR（CpuOnly）恒 CPU，
     /// 闸置位后全回退 CPU
     #[test]
     fn test_t1_ep_policy_ladder_and_directml_gate() {
@@ -2983,12 +3097,12 @@ mod tests {
 
         // allowlist 模型：DML 在前、CPU 收尾
         assert_eq!(
-            resolve_ep_candidates(EpPolicy::DmlAllowlist, true, false),
+            resolve_ep_candidates(EpPolicy::HardwareAllowlist, true, false),
             vec![EpKind::DirectMl, EpKind::Cpu]
         );
         // 探测不可用（纯 CPU 裸环境）：自动降档纯 CPU
         assert_eq!(
-            resolve_ep_candidates(EpPolicy::DmlAllowlist, false, false),
+            resolve_ep_candidates(EpPolicy::HardwareAllowlist, false, false),
             vec![EpKind::Cpu]
         );
         // 文本塔 / OCR：即使 DML 可用也恒为纯 CPU（v1 裁定）
@@ -3001,7 +3115,7 @@ mod tests {
         disable_directml("T1 注入：验证闸置位后阶梯全回退");
         assert!(directml_disabled());
         assert_eq!(
-            resolve_ep_candidates(EpPolicy::DmlAllowlist, true, directml_disabled()),
+            resolve_ep_candidates(EpPolicy::HardwareAllowlist, true, directml_disabled()),
             vec![EpKind::Cpu]
         );
         reset_directml_gate_for_test();
@@ -3093,111 +3207,114 @@ mod tests {
         }
     }
 
-    /// DEC-01 生产可达性机器证明：非 Windows 平台白名单全量收口 CpuOnly，Windows 逐字零回归，单调性只降不升
+    /// DEC-01 生产可达性机器证明：非 Windows 平台白名单全量收口 CpuOnly，Windows 声明式画像零回归，单调性只降不升
     #[test]
-    fn test_platform_allowlist_enforces_cpu_only_on_non_windows() {
-        let test_paths = [
-            "text.ffpc",
-            "visual.v1.ffpc",
-            "vision_encoder_q4.onnx",
-            "model_q4.onnx",
-            "moss_audio_tokenizer_decode.onnx",
-            "",
-            "visual..ffpc",
-            "visual. .ffpc",
-            "vision_model/text.ffpc",
+    fn test_profile_ep_policy_enforces_cpu_only_on_non_windows_and_matches_windows_allowlist() {
+        let all_profiles = [
+            &ModelProfile::GEMMA_VISION_ENCODER,
+            &ModelProfile::GEMMA_TEXT_EMBEDDER,
+            &ModelProfile::GEMMA_MULTIMODAL_TEXT_PROJECTOR,
+            &ModelProfile::MOSS_CODEC_DECODER,
+            &ModelProfile::MOSS_TTS,
+            &ModelProfile::M5_TTS,
+            &ModelProfile::BEKKO_TEXT_EMBEDDER,
+            &ModelProfile::CLIP_VISION_OR_TEXT,
+            &ModelProfile::VISION_NSFW,
+            &ModelProfile::TEXT_NSFW_L3,
+            &ModelProfile::MAGIKA_DETECTOR,
+            &ModelProfile::POCKET_CPU_GENERATOR,
+            &ModelProfile::GENERIC_CPU_ONLY,
         ];
+
+        // 1) DEC-01：非 Windows 平台无论画像与 requested 为何，恒收口 CpuOnly
         for platform in [TargetPlatform::MacOs, TargetPlatform::Linux, TargetPlatform::Other] {
-            for raw in test_paths {
+            for profile in all_profiles {
                 assert_eq!(
-                    normalize_ep_policy_for_platform(
-                        platform,
-                        Path::new(raw),
-                        EpPolicy::DmlAllowlist
-                    ),
+                    resolve_profile_ep_policy(platform, profile, EpPolicy::HardwareAllowlist),
                     EpPolicy::CpuOnly,
-                    "DEC-01: platform={platform:?}, path={raw:?} 必须收口为 CpuOnly"
+                    "DEC-01: platform={platform:?}, profile={} 必须收口为 CpuOnly",
+                    profile.canonical_name
                 );
             }
         }
 
-        // 单调性：只降不升，CpuOnly 绝不被升级
-        assert_eq!(
-            normalize_ep_policy_for_platform(
-                TargetPlatform::Windows,
-                Path::new("text.ffpc"),
-                EpPolicy::CpuOnly
-            ),
-            EpPolicy::CpuOnly
-        );
-
-        // Windows DML 白名单零回归
-        let win_allowed = [
-            "visual.v1.ffpc",
-            "vision_encoder_q4.onnx",
-            "vision_model_fp16.onnx",
-            "text.ffpc",
-            "model_q4.onnx",
-            "model.onnx",
-            "moss_audio_tokenizer_decode.onnx",
-        ];
-        for raw in win_allowed {
+        // 2) 单调性：只降不升，requested == CpuOnly 绝不被升级
+        for profile in HARDWARE_ALLOWLIST_PROFILES {
             assert_eq!(
-                normalize_ep_policy_for_platform(
-                    TargetPlatform::Windows,
-                    Path::new(raw),
-                    EpPolicy::DmlAllowlist
-                ),
-                EpPolicy::DmlAllowlist,
-                "Windows 白名单 {raw:?} 不得回归"
+                resolve_profile_ep_policy(TargetPlatform::Windows, profile, EpPolicy::CpuOnly),
+                EpPolicy::CpuOnly,
+                "requested=CpuOnly 时不得升级画像 {}",
+                profile.canonical_name
             );
         }
 
-        // 父目录名匹配不得绕过 file_name 校验
-        assert_eq!(
-            normalize_ep_policy_for_platform(
-                TargetPlatform::Windows,
-                Path::new("vision_model/bekko.onnx"),
-                EpPolicy::DmlAllowlist
-            ),
-            EpPolicy::CpuOnly
-        );
-        assert_eq!(
-            normalize_ep_policy_for_platform(
-                TargetPlatform::Windows,
-                Path::new(""),
-                EpPolicy::DmlAllowlist
-            ),
-            EpPolicy::CpuOnly
-        );
+        // 3) Windows 硬件白名单声明式画像零回归
+        for profile in HARDWARE_ALLOWLIST_PROFILES {
+            assert_eq!(
+                resolve_profile_ep_policy(
+                    TargetPlatform::Windows,
+                    profile,
+                    EpPolicy::HardwareAllowlist
+                ),
+                EpPolicy::HardwareAllowlist,
+                "Windows 硬件白名单画像 {} 不得回归",
+                profile.canonical_name
+            );
+        }
+
+        // 4) 纯 CPU 画像即使请求 HardwareAllowlist，在 Windows 上也必须被收口为 CpuOnly
+        let cpu_only_profiles = [
+            &ModelProfile::GEMMA_TEXT_EMBEDDER,
+            &ModelProfile::MOSS_TTS,
+            &ModelProfile::M5_TTS,
+            &ModelProfile::BEKKO_TEXT_EMBEDDER,
+            &ModelProfile::CLIP_VISION_OR_TEXT,
+            &ModelProfile::VISION_NSFW,
+            &ModelProfile::TEXT_NSFW_L3,
+            &ModelProfile::MAGIKA_DETECTOR,
+            &ModelProfile::POCKET_CPU_GENERATOR,
+            &ModelProfile::GENERIC_CPU_ONLY,
+        ];
+        for profile in cpu_only_profiles {
+            assert_eq!(
+                resolve_profile_ep_policy(
+                    TargetPlatform::Windows,
+                    profile,
+                    EpPolicy::HardwareAllowlist
+                ),
+                EpPolicy::CpuOnly,
+                "纯 CPU 画像 {} 在 Windows 上不得误放行硬件 EP",
+                profile.canonical_name
+            );
+        }
     }
 
     /// 跨平台 EP 候选完整真值表、空 dispatch 兜底不置闸与休眠切缝保鲜
     #[test]
     fn test_platform_ep_policy_allowlist_and_gate_isolation() {
         assert_eq!(
-            resolve_platform_ep_candidates(TargetPlatform::Windows, EpPolicy::DmlAllowlist, true, false),
+            resolve_platform_ep_candidates(TargetPlatform::Windows, EpPolicy::HardwareAllowlist, true, false),
             vec![EpKind::DirectMl, EpKind::Cpu]
         );
         assert_eq!(
-            resolve_platform_ep_candidates(TargetPlatform::MacOs, EpPolicy::DmlAllowlist, true, false),
+            resolve_platform_ep_candidates(TargetPlatform::MacOs, EpPolicy::HardwareAllowlist, true, false),
             vec![EpKind::CoreMl, EpKind::Cpu]
         );
         assert_eq!(
-            resolve_platform_ep_candidates(TargetPlatform::Linux, EpPolicy::DmlAllowlist, true, false),
+            resolve_platform_ep_candidates(TargetPlatform::Linux, EpPolicy::HardwareAllowlist, true, false),
             vec![EpKind::Cuda, EpKind::Cpu]
         );
         assert_eq!(
-            resolve_platform_ep_candidates(TargetPlatform::Other, EpPolicy::DmlAllowlist, true, false),
+            resolve_platform_ep_candidates(TargetPlatform::Other, EpPolicy::HardwareAllowlist, true, false),
             vec![EpKind::Cpu]
         );
         for platform in [TargetPlatform::Windows, TargetPlatform::MacOs, TargetPlatform::Linux] {
             assert_eq!(
-                resolve_platform_ep_candidates(platform, EpPolicy::DmlAllowlist, false, false),
+                resolve_platform_ep_candidates(platform, EpPolicy::HardwareAllowlist, false, false),
                 vec![EpKind::Cpu]
             );
             assert_eq!(
-                resolve_platform_ep_candidates(platform, EpPolicy::DmlAllowlist, true, true),
+                resolve_platform_ep_candidates(platform, EpPolicy::HardwareAllowlist, true, true),
                 vec![EpKind::Cpu]
             );
         }
@@ -3339,14 +3456,14 @@ mod tests {
         assert!(err_res.is_err());
         assert!(!tripped_both.get(), "构建期双失败严禁置闸");
 
-        // 3) preferred_hardware_eps_for(CpuOnly) 恒为空；非 Windows 下 DmlAllowlist 亦物理返空
+        // 3) preferred_hardware_eps_for(CpuOnly) 恒为空；非 Windows 下 HardwareAllowlist 亦物理返空
         assert!(
             OmniOrtRuntime::preferred_hardware_eps_for(EpPolicy::CpuOnly).is_empty(),
             "CpuOnly 严禁返回任何硬件 EP"
         );
         #[cfg(not(target_os = "windows"))]
         assert!(
-            OmniOrtRuntime::preferred_hardware_eps_for(EpPolicy::DmlAllowlist).is_empty(),
+            OmniOrtRuntime::preferred_hardware_eps_for(EpPolicy::HardwareAllowlist).is_empty(),
             "DEC-01: 非 Windows 兼容 shim 必须物理返回空 Vec"
         );
     }
@@ -4238,7 +4355,7 @@ mod tests {
         let session_res = OmniOrtRuntime::build_session_from_memory(
             payload.onnx_slice(),
             ModelTier::Tier1,
-            EpPolicy::CpuOnly,
+            &ModelProfile::GENERIC_CPU_ONLY,
             1,
         );
 

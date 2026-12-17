@@ -359,8 +359,8 @@ pub fn map_omni_error_response(err: &anyhow::Error) -> (StatusCode, String) {
                 };
                 (StatusCode::SERVICE_UNAVAILABLE, code.to_string())
             }
-            omni_core::OmniError::DmlRuntimeFailed { .. } => {
-                (StatusCode::INTERNAL_SERVER_ERROR, "dml_runtime_failed".to_string())
+            omni_core::OmniError::HardwareEpRuntimeFailed { .. } => {
+                (StatusCode::INTERNAL_SERVER_ERROR, "hardware_ep_runtime_failed".to_string())
             }
             omni_core::OmniError::InvalidInput { .. } => {
                 (StatusCode::BAD_REQUEST, "invalid_input".to_string())
@@ -1347,13 +1347,13 @@ mod tests {
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(code, "model_load_failed");
 
-        let e_dml: anyhow::Error = omni_core::OmniError::DmlRuntimeFailed {
+        let e_hw_ep: anyhow::Error = omni_core::OmniError::HardwareEpRuntimeFailed {
             encoder: "gemma.vision",
             source: "device lost".into(),
         }.into();
-        let (status, code) = map_omni_error_response(&e_dml);
+        let (status, code) = map_omni_error_response(&e_hw_ep);
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(code, "dml_runtime_failed");
+        assert_eq!(code, "hardware_ep_runtime_failed");
 
         let e_input: anyhow::Error = omni_core::OmniError::InvalidInput {
             field: "vector",
