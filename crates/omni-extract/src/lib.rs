@@ -70,8 +70,12 @@ impl OmniExtractor {
         }
 
         // 2. 尝试通过 ExifTool CLI / exiftool-rs 全量提取所有文件格式的 ExifTool 元数据 (PDF, Office, 音视频, 图像等)
+        // 迁入 spawn_blocking，防止外部进程管道读取或常驻池锁阻塞 Tokio 异步 worker 导致 SSE / /api/cover 假死
         let t_meta_start = std::time::Instant::now();
-        let exiftool_map = extract_full_exiftool_metadata(p);
+        let p_meta = p.to_path_buf();
+        let exiftool_map = tokio::task::spawn_blocking(move || extract_full_exiftool_metadata(&p_meta))
+            .await
+            .unwrap_or_default();
         if !exiftool_map.is_empty() {
             result.metadata["exiftool"] = serde_json::Value::Object(exiftool_map.clone());
         }
@@ -792,21 +796,64 @@ fn bind_to_kill_on_close_job(child: &std::process::Child) -> Option<JobHandle> {
     }
 }
 
-/// ExifTool -stay_open 守护进程句柄（常驻池 worker，支持空闲 60s 自退与 `--` canonical 路径）
+/// ExifTool -stay_open 守护进程句柄（常驻池 worker，支持空闲 60s 自退、有界超时与安全规范路径）
 struct ExifToolDaemon {
     child: std::process::Child,
     stdin: std::process::ChildStdin,
-    stdout_reader: std::io::BufReader<std::process::ChildStdout>,
+    stdout_rx: std::sync::mpsc::Receiver<Option<String>>,
     last_used: std::time::Instant,
     #[cfg(windows)]
     _job: Option<JobHandle>,
 }
 
+enum ExifToolQueryOutcome {
+    Ok(serde_json::Map<String, serde_json::Value>),
+    Empty,
+    Timeout,
+    Broken,
+}
+
 const EXIFTOOL_POOL_MAX_WORKERS: usize = 2;
 const EXIFTOOL_IDLE_RETIRE_SECS: u64 = 60;
+const EXIFTOOL_QUERY_TIMEOUT_SECS: u64 = 15;
+
+/// 将 canonical 绝对路径规范化为 ExifTool -stay_open 可安全读取的路径：
+/// 1. 强制绝对路径，拒绝 NUL/换行符与 `-` 开头（防止参数注入，替代会在 -stay_open 中吞掉 `-execute` 导致死锁的 `--`）；
+/// 2. Windows 下剥离 `std::fs::canonicalize` 附加的 `\\?\` 扩展前缀（否则 Perl/ExifTool 会报 `File not found - //?/...`）。
+fn normalize_exiftool_path(canonical_path: &std::path::Path) -> Option<String> {
+    if !canonical_path.is_absolute() {
+        return None;
+    }
+    let raw = canonical_path.to_str()?;
+    if raw.is_empty() || raw.contains('\0') || raw.contains('\n') || raw.contains('\r') {
+        return None;
+    }
+    let clean = if cfg!(windows) {
+        if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{}", unc)
+        } else {
+            raw.strip_prefix(r"\\?\").unwrap_or(raw).to_string()
+        }
+    } else {
+        raw.to_string()
+    };
+    if clean.is_empty() || clean.starts_with('-') {
+        return None;
+    }
+    Some(clean)
+}
+
+/// 构造 ExifTool `-stay_open True -@ -` 协议请求块（严禁插入 `--`，否则 `-execute` 会被当作文件名导致永久阻塞）
+fn build_exiftool_stay_open_command(clean_path: &str) -> String {
+    format!(
+        "-json\n-fast2\n-charset\nfilename=utf8\n{}\n-execute\n",
+        clean_path
+    )
+}
 
 impl ExifToolDaemon {
     fn spawn(exe: &std::path::Path) -> Option<Self> {
+        use std::io::BufRead;
         use std::process::{Command, Stdio};
         let mut cmd = Command::new(exe);
         if let Some(parent) = exe.parent() {
@@ -827,12 +874,36 @@ impl ExifToolDaemon {
         let _job = bind_to_kill_on_close_job(&child);
         let stdin = child.stdin.take()?;
         let stdout = child.stdout.take()?;
-        let stdout_reader = std::io::BufReader::new(stdout);
+
+        let (tx, stdout_rx) = std::sync::mpsc::channel::<Option<String>>();
+        let _ = std::thread::Builder::new()
+            .name("exiftool-stdout".to_string())
+            .spawn(move || {
+                let mut reader = std::io::BufReader::new(stdout);
+                loop {
+                    let mut line = String::new();
+                    match reader.read_line(&mut line) {
+                        Ok(0) => {
+                            let _ = tx.send(None);
+                            break;
+                        }
+                        Ok(_) => {
+                            if tx.send(Some(line)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            let _ = tx.send(None);
+                            break;
+                        }
+                    }
+                }
+            });
 
         Some(ExifToolDaemon {
             child,
             stdin,
-            stdout_reader,
+            stdout_rx,
             last_used: std::time::Instant::now(),
             #[cfg(windows)]
             _job,
@@ -843,45 +914,66 @@ impl ExifToolDaemon {
         self.last_used.elapsed() >= std::time::Duration::from_secs(EXIFTOOL_IDLE_RETIRE_SECS)
     }
 
-    fn query(&mut self, canonical_path: &std::path::Path) -> Option<serde_json::Map<String, serde_json::Value>> {
-        use std::io::{BufRead, Write};
+    fn query(&mut self, canonical_path: &std::path::Path) -> ExifToolQueryOutcome {
+        use std::io::Write;
 
-        let path_str = canonical_path.to_str()?;
-        if path_str.contains('\0') || path_str.contains('\n') || path_str.contains('\r') || !canonical_path.is_absolute() {
-            return None;
+        let clean_path = match normalize_exiftool_path(canonical_path) {
+            Some(p) => p,
+            None => return ExifToolQueryOutcome::Empty,
+        };
+
+        let cmd = build_exiftool_stay_open_command(&clean_path);
+        if self.stdin.write_all(cmd.as_bytes()).is_err() || self.stdin.flush().is_err() {
+            return ExifToolQueryOutcome::Broken;
         }
 
-        // Spec §3.2: 参数块以 `--` 结束并仅接收 canonical 绝对路径（无 shell）
-        let cmd = format!(
-            "-json\n-fast2\n-charset\nfilename=utf8\n--\n{}\n-execute\n",
-            path_str
-        );
-        self.stdin.write_all(cmd.as_bytes()).ok()?;
-        self.stdin.flush().ok()?;
-
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(EXIFTOOL_QUERY_TIMEOUT_SECS);
         let mut output = String::new();
         loop {
-            let mut line = String::new();
-            match self.stdout_reader.read_line(&mut line) {
-                Ok(0) => return None, // EOF，子进程已退出
-                Ok(_) => {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                tracing::warn!(
+                    "[ExifToolDaemon] 查询超时 ({}s)，将终止并回收子进程: {}",
+                    EXIFTOOL_QUERY_TIMEOUT_SECS,
+                    clean_path
+                );
+                return ExifToolQueryOutcome::Timeout;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            match self.stdout_rx.recv_timeout(remaining) {
+                Ok(Some(line)) => {
                     if line.trim() == "{ready}" {
                         break;
                     }
                     output.push_str(&line);
                 }
-                Err(_) => return None,
+                Ok(None) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return ExifToolQueryOutcome::Broken;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    tracing::warn!(
+                        "[ExifToolDaemon] 查询超时 ({}s)，将终止并回收子进程: {}",
+                        EXIFTOOL_QUERY_TIMEOUT_SECS,
+                        clean_path
+                    );
+                    return ExifToolQueryOutcome::Timeout;
+                }
             }
         }
 
         self.last_used = std::time::Instant::now();
         let trimmed = output.trim();
         if trimmed.is_empty() {
-            return None;
+            return ExifToolQueryOutcome::Empty;
         }
 
-        let val: serde_json::Value = serde_json::from_str(trimmed).ok()?;
-        val.as_array()?.first()?.as_object().cloned()
+        match serde_json::from_str::<serde_json::Value>(trimmed)
+            .ok()
+            .and_then(|val| val.as_array()?.first()?.as_object().cloned())
+        {
+            Some(obj) => ExifToolQueryOutcome::Ok(obj),
+            None => ExifToolQueryOutcome::Empty,
+        }
     }
 }
 
@@ -891,6 +983,7 @@ impl Drop for ExifToolDaemon {
         let _ = self.stdin.write_all(b"-stay_open\nFalse\n");
         let _ = self.stdin.flush();
         let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -908,12 +1001,8 @@ pub fn shutdown_exiftool_daemon() {
     if let Some(pool) = EXIFTOOL_POOL.get() {
         for slot in pool {
             if let Ok(mut guard) = slot.lock() {
-                if let Some(mut daemon) = guard.take() {
-                    use std::io::Write;
-                    let _ = daemon.stdin.write_all(b"-stay_open\nFalse\n");
-                    let _ = daemon.stdin.flush();
-                    let _ = daemon.child.kill();
-                }
+                // Drop 内部会发送 -stay_open False、终止并 wait 回收子进程
+                drop(guard.take());
             }
         }
     }
@@ -959,13 +1048,29 @@ pub fn extract_full_exiftool_metadata(p: &Path) -> serde_json::Map<String, serde
                 *guard = ExifToolDaemon::spawn(&exe_path);
             }
             if let Some(daemon) = guard.as_mut() {
-                if let Some(obj) = daemon.query(&canonical_path) {
-                    first_obj_opt = Some(obj);
-                } else {
-                    // 查询失败可能子进程异常，尝试重启一次
-                    *guard = ExifToolDaemon::spawn(&exe_path);
-                    if let Some(daemon) = guard.as_mut() {
-                        first_obj_opt = daemon.query(&canonical_path);
+                match daemon.query(&canonical_path) {
+                    ExifToolQueryOutcome::Ok(obj) => {
+                        first_obj_opt = Some(obj);
+                    }
+                    ExifToolQueryOutcome::Empty => {
+                        // 子进程健康返回 {ready} 但无元数据，无需重启
+                    }
+                    ExifToolQueryOutcome::Timeout => {
+                        // 超时说明子进程可能卡死，立即击杀回收且不再重试同一卡顿文件
+                        *guard = None;
+                    }
+                    ExifToolQueryOutcome::Broken => {
+                        // 子进程异常退出或管道断开，重启一次并重试
+                        *guard = ExifToolDaemon::spawn(&exe_path);
+                        if let Some(restarted) = guard.as_mut() {
+                            match restarted.query(&canonical_path) {
+                                ExifToolQueryOutcome::Ok(obj) => first_obj_opt = Some(obj),
+                                ExifToolQueryOutcome::Timeout | ExifToolQueryOutcome::Broken => {
+                                    *guard = None;
+                                }
+                                ExifToolQueryOutcome::Empty => {}
+                            }
+                        }
                     }
                 }
             }
@@ -2988,5 +3093,25 @@ mod structural_fidelity_tests {
         assert_eq!(wb["estimated_rows"].as_u64(), Some(1));
 
         let _ = std::fs::remove_file(&xlsx_path);
+    }
+
+    #[test]
+    fn test_exiftool_stay_open_command_and_path_normalization() {
+        // 严禁在 -stay_open True -@ - 协议中插入 `--`，否则 `-execute` 会被当作文件名导致永久死锁
+        let cmd = build_exiftool_stay_open_command(r"D:\assets\sample_photo.afphoto");
+        assert!(!cmd.contains("\n--\n"), "stay_open 命令不可包含 -- 分隔符");
+        assert!(cmd.ends_with("-execute\n"));
+        assert!(cmd.contains(r"D:\assets\sample_photo.afphoto"));
+
+        // 拒绝相对路径、NUL、换行及 `-` 开头
+        assert!(normalize_exiftool_path(Path::new("relative/sample.afphoto")).is_none());
+        assert!(normalize_exiftool_path(Path::new("-evil.afphoto")).is_none());
+
+        #[cfg(windows)]
+        {
+            let norm = normalize_exiftool_path(Path::new(r"\\?\D:\assets\sample_photo.afphoto"))
+                .expect("Windows verbatim path should normalize");
+            assert_eq!(norm, r"D:\assets\sample_photo.afphoto");
+        }
     }
 }
