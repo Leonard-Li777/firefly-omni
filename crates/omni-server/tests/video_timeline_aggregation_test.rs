@@ -4,7 +4,10 @@
 
 use omni_core::concepts::Concept;
 use omni_core::{OmniVideoChunk, TagChainItem};
-use omni_server::{aggregate_video_chunk_visual_tags, build_video_multimodal_visual_tags};
+use omni_server::{
+    aggregate_video_chunk_visual_tags, aggregate_video_chunk_visual_tags_with_parents,
+    build_video_multimodal_visual_tags,
+};
 use serde_json::json;
 
 fn make_chunk(idx: usize, meta: Option<serde_json::Value>) -> OmniVideoChunk {
@@ -260,4 +263,138 @@ fn test_cycle_guard_and_overlapping_rep_frame_preservation() {
     ];
     let out = aggregate_video_chunk_visual_tags(&chunks);
     assert_eq!(out.len(), 3, "3 节点环路不应互相剪除");
+}
+
+#[test]
+fn test_p1_1_pre_truncation_multihop_ontology_pruning_without_chunk_via_parent() {
+    // 模拟真实 perceive.rs 落盘切片：所有 tag 的 via_parent_code 均为 None（JSON 中不带父链），
+    // 候选池共 14 项（> 12）：
+    // - 宽泛父标签 builtin.animal 覆盖 10/10 (conf=0.95) -> 原本排第 1
+    // - 11 个高频无关标签覆盖 8/10 (conf=0.85) -> 原本排第 2..=12
+    // - 具体子标签 omw.02121620.n 覆盖 6/10 (conf=0.80) -> 原本排第 13（在 Top 12 截断线外！）
+    // - 另一个低覆盖标签 omw.20000099.n 覆盖 4/10 (conf=0.75) -> 原本排第 14
+    // 受控本体存在 3 层继承链：omw.02121620.n -> omw.02120997.n (猫科) -> omw.01861778.n (哺乳动物) -> builtin.animal
+    // 且本体中附带一个环路节点验证 visited 防环不死循环。
+    let mut chunks = Vec::new();
+    for idx in 0..10 {
+        let mut tags = vec![json!({
+            "code": "builtin.animal",
+            "name": "动物",
+            "confidence": 0.95,
+            "via_parent_code": null
+        })];
+        if idx < 8 {
+            for k in 0..11 {
+                tags.push(json!({
+                    "code": format!("omw.100000{:02}.n", k),
+                    "name": format!("实体{}", k),
+                    "confidence": 0.85,
+                    "via_parent_code": null
+                }));
+            }
+        }
+        if idx < 6 {
+            tags.push(json!({
+                "code": "omw.02121620.n",
+                "name": "橘猫",
+                "confidence": 0.80,
+                "via_parent_code": null
+            }));
+        }
+        if idx < 4 {
+            tags.push(json!({
+                "code": "omw.20000099.n",
+                "name": "远景物",
+                "confidence": 0.75,
+                "via_parent_code": null
+            }));
+        }
+        chunks.push(make_chunk(idx, Some(json!({ "visual_tags": tags }))));
+    }
+
+    let resolve_ontology_parents = |code: &str| -> Vec<String> {
+        match code {
+            // 3 层继承链：橘猫 -> 猫科 -> 哺乳动物 -> 动物
+            "omw.02121620.n" => vec!["omw.02120997.n".to_string()],
+            "omw.02120997.n" => vec!["omw.01861778.n".to_string()],
+            "omw.01861778.n" => vec!["builtin.animal".to_string()],
+            // 环路边界：动物 -> 生物 -> 动物，验证 visited 防环
+            "builtin.animal" => vec!["builtin.organism".to_string()],
+            "builtin.organism" => vec!["builtin.animal".to_string()],
+            _ => Vec::new(),
+        }
+    };
+
+    let out = aggregate_video_chunk_visual_tags_with_parents(&chunks, resolve_ontology_parents);
+    assert_eq!(out.len(), 12);
+    assert!(
+        !out.iter().any(|c| c.code == "builtin.animal"),
+        "宽泛父标签应在 Top 12 截断前经 3 跳受控本体父链被剪枝"
+    );
+    assert!(
+        out.iter().any(|c| c.code == "omw.02121620.n"),
+        "原排名第 13 的具体子标签应在父标签剪枝后得以保留在 Top 12 中"
+    );
+
+    // 同步验证 build_video_multimodal_visual_tags 透传 enrich_tag 补齐多跳父链与 mean_confidence
+    let (mm_tags, _) = build_video_multimodal_visual_tags(
+        &chunks,
+        &[],
+        &[],
+        None,
+        Some("zh-CN"),
+        false,
+        |item| {
+            let parents = resolve_ontology_parents(&item.code);
+            if !parents.is_empty() {
+                item.parent_codes = parents;
+            }
+        },
+    );
+    assert!(
+        !mm_tags.iter().any(|t| t.code == "builtin.animal"),
+        "build_video_multimodal_visual_tags 应在截断前剪除宽泛父标签"
+    );
+    let cat = mm_tags
+        .iter()
+        .find(|t| t.code == "omw.02121620.n")
+        .expect("具体子标签应保留");
+    assert!((cat.confidence - 0.80).abs() < 1e-4);
+    assert!(
+        cat.mean_confidence.is_some_and(|m| (m - 0.80).abs() < 1e-4),
+        "TagChainItem.mean_confidence 应填入聚合均值置信度"
+    );
+}
+
+#[test]
+fn test_p2_1_excluded_list_symmetry_and_case_normalization() {
+    let chunks = vec![
+        make_chunk(
+            0,
+            Some(json!({
+                "visual_tags": [
+                    { "code": "  OMW.02121620.N  ", "name": "橘猫", "confidence": 0.80 },
+                    { "code": "BUILTIN.COLOR_MODE", "confidence": 0.95 },
+                    { "code": "builtin.text_density", "confidence": 0.95 },
+                    { "code": "BUILTIN.IMAGE_QUALITY_LEVEL", "confidence": 0.95 },
+                    { "code": "omw.09217230.n", "confidence": 0.90, "via_parent_code": "BUILTIN.COLOR_MODE" }
+                ]
+            })),
+        ),
+        make_chunk(
+            1,
+            Some(json!({
+                "visual_tags": [
+                    { "code": "omw.02121620.n", "name": "橘猫", "confidence": 0.60 }
+                ]
+            })),
+        ),
+    ];
+
+    let out = aggregate_video_chunk_visual_tags(&chunks);
+    assert_eq!(out.len(), 1, "排除清单（含大写变体）应全部拦截，且大小写不同的同一 code 应归一合并");
+    assert_eq!(out[0].code, "omw.02121620.n");
+    assert_eq!(out[0].slice_hits, 2);
+    assert!((out[0].max_conf - 0.80).abs() < 1e-4);
+    assert!((out[0].mean_conf - 0.70).abs() < 1e-4);
 }
