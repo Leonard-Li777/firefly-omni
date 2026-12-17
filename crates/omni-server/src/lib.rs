@@ -2618,7 +2618,11 @@ where
                         return None;
                     }
                     let name = obj.get("name")?.as_str()?.trim();
-                    let has_hanzi = name.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+                    let has_hanzi = name.chars().any(|c| {
+                        ('\u{3400}'..='\u{4DBF}').contains(&c)
+                            || ('\u{4E00}'..='\u{9FFF}').contains(&c)
+                            || ('\u{F900}'..='\u{FAFF}').contains(&c)
+                    });
                     if !name.is_empty()
                         && name != cand.code
                         && !is_code_like(name)
@@ -2632,6 +2636,9 @@ where
                 })
             }) {
                 display_name = chunk_name;
+            } else {
+                // 非 Pro 回落同样未命中合法可读展示名时直接跳过，杜绝空串或裸 code 泄漏
+                continue;
             }
         }
         if is_pro && omni_core::tag_admissibility::is_g1_rejected(&display_name) {
