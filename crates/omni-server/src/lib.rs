@@ -2595,13 +2595,21 @@ where
             }
         }
         // Pro 生产路径严禁裸受控 code 泄漏进 item.name（否则命名与描述会吐出 omw.xxxx.n.mp4）；
-        // 非 Pro（Lite / 无 semantic.pack 单测环境）若 tag_display 均未命中，回落切片自带的非裸码 name
+        // 非 Pro（Lite / 无 semantic.pack 单测环境）若 tag_display 均未命中，回落非黑屏切片自带的合法展示名
         if display_name.is_empty() || display_name == cand.code || is_code_like(&display_name) {
             if is_pro {
                 continue;
             }
+            let target_is_zh = lang_str.trim().to_ascii_lowercase().starts_with("zh");
             if let Some(chunk_name) = video_chunks.iter().find_map(|ch| {
                 let meta_obj = ch.meta.as_ref()?.as_object()?;
+                let is_blank = meta_obj
+                    .get("degenerate_blank")
+                    .and_then(|v| v.as_bool().or_else(|| v.as_i64().map(|n| n == 1)))
+                    .unwrap_or(false);
+                if is_blank {
+                    return None;
+                }
                 let tags_arr = meta_obj.get("visual_tags")?.as_array()?;
                 tags_arr.iter().find_map(|entry| {
                     let obj = entry.as_object()?;
@@ -2610,7 +2618,13 @@ where
                         return None;
                     }
                     let name = obj.get("name")?.as_str()?.trim();
-                    if !name.is_empty() && name != cand.code && !is_code_like(name) {
+                    let has_hanzi = name.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+                    if !name.is_empty()
+                        && name != cand.code
+                        && !is_code_like(name)
+                        && !omni_core::tag_admissibility::is_g1_rejected(name)
+                        && (target_is_zh || !has_hanzi)
+                    {
                         Some(name.to_string())
                     } else {
                         None
