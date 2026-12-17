@@ -2285,6 +2285,14 @@ const VIDEO_TIMELINE_EXCLUDED_CONCEPTS: &[omni_core::concepts::Concept] = &[
     omni_core::concepts::Concept::敏感内容,
     omni_core::concepts::Concept::安全等级,
     omni_core::concepts::Concept::水印程度,
+    // 7 个安全细分维度父节点自身（与 TS SAFETY_OWNED_DIMENSION_CODES 严格对称）
+    omni_core::concepts::Concept::色情细分,
+    omni_core::concepts::Concept::血腥细分,
+    omni_core::concepts::Concept::涉政细分,
+    omni_core::concepts::Concept::违规细分,
+    omni_core::concepts::Concept::师生情色细分,
+    omni_core::concepts::Concept::职场情色细分,
+    omni_core::concepts::Concept::情色文学细分,
     omni_core::concepts::Concept::全年龄,
     omni_core::concepts::Concept::PG_13,
     omni_core::concepts::Concept::R_15,
@@ -2567,6 +2575,31 @@ where
         }
     }
 
+    // 3.5 多跳父链补齐后、祖先剪枝与 Top 12 截断前，沿 code_parents 完整传递闭包执行排除过滤
+    let has_excluded_in_closure = |start: &str| -> bool {
+        if is_video_timeline_excluded_code(start) {
+            return true;
+        }
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut stack: Vec<&str> = Vec::new();
+        seen.insert(start);
+        stack.push(start);
+        while let Some(node) = stack.pop() {
+            if let Some(parents) = code_parents.get(node) {
+                for p in parents {
+                    if is_video_timeline_excluded_code(p) {
+                        return true;
+                    }
+                    if seen.insert(p.as_str()) {
+                        stack.push(p.as_str());
+                    }
+                }
+            }
+        }
+        false
+    };
+    pool.retain(|c| !has_excluded_in_closure(&c.code));
+
     let surviving_codes: HashSet<String> = pool.iter().map(|c| c.code.clone()).collect();
     let pruned_ancestors = omni_core::collect_pruned_ancestors(&surviving_codes, &code_parents);
     pool.retain(|c| !pruned_ancestors.contains(&c.code));
@@ -2684,7 +2717,15 @@ where
             }
             let target_is_zh = lang_str.trim().to_ascii_lowercase().starts_with("zh");
             if let Some(chunk_name) = video_chunks.iter().find_map(|ch| {
-                let meta_obj = ch.meta.as_ref()?.as_object()?;
+                let parsed_owned: serde_json::Value;
+                let meta_obj = match ch.meta.as_ref()? {
+                    serde_json::Value::Object(map) => map,
+                    serde_json::Value::String(raw) => {
+                        parsed_owned = serde_json::from_str::<serde_json::Value>(raw).ok()?;
+                        parsed_owned.as_object()?
+                    }
+                    _ => return None,
+                };
                 let is_blank = meta_obj
                     .get("degenerate_blank")
                     .and_then(|v| v.as_bool().or_else(|| v.as_i64().map(|n| n == 1)))
@@ -2751,24 +2792,38 @@ where
         timeline_items.push(item);
     }
 
-    // 3. 富化后补一次父子祖先剪枝（BFS 传递闭包 + 防环，保留严格 ranking_score 降序）
-    let item_codes: HashSet<String> = timeline_items.iter().map(|t| t.code.clone()).collect();
+    // 3. 富化后补一次父子祖先剪枝（BFS 传递闭包 + 防环，统一小写归一化，保留严格 ranking_score 降序）
+    let item_codes: HashSet<String> = timeline_items
+        .iter()
+        .map(|t| t.code.trim().to_ascii_lowercase())
+        .filter(|c| !c.is_empty())
+        .collect();
     let mut item_parents: HashMap<String, HashSet<String>> = HashMap::new();
     for item in &timeline_items {
-        let pset = item_parents.entry(item.code.clone()).or_default();
-        if let Some(ref vp) = item.via_parent_code {
-            if vp != &item.code {
-                pset.insert(vp.clone());
+        let norm_code = item.code.trim().to_ascii_lowercase();
+        if norm_code.is_empty() {
+            continue;
+        }
+        let pset = item_parents.entry(norm_code.clone()).or_default();
+        if let Some(vp) = item
+            .via_parent_code
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+        {
+            if vp != norm_code {
+                pset.insert(vp);
             }
         }
         for p in &item.parent_codes {
-            if p != &item.code {
-                pset.insert(p.clone());
+            let p_norm = p.trim().to_ascii_lowercase();
+            if !p_norm.is_empty() && p_norm != norm_code {
+                pset.insert(p_norm);
             }
         }
     }
     let post_pruned = omni_core::collect_pruned_ancestors(&item_codes, &item_parents);
-    timeline_items.retain(|t| !post_pruned.contains(&t.code));
+    timeline_items.retain(|t| !post_pruned.contains(&t.code.trim().to_ascii_lowercase()));
 
     // 4. 计算仅来自时间轴命名池的 code 集合，并将原始代表帧标签追加其后：
     //    - AvSalienceRouter 按 code 首次出现去重，故优先消费前置的 visual_timeline（按 ranking_score 排序）；

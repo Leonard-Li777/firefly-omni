@@ -398,3 +398,203 @@ fn test_p2_1_excluded_list_symmetry_and_case_normalization() {
     assert!((out[0].max_conf - 0.80).abs() < 1e-4);
     assert!((out[0].mean_conf - 0.70).abs() < 1e-4);
 }
+
+#[test]
+fn test_p1_1_multihop_excluded_ancestor_filtered_before_truncate_12() {
+    // 构造 14 个候选（> 12）：
+    // - 1 个高频子标签 omw.90000001.n 覆盖 10/10 (conf=0.95) -> 原本排第 1，但其 2 跳祖先命中排除维度 builtin.color_mode
+    // - 11 个中高频合法标签 omw.10000000.n..=10 覆盖 8/10 (conf=0.85) -> 原本排第 2..=12
+    // - 原第 13 名合法主体标签 omw.02121620.n 覆盖 6/10 (conf=0.80) -> 若排除过滤在 truncate(12) 后执行会被挤出 Top 12
+    // - 第 14 名低覆盖合法标签 omw.20000099.n 覆盖 4/10 (conf=0.75)
+    let mut chunks = Vec::new();
+    for idx in 0..10 {
+        let mut tags = vec![json!({
+            "code": "omw.90000001.n",
+            "name": "伪装子标签",
+            "confidence": 0.95
+        })];
+        if idx < 8 {
+            for k in 0..11 {
+                tags.push(json!({
+                    "code": format!("omw.100000{:02}.n", k),
+                    "name": format!("实体{}", k),
+                    "confidence": 0.85
+                }));
+            }
+        }
+        if idx < 6 {
+            tags.push(json!({
+                "code": "omw.02121620.n",
+                "name": "橘猫",
+                "confidence": 0.80
+            }));
+        }
+        if idx < 4 {
+            tags.push(json!({
+                "code": "omw.20000099.n",
+                "name": "远景物",
+                "confidence": 0.75
+            }));
+        }
+        chunks.push(make_chunk(idx, Some(json!({ "visual_tags": tags }))));
+    }
+
+    let resolve_parents = |code: &str| -> Vec<String> {
+        match code {
+            // 2 跳祖先链：omw.90000001.n -> omw.90000002.n -> builtin.color_mode（排除维度）
+            "omw.90000001.n" => vec!["omw.90000002.n".to_string()],
+            "omw.90000002.n" => vec!["BUILTIN.COLOR_MODE".to_string()],
+            _ => Vec::new(),
+        }
+    };
+
+    let out = aggregate_video_chunk_visual_tags_with_parents(&chunks, resolve_parents);
+    assert_eq!(out.len(), 12);
+    assert!(
+        !out.iter().any(|c| c.code == "omw.90000001.n"),
+        "2 跳祖先命中排除维度的候选必须在 truncate(12) 前被剔除"
+    );
+    assert!(
+        out.iter().any(|c| c.code == "omw.02121620.n"),
+        "原第 13 名合法主体标签应在排除候选剔除后得以保留在 Top 12 中"
+    );
+}
+
+#[test]
+fn test_p1_2_seven_safety_subdimension_parents_and_children_excluded() {
+    let safety_parents = [
+        ("builtin.pornography_subgenres", Concept::色情细分),
+        ("builtin.bloody_segmentation", Concept::血腥细分),
+        ("builtin.political_subcategories", Concept::涉政细分),
+        ("builtin.violation_categories", Concept::违规细分),
+        ("builtin.teacher_student_erotica_breakdown", Concept::师生情色细分),
+        ("builtin.workplace_erotica_breakdown", Concept::职场情色细分),
+        ("builtin.erotic_literature_subcategories", Concept::情色文学细分),
+    ];
+
+    let mut tags = vec![json!({
+        "code": "omw.02121620.n",
+        "name": "橘猫",
+        "confidence": 0.85
+    })];
+    for (idx, (raw_code, concept)) in safety_parents.iter().enumerate() {
+        assert_eq!(concept.code(), *raw_code);
+        // 1. 父节点自身（含大写变体）
+        tags.push(json!({
+            "code": raw_code.to_ascii_uppercase(),
+            "confidence": 0.95
+        }));
+        // 2. 以其为直接父链的子标签
+        tags.push(json!({
+            "code": format!("omw.810000{:02}.n", idx),
+            "confidence": 0.94,
+            "via_parent_code": raw_code
+        }));
+        // 3. 以其为 2 跳本体祖先的子标签（切片中无 via_parent_code）
+        tags.push(json!({
+            "code": format!("omw.820000{:02}.n", idx),
+            "confidence": 0.93
+        }));
+    }
+
+    let chunks = vec![
+        make_chunk(0, Some(json!({ "visual_tags": tags.clone() }))),
+        make_chunk(1, Some(json!({ "visual_tags": tags }))),
+    ];
+
+    let out = aggregate_video_chunk_visual_tags_with_parents(&chunks, |code| {
+        if let Some(rest) = code.strip_prefix("omw.820000").and_then(|s| s.strip_suffix(".n")) {
+            if let Ok(idx) = rest.parse::<usize>() {
+                return vec![format!("omw.830000{:02}.n", idx)];
+            }
+        }
+        if let Some(rest) = code.strip_prefix("omw.830000").and_then(|s| s.strip_suffix(".n")) {
+            if let Ok(idx) = rest.parse::<usize>() {
+                if let Some((parent_code, _)) = safety_parents.get(idx) {
+                    return vec![(*parent_code).to_string()];
+                }
+            }
+        }
+        Vec::new()
+    });
+
+    assert_eq!(
+        out.len(),
+        1,
+        "7 个安全细分维度父节点自身及其直系/2 跳子标签应全部被拦截，实际剩余: {:?}",
+        out.iter().map(|c| &c.code).collect::<Vec<_>>()
+    );
+    assert_eq!(out[0].code, "omw.02121620.n");
+}
+
+#[test]
+fn test_p2_1_post_enrich_pruning_case_insensitive_parent_codes() {
+    let chunks = vec![
+        make_chunk(
+            0,
+            Some(json!({
+                "visual_tags": [
+                    { "code": "builtin.animal", "name": "动物", "confidence": 0.95 },
+                    { "code": "omw.02121620.n", "name": "橘猫", "confidence": 0.85 }
+                ]
+            })),
+        ),
+        make_chunk(
+            1,
+            Some(json!({
+                "visual_tags": [
+                    { "code": "builtin.animal", "name": "动物", "confidence": 0.95 },
+                    { "code": "omw.02121620.n", "name": "橘猫", "confidence": 0.85 }
+                ]
+            })),
+        ),
+    ];
+
+    // 仅在富化阶段（item.name 非空）注入大写父码，验证富化后二次剪枝大小写归一化生效
+    let (mm_tags, _) = build_video_multimodal_visual_tags(
+        &chunks,
+        &[],
+        &[],
+        None,
+        Some("zh-CN"),
+        false,
+        |item| {
+            if !item.name.is_empty() && item.code == "omw.02121620.n" {
+                item.via_parent_code = Some("  BUILTIN.ANIMAL  ".to_string());
+                item.parent_codes = vec!["BUILTIN.ANIMAL".to_string()];
+            }
+        },
+    );
+
+    assert_eq!(mm_tags.len(), 1, "大写父码应在富化后二次剪枝中准确剪除父标签");
+    assert_eq!(mm_tags[0].code, "omw.02121620.n");
+}
+
+#[test]
+fn test_p2_2_non_pro_display_name_fallback_supports_json_string_meta() {
+    let raw_meta = json!({
+        "visual_tags": [
+            { "code": "omw.99887766.n", "name": "自定义主景", "confidence": 0.88 }
+        ]
+    })
+    .to_string();
+
+    let chunks = vec![
+        make_chunk(0, Some(serde_json::Value::String(raw_meta.clone()))),
+        make_chunk(1, Some(serde_json::Value::String(raw_meta))),
+    ];
+
+    let (mm_tags, _) = build_video_multimodal_visual_tags(
+        &chunks,
+        &[],
+        &[],
+        None,
+        Some("zh-CN"),
+        false,
+        |_| {},
+    );
+
+    assert_eq!(mm_tags.len(), 1, "JSON 字符串形态 chunk.meta 应支持非 Pro 展示名回落");
+    assert_eq!(mm_tags[0].code, "omw.99887766.n");
+    assert_eq!(mm_tags[0].name, "自定义主景");
+}
