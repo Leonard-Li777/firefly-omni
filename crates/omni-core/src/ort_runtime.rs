@@ -2063,7 +2063,15 @@ impl OmniOrtRuntime {
         let (session, origin) = build_with_fallback_with_hook(
             &effective,
             |kind| match kind {
-                EpKind::DirectMl | EpKind::CoreMl | EpKind::Cuda => {
+                EpKind::DirectMl => {
+                    let _ = dispatch_iter.next();
+                    Self::commit_dml_from_memory(
+                        model_bytes,
+                        intra_threads,
+                        Path::new(profile.canonical_name),
+                    )
+                }
+                EpKind::CoreMl | EpKind::Cuda => {
                     let ep = dispatch_iter
                         .next()
                         .ok_or_else(|| ort::Error::new("硬件 EP dispatch 缺失"))?
@@ -2230,7 +2238,6 @@ impl OmniOrtRuntime {
         W: Fn(&ort::session::Session) -> Result<(), ort::Error>,
     {
         if !cfg!(target_os = "windows")
-            || !Self::directml_probe_ok()
             || directml_disabled()
             || resolve_profile_ep_policy(
                 TargetPlatform::current(),
@@ -2242,6 +2249,10 @@ impl OmniOrtRuntime {
         }
 
         Self::ensure_bound_for_session().map_err(|e| format!("{e}"))?;
+
+        if !Self::directml_probe_ok() {
+            return Ok(None);
+        }
 
         let session = {
             let bytes = load_bytes()?;
@@ -3238,15 +3249,62 @@ mod tests {
             }
         }
 
-        // 2) 单调性：只降不升，requested == CpuOnly 绝不被升级
-        for profile in HARDWARE_ALLOWLIST_PROFILES {
+        // 2) 单调性：只降不升，全平台任意画像 requested == CpuOnly 绝不被升级
+        for platform in [
+            TargetPlatform::Windows,
+            TargetPlatform::MacOs,
+            TargetPlatform::Linux,
+            TargetPlatform::Other,
+        ] {
+            for profile in all_profiles {
+                assert_eq!(
+                    resolve_profile_ep_policy(platform, profile, EpPolicy::CpuOnly),
+                    EpPolicy::CpuOnly,
+                    "requested=CpuOnly 时不得在 {platform:?} 升级画像 {}",
+                    profile.canonical_name
+                );
+            }
+        }
+
+        // 2.5) 合成画像反证：即使画像声明包含非 Windows 平台，DEC-01 硬门禁仍强制非 Windows 收口 CpuOnly；
+        // 且 Windows 下 default_policy=HardwareAllowlist 但 hw_allowed_platforms 不含 Windows 时亦须收口 CpuOnly
+        const SYNTHETIC_ALL_PLATFORMS: ModelProfile = ModelProfile {
+            id: ModelId::GemmaVisionEncoder,
+            canonical_name: "synthetic.all_platforms",
+            default_policy: EpPolicy::HardwareAllowlist,
+            hw_allowed_platforms: &[
+                TargetPlatform::Windows,
+                TargetPlatform::MacOs,
+                TargetPlatform::Linux,
+                TargetPlatform::Other,
+            ],
+        };
+        for platform in [TargetPlatform::MacOs, TargetPlatform::Linux, TargetPlatform::Other] {
             assert_eq!(
-                resolve_profile_ep_policy(TargetPlatform::Windows, profile, EpPolicy::CpuOnly),
+                resolve_profile_ep_policy(
+                    platform,
+                    &SYNTHETIC_ALL_PLATFORMS,
+                    EpPolicy::HardwareAllowlist
+                ),
                 EpPolicy::CpuOnly,
-                "requested=CpuOnly 时不得升级画像 {}",
-                profile.canonical_name
+                "DEC-01 硬门禁：即使合成画像声明允许 {platform:?}，非 Windows 仍须强制 CpuOnly"
             );
         }
+        const SYNTHETIC_NO_WIN_ALLOWLIST: ModelProfile = ModelProfile {
+            id: ModelId::GenericCpuOnly,
+            canonical_name: "synthetic.no_win",
+            default_policy: EpPolicy::HardwareAllowlist,
+            hw_allowed_platforms: &[TargetPlatform::MacOs],
+        };
+        assert_eq!(
+            resolve_profile_ep_policy(
+                TargetPlatform::Windows,
+                &SYNTHETIC_NO_WIN_ALLOWLIST,
+                EpPolicy::HardwareAllowlist
+            ),
+            EpPolicy::CpuOnly,
+            "Windows 下 hw_allowed_platforms 不含 Windows 时必须收口为 CpuOnly"
+        );
 
         // 3) Windows 硬件白名单声明式画像零回归
         for profile in HARDWARE_ALLOWLIST_PROFILES {
