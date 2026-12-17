@@ -4850,6 +4850,7 @@ dependencies = [
  "asefile",
  "dicom-object",
  "exr",
+ "flate2",
  "image 0.25.10",
  "image_dds",
  "ktx2",
@@ -4864,6 +4865,7 @@ dependencies = [
  "webp",
  "which",
  "zip 2.4.2",
+ "zstd",
 ]
 
 [[package]]
