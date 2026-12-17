@@ -779,9 +779,14 @@ impl ZipBudgetTracker {
             if compressed_size == 0 {
                 return Err(LayerErrorCode::ARCHIVE_LIMIT_EXCEEDED);
             }
-            let ratio = uncompressed_size / compressed_size;
-            if ratio > self.limits.zip_max_compression_ratio {
-                return Err(LayerErrorCode::ARCHIVE_LIMIT_EXCEEDED);
+            // 小于 1 MiB 的高冗余单色位图（如 CorelDRAW 内嵌 BMP 缩略图）压缩比常 > 100x，
+            // 仅对超过 1 MiB 的解压体积启用压缩比防炸弹门控，避免误杀合法小缩略图。
+            const ZIP_RATIO_CHECK_MIN_BYTES: u64 = 1024 * 1024;
+            if uncompressed_size > ZIP_RATIO_CHECK_MIN_BYTES {
+                let ratio = uncompressed_size / compressed_size;
+                if ratio > self.limits.zip_max_compression_ratio {
+                    return Err(LayerErrorCode::ARCHIVE_LIMIT_EXCEEDED);
+                }
             }
         }
         Ok(())
@@ -821,7 +826,11 @@ impl ZipBudgetTracker {
             if entry_total > self.limits.zip_max_entry_bytes {
                 return Err(LayerErrorCode::ARCHIVE_LIMIT_EXCEEDED);
             }
-            if compressed_size > 0 && entry_total / compressed_size > self.limits.zip_max_compression_ratio {
+            const ZIP_RATIO_CHECK_MIN_BYTES: u64 = 1024 * 1024;
+            if compressed_size > 0
+                && entry_total > ZIP_RATIO_CHECK_MIN_BYTES
+                && entry_total / compressed_size > self.limits.zip_max_compression_ratio
+            {
                 return Err(LayerErrorCode::ARCHIVE_LIMIT_EXCEEDED);
             }
             self.consume_bytes(n_u64)?;
