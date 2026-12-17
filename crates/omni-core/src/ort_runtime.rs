@@ -181,6 +181,19 @@ pub fn disable_hw_ep(origin: SessionEpOrigin, reason: &str) {
     }
 }
 
+/// 置位当前编译目标平台的硬件加速全局降级闸（ADR-0091 平台无关运行期回退入口）
+///
+/// Windows -> `DirectMl`、macOS -> `CoreMl`、Linux -> `Cuda`、其他平台 -> `Cpu`（严格 no-op）。
+pub fn disable_current_platform_hw_ep(reason: &str) {
+    let origin = match TargetPlatform::current() {
+        TargetPlatform::Windows => SessionEpOrigin::DirectMl,
+        TargetPlatform::MacOs => SessionEpOrigin::CoreMl,
+        TargetPlatform::Linux => SessionEpOrigin::Cuda,
+        TargetPlatform::Other => SessionEpOrigin::Cpu,
+    };
+    disable_hw_ep(origin, reason);
+}
+
 /// 测试辅助：复位全局降级闸
 ///
 /// 仅供测试隔离使用。此处**刻意不加 `#[cfg(test)]` 守卫**：`cfg(test)` 只在编译 omni-core
@@ -3450,6 +3463,48 @@ mod tests {
         );
         assert!(res.is_err());
         assert!(!tripped.get(), "双双失败严禁置位硬件降级闸");
+    }
+
+    /// 平台无关运行期回退入口：仅置位当前编译目标平台的硬件降级闸，不污染其他平台闸（RAII 复位防 panic 泄漏）
+    #[test]
+    fn test_disable_current_platform_hw_ep_trips_only_current_platform_gate() {
+        struct GateResetGuard;
+        impl Drop for GateResetGuard {
+            fn drop(&mut self) {
+                reset_directml_gate_for_test();
+                reset_non_windows_ep_gates_for_test();
+            }
+        }
+
+        let _lock = GATE_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _reset_guard = GateResetGuard;
+        reset_directml_gate_for_test();
+        reset_non_windows_ep_gates_for_test();
+
+        disable_current_platform_hw_ep("单元测试：验证按当前平台置位硬件降级闸");
+
+        match TargetPlatform::current() {
+            TargetPlatform::Windows => {
+                assert!(directml_disabled(), "Windows 应置位 DIRECTML_DISABLED");
+                assert!(!coreml_disabled(), "Windows 不得污染 COREML_DISABLED");
+                assert!(!cuda_disabled(), "Windows 不得污染 CUDA_DISABLED");
+            }
+            TargetPlatform::MacOs => {
+                assert!(coreml_disabled(), "macOS 应置位 COREML_DISABLED");
+                assert!(!directml_disabled(), "macOS 不得污染 DIRECTML_DISABLED");
+                assert!(!cuda_disabled(), "macOS 不得污染 CUDA_DISABLED");
+            }
+            TargetPlatform::Linux => {
+                assert!(cuda_disabled(), "Linux 应置位 CUDA_DISABLED");
+                assert!(!directml_disabled(), "Linux 不得污染 DIRECTML_DISABLED");
+                assert!(!coreml_disabled(), "Linux 不得污染 COREML_DISABLED");
+            }
+            TargetPlatform::Other => {
+                assert!(!directml_disabled());
+                assert!(!coreml_disabled());
+                assert!(!cuda_disabled());
+            }
+        }
     }
 
     /// 生产包装 finalize_warmup_with_fallback 真实置位 COREML_DISABLED，且与 DML/CUDA 严格隔离
