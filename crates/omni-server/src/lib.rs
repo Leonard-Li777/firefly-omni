@@ -7538,7 +7538,7 @@ async fn text_tag_handler(
     let is_visual_media = matches!(
         effective_file_type,
         Some("image") | Some("video") | Some("manga")
-    ) || matches!(media_kind.as_deref(), Some("image") | Some("video"));
+    );
     let resolved_source_kind = match req.source_kind.as_deref() {
         Some(s) if !s.trim().is_empty() => s.to_string(),
         _ => {
