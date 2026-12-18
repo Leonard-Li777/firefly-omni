@@ -2098,7 +2098,7 @@ mod file_type_gating_hardening_tests {
     #[test]
     fn test_is_physical_file_type_or_extension_code_primitives_and_boundaries() {
         // 物理根/大类/细分/扩展名维度全部返回 true
-        for &c in &[
+        for &concept in &[
             Concept::文件类型,
             Concept::图片,
             Concept::视频,
@@ -2125,9 +2125,9 @@ mod file_type_gating_hardening_tests {
             Concept::应用数据扩展名,
         ] {
             assert!(
-                is_physical_file_type_or_extension_code(c.code()),
+                is_physical_file_type_or_extension_code(concept.code()),
                 "物理类型/维度受控码应返回 true: {}",
-                c.code()
+                concept.code()
             );
         }
 
@@ -2261,10 +2261,16 @@ mod file_type_gating_hardening_tests {
             &["image".to_string(), "video".to_string()],
             "unknown"
         ));
-        if let Some(theme) = policies.get("builtin.theme") {
+        if let Some(content_tags) = policies.get(Concept::内容标签.code()) {
             assert!(
-                is_file_type_applicable(&theme.applicable_file_types, "unknown"),
-                "unknown 应对通用 ['*'] 内容维度放行"
+                is_file_type_applicable(&content_tags.applicable_file_types, "unknown"),
+                "unknown 应对通用 ['*'] 内容维度 builtin.content_tags 放行"
+            );
+        }
+        if let Some(purpose) = policies.get(Concept::文件用途.code()) {
+            assert!(
+                is_file_type_applicable(&purpose.applicable_file_types, "unknown"),
+                "unknown 应对通用 ['*'] 内容维度 builtin.file_purpose 放行"
             );
         }
         if let Some(doc_ext) = policies.get(Concept::文档扩展名.code()) {
