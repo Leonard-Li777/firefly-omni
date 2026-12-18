@@ -521,8 +521,10 @@ fn test_inverted_trie_healing_pseudo_content_tags() {
 
 #[test]
 fn test_code_paths_preserved_across_healing_merge_hoist_and_reject() {
-    let pack_conn = Connection::open_in_memory().unwrap();
-    let master_conn = setup_model_b_master_conn();
+    let (pack_conn, master_conn) = crate::routes::taxonomy::tests::setup_test_master_and_pack_conns();
+    pack_conn
+        .execute_batch("INSERT INTO file_tags (code, pos) VALUES ('omw.00053394.r', 'u');")
+        .unwrap();
     master_conn
         .execute_batch(
             "INSERT INTO workspace_files (file_fingerprint, path, workspace_id, status) VALUES
@@ -588,11 +590,23 @@ fn test_code_paths_preserved_across_healing_merge_hoist_and_reject() {
         red.code_paths,
         vec!["/builtin.file_type/omw.03234306.n/builtin.main_color/omw.04962784.n"]
     );
+    // 验证 camelCase JSON 序列化：变异节点携带 codePaths，未变异节点省略 codePaths（零膨胀）
+    let red_json = serde_json::to_value(red).expect("serialize red");
+    assert_eq!(
+        red_json.get("codePaths"),
+        Some(&serde_json::json!(["/builtin.file_type/omw.03234306.n/builtin.main_color/omw.04962784.n"]))
+    );
 
     // 未变异的蓝色：逻辑 code_path 与物理路径一致，code_paths 为空（零膨胀）
     let blue = find_by_code(&resp.root_nodes, "omw.00370869.s").expect("missing 蓝色");
     assert_eq!(blue.file_count, 1);
     assert!(blue.code_paths.is_empty(), "未变异节点不应冗余输出 code_paths: {:?}", blue.code_paths);
+    let blue_json = serde_json::to_value(blue).expect("serialize blue");
+    assert!(
+        blue_json.get("codePaths").is_none(),
+        "未变异节点 JSON 不应序列化空 codePaths: {:?}",
+        blue_json
+    );
 
     // 2. 地理位置提权：父节点 code_paths 应压缩为单个安全物理前缀，而非 2 条叶子路径
     let geo = find_by_code(&resp.root_nodes, "builtin.geographical_location").expect("missing 地理位置");
