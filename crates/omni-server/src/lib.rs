@@ -7365,14 +7365,14 @@ fn canonicalize_known_file_type(raw: &str) -> &'static str {
         "image" => "image",
         "video" => "video",
         "audio" => "audio",
-        "document" => "document",
+        "document" | "office" => "document",
         "text" => "text",
         "code" => "code",
         "archive" => "archive",
         "ebook" => "ebook",
         "manga" => "manga",
         "application" => "application",
-        "executable" => "executable",
+        "executable" | "program" | "binary" => "executable",
         "font" => "font",
         "database" => "database",
         "diskimage" => "diskimage",
@@ -7535,7 +7535,10 @@ async fn text_tag_handler(
     let anchor_context_text = req.anchor_context_text;
 
     let is_expanded = is_expanded_capacity_source(req.source_kind.as_deref(), &text);
-    let is_visual_media = matches!(media_kind.as_deref(), Some("image") | Some("video"));
+    let is_visual_media = matches!(
+        effective_file_type,
+        Some("image") | Some("video") | Some("manga")
+    ) || matches!(media_kind.as_deref(), Some("image") | Some("video"));
     let resolved_source_kind = match req.source_kind.as_deref() {
         Some(s) if !s.trim().is_empty() => s.to_string(),
         _ => {

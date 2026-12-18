@@ -379,10 +379,12 @@ impl ExtensionTopologyResolver {
             "tif" => Some(Concept::图片扩展名),
             "tiff" => Some(Concept::图片扩展名),
             "toml" => Some(Concept::源代码扩展名),
+            "torrent" => Some(Concept::应用数据扩展名),
             "ts" => match domain_hint {
                 Some(MediaDomain::Video) => Some(Concept::视频扩展名),
                 _ => Some(Concept::源代码扩展名),
             },
+            "tsx" => Some(Concept::源代码扩展名),
             "ttf" => Some(Concept::字体扩展名),
             "twig" => Some(Concept::源代码扩展名),
             "txt" => Some(Concept::文本扩展名),

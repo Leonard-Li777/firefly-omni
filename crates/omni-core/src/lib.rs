@@ -2172,53 +2172,47 @@ mod file_type_gating_hardening_tests {
     #[test]
     fn test_ci_cross_end_consistency_with_file_extension_policies_json() {
         // 定位 monorepo 中只读 SSOT 文件 apps/desktop/pro/packages/shared/resources/file-extension-policies.json
-        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let policy_path = manifest_dir.join(
-            "../../../desktop/pro/packages/shared/resources/file-extension-policies.json",
-        );
-        assert!(
-            policy_path.exists(),
-            "必须能读取 file-extension-policies.json: {}",
-            policy_path.display()
-        );
-        let raw = std::fs::read_to_string(&policy_path)
-            .expect("读取 file-extension-policies.json 失败");
-        let parsed: serde_json::Value =
-            serde_json::from_str(&raw).expect("解析 file-extension-policies.json 失败");
-
-        let cat_map = parsed
-            .get("categories")
-            .and_then(|c| c.get("category_ext_map"))
-            .and_then(|m| m.as_object())
-            .expect("categories.category_ext_map 必须为对象");
+        // 2. 零自过滤全量校验 controlled-concepts.json 中所有 parentName 以 "扩展名" 结尾的受控扩展名概念
+        let controlled_concepts_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../desktop/pro/packages/shared/resources/controlled-concepts.json");
+        let cc_raw = std::fs::read_to_string(&controlled_concepts_path)
+            .expect("必须能读取 controlled-concepts.json");
+        let cc_json: serde_json::Value =
+            serde_json::from_str(&cc_raw).expect("controlled-concepts.json 必须为合法 JSON");
+        let cc_map = cc_json
+            .as_object()
+            .expect("controlled-concepts.json 顶层必须为对象");
 
         let mut checked_controlled = 0usize;
-        for (_cat, exts_val) in cat_map {
-            let exts = exts_val.as_array().expect("扩展名列表必须为数组");
-            for ext_val in exts {
-                let raw_ext = ext_val.as_str().expect("扩展名必须为字符串");
-                let clean = raw_ext.trim().trim_start_matches('.').to_ascii_lowercase();
-                if clean.is_empty() {
-                    continue;
-                }
-                // 仅对已在 ExtensionTopologyResolver 注册的受控扩展名做跨端对拍
-                if ExtensionTopologyResolver::resolve_ext_dim(&clean, None).is_some() {
-                    let code = format!("builtin.{clean}");
-                    assert!(
-                        is_physical_file_type_or_extension_code(&code),
-                        "受控扩展名 {raw_ext} ({code}) 必须被 is_physical_file_type_or_extension_code 识别为 true"
-                    );
-                    checked_controlled += 1;
-                }
+        let mut missing_codes = Vec::new();
+        for (name, detail) in cc_map {
+            let parent_name = detail.get("parentName").and_then(|v| v.as_str()).unwrap_or("");
+            if !parent_name.ends_with("扩展名") {
+                continue;
+            }
+            let code = detail
+                .get("code")
+                .and_then(|v| v.as_str())
+                .expect("扩展名概念必须含 code 字段");
+            checked_controlled += 1;
+            if !is_physical_file_type_or_extension_code(code) {
+                missing_codes.push(format!("{name} ({code}, parent={parent_name})"));
             }
         }
         assert!(
-            checked_controlled >= 200,
-            "受控扩展名对拍覆盖数过低: {checked_controlled}"
+            missing_codes.is_empty(),
+            "controlled-concepts.json 中存在未被 is_physical_file_type_or_extension_code 识别的物理扩展名概念: {:?}",
+            missing_codes
         );
-        // 显式锁定多义 .ts 与事故样本 .doc
+        assert!(
+            checked_controlled >= 330,
+            "受控扩展名全量对拍覆盖数过低: {checked_controlled}"
+        );
+        // 显式锁定多义 .ts、事故样本 .doc 以及此前遗漏的 .torrent / .tsx
         assert!(is_physical_file_type_or_extension_code("builtin.ts"));
         assert!(is_physical_file_type_or_extension_code("builtin.doc"));
+        assert!(is_physical_file_type_or_extension_code("builtin.torrent"));
+        assert!(is_physical_file_type_or_extension_code("builtin.tsx"));
     }
 
     #[test]
