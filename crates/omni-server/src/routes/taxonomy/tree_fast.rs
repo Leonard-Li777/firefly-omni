@@ -431,31 +431,44 @@ pub fn query_taxonomy_tree_fast_with_cache(
     let mut agg_entries: Vec<_> = path_agg.iter().collect();
     agg_entries.sort_by_key(|(path_id, _)| **path_id);
     let mut raw_paths_table: Vec<String> = Vec::with_capacity(agg_entries.len());
-    let mut active_prefix_index: HashMap<String, roaring::RoaringBitmap> = HashMap::new();
+    let mut active_prefix_index: HashMap<String, roaring::RoaringBitmap> =
+        HashMap::with_capacity(agg_entries.len() * 2);
     for (path_id, (raw_code_path, bitmap)) in agg_entries {
-        let norm_raw_code_path = normalize_code_path(raw_code_path);
+        let norm_raw_code_path = if raw_code_path.starts_with('/')
+            && !raw_code_path.ends_with('/')
+            && !raw_code_path.contains("//")
+            && !raw_code_path.contains(' ')
+        {
+            raw_code_path.clone()
+        } else {
+            normalize_code_path(raw_code_path)
+        };
+        let fps = if include_files { path_fps.get(path_id) } else { None };
+        // code_path 末段即 leaf_code（模型 B tag_paths.leaf_code 锚点），取自归一化路径防止尾斜杠误判为空，
+        // 且必须在登记 raw_paths_table / active_prefix_index 之前执行空段守卫，杜绝孤儿 raw_id 污染前缀位图。
+        let tag_code = norm_raw_code_path.rsplit('/').next().unwrap_or("").to_string();
+        if tag_code.trim().is_empty() {
+            continue;
+        }
         let raw_id_opt = if !norm_raw_code_path.is_empty() {
             let raw_id = raw_paths_table.len() as u32;
             let mut prefix = String::with_capacity(norm_raw_code_path.len());
             for seg in norm_raw_code_path.split('/').filter(|s| !s.is_empty()) {
                 prefix.push('/');
                 prefix.push_str(seg);
-                active_prefix_index
-                    .entry(prefix.clone())
-                    .or_default()
-                    .insert(raw_id);
+                if let Some(bm) = active_prefix_index.get_mut(&prefix) {
+                    bm.insert(raw_id);
+                } else {
+                    let mut bm = roaring::RoaringBitmap::new();
+                    bm.insert(raw_id);
+                    active_prefix_index.insert(prefix.clone(), bm);
+                }
             }
             raw_paths_table.push(norm_raw_code_path);
             Some(raw_id)
         } else {
             None
         };
-        let fps = if include_files { path_fps.get(path_id) } else { None };
-        // code_path 末段即 leaf_code（模型 B tag_paths.leaf_code 锚点），无需逐行读 ftr.tag_code
-        let tag_code = raw_code_path.rsplit('/').next().unwrap_or("").to_string();
-        if tag_code.trim().is_empty() {
-            continue;
-        }
 
         // 悲观数据兜底 (M-3)：若 code_path 为空，回退虚拟挂载至 /{code_content_tags}/{tag_code}
         let eff_code_path = if raw_code_path.trim().is_empty() {
