@@ -2019,10 +2019,6 @@ pub fn is_file_type_applicable(applicable_file_types: &[String], file_type: &str
         if a == "document" && ft == "text" {
             return true;
         }
-        // 可执行程序(executable)与应用安装包(application)等价互通
-        if (a == "application" && ft == "executable") || (a == "executable" && ft == "application") {
-            return true;
-        }
     }
     false
 }
@@ -2061,6 +2057,15 @@ pub fn arbitrate_tags_by_dimension_policies_for_file_type(
                     if tag.code == dim_code {
                         tracing::debug!(
                             "[维度裁决:文件类型门禁淘汰维度节点] tag={} code={} dim={} file_type={}",
+                            tag.name, tag.code, dim_code, ft
+                        );
+                        tag_dims.push(None);
+                        continue;
+                    }
+                    // 物理文件类型与物理扩展名受控码被文件类型门禁否决时直接丢弃，严禁降级至 builtin.content_tags 引发桌面端回弹
+                    if crate::is_physical_file_type_or_extension_code(&tag.code) {
+                        tracing::debug!(
+                            "[维度裁决:文件类型门禁丢弃物理码] tag={} code={} blocked_dim={} file_type={}",
                             tag.name, tag.code, dim_code, ft
                         );
                         tag_dims.push(None);
