@@ -2098,48 +2098,110 @@ async fn get_config(
 
 async fn update_config(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(payload): Json<serde_json::Value>,
 ) -> Json<OmniConfig> {
+    let caller = headers
+        .get("x-omni-caller")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("unknown");
+    let user_agent = headers
+        .get(axum::http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("unknown");
+    let has_profile_key = payload.get("embedding_profile").is_some();
+    let has_mrl_key = payload.get("mrl_dimension").is_some();
+    let has_nsfw_key = payload.get("enable_nsfw_perception").is_some();
     {
         let mut cfg = state.config.lock().unwrap();
-        if let Ok(new_cfg) = serde_json::from_value::<OmniConfig>(payload.clone()) {
-            let prev_profile = cfg.embedding_profile.clone();
-            let prev_mrl = cfg.mrl_dimension;
+        match serde_json::from_value::<OmniConfig>(payload.clone()) {
+            Ok(new_cfg) => {
+                let prev_profile = cfg.embedding_profile.clone();
+                let prev_mrl = cfg.mrl_dimension;
+                let prev_nsfw = cfg.enable_nsfw_perception;
+                let prev_face = cfg.enable_face_perception;
+                let prev_lang = cfg.language.clone();
 
-            *cfg = new_cfg;
+                *cfg = new_cfg;
 
-            // 若传入 payload 未显式指定 embedding_profile，保留当前激活档位，杜绝被 serde default 降级覆盖
-            if payload.get("embedding_profile").is_none() {
-                cfg.embedding_profile = prev_profile.clone();
-            }
-            let profile_changed = cfg.embedding_profile != prev_profile;
-            // 若传入 payload 未显式指定 mrl_dimension，保留当前 MRL 维度
-            if payload.get("mrl_dimension").is_none() {
-                cfg.mrl_dimension = prev_mrl;
-            }
-
-            if omni_pro::is_pro_enabled() {
-                omni_pro::OmniVisionEngine::set_gemma_mrl_dimension(cfg.mrl_dimension);
-                if !cfg.enable_nsfw_perception {
-                    omni_pro::OmniVisionEngine::unload_nsfw_model();
+                // 若传入 payload 未显式指定 embedding_profile，保留当前激活档位，杜绝被 serde default 降级覆盖
+                if !has_profile_key {
+                    cfg.embedding_profile = prev_profile.clone();
                 }
-            }
-            save_config_to_disk(&*cfg);
-            let cloned = cfg.clone();
-            drop(cfg);
-            if profile_changed && omni_pro::is_pro_enabled() {
-                let switched_to_gemma = cloned.embedding_profile == "gemma_unified";
-                tokio::task::spawn_blocking(move || {
-                    let _ = reload_global_text_vector_table();
-                    if switched_to_gemma {
-                        if let Err(err) = omni_pro::OmniVisionEngine::warmup_gemma_text() {
-                            tracing::debug!("[OmniServer] 切换至 gemma_unified 后文本塔后台预热跳过: {err}");
-                        }
+                let profile_changed = cfg.embedding_profile != prev_profile;
+                // 若传入 payload 未显式指定 mrl_dimension，保留当前 MRL 维度
+                if !has_mrl_key {
+                    cfg.mrl_dimension = prev_mrl;
+                }
+                let mrl_changed = cfg.mrl_dimension != prev_mrl;
+                let nsfw_changed = cfg.enable_nsfw_perception != prev_nsfw;
+
+                if profile_changed || mrl_changed || nsfw_changed {
+                    tracing::warn!(
+                        "[OmniServer][ConfigAudit] POST /api/config 关键配置发生变更: profile={}->{} (explicit={}), mrl={}->{} (explicit={}), nsfw={}->{} (explicit={}), face={}->{}, lang={}->{}, caller={}, ua={}",
+                        prev_profile,
+                        cfg.embedding_profile,
+                        has_profile_key,
+                        prev_mrl,
+                        cfg.mrl_dimension,
+                        has_mrl_key,
+                        prev_nsfw,
+                        cfg.enable_nsfw_perception,
+                        has_nsfw_key,
+                        prev_face,
+                        cfg.enable_face_perception,
+                        prev_lang.as_deref().unwrap_or("none"),
+                        cfg.language.as_deref().unwrap_or("none"),
+                        caller,
+                        user_agent,
+                    );
+                } else {
+                    tracing::info!(
+                        "[OmniServer][ConfigAudit] POST /api/config 配置同步: profile={} (explicit={}), mrl={} (explicit={}), nsfw={} (explicit={}), face={}, lang={}, caller={}, ua={}",
+                        cfg.embedding_profile,
+                        has_profile_key,
+                        cfg.mrl_dimension,
+                        has_mrl_key,
+                        cfg.enable_nsfw_perception,
+                        has_nsfw_key,
+                        cfg.enable_face_perception,
+                        cfg.language.as_deref().unwrap_or("none"),
+                        caller,
+                        user_agent,
+                    );
+                }
+
+                if omni_pro::is_pro_enabled() {
+                    omni_pro::OmniVisionEngine::set_gemma_mrl_dimension(cfg.mrl_dimension);
+                    if !cfg.enable_nsfw_perception {
+                        omni_pro::OmniVisionEngine::unload_nsfw_model();
                     }
-                });
+                }
+                save_config_to_disk(&*cfg);
+                let cloned = cfg.clone();
+                drop(cfg);
+                if profile_changed && omni_pro::is_pro_enabled() {
+                    let switched_to_gemma = cloned.embedding_profile == "gemma_unified";
+                    tokio::task::spawn_blocking(move || {
+                        let _ = reload_global_text_vector_table();
+                        if switched_to_gemma {
+                            if let Err(err) = omni_pro::OmniVisionEngine::warmup_gemma_text() {
+                                tracing::debug!("[OmniServer] 切换至 gemma_unified 后文本塔后台预热跳过: {err}");
+                            }
+                        }
+                    });
+                }
+                state.publish_status_event("ok");
+                return Json(cloned);
             }
-            state.publish_status_event("ok");
-            return Json(cloned);
+            Err(err) => {
+                tracing::warn!(
+                    "[OmniServer][ConfigAudit] POST /api/config 反序列化失败（已忽略，保持原配置）: err={}, caller={}, ua={}",
+                    err,
+                    caller,
+                    user_agent,
+                );
+            }
         }
     }
     let cfg = state.config.lock().unwrap();
