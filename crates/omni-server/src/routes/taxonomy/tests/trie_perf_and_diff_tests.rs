@@ -80,6 +80,7 @@ mod cases {
             files: files.iter().map(|s| s.to_string()).collect(),
             children,
             code_path: None,
+            code_paths: Vec::new(),
             name_path: None,
         }
     }
