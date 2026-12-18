@@ -38,6 +38,11 @@ pub struct TaxonomyNode {
     pub children: Vec<TaxonomyNode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_path: Option<String>,
+    /// 当节点经过 Trie 路径自愈（同义词归一、去重、提权、补根）、父子/兄弟合并或子树拒绝裁剪，
+    /// 导致逻辑展示路径 `code_path` 与物理 `tag_paths.code_path` 前缀集合不等价时，
+    /// 显式携带等价的物理前缀集合；空表示与 `code_path` 前缀完全等价（零额外载荷）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub code_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name_path: Option<String>,
 }

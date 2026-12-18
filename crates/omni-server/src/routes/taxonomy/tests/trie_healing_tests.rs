@@ -518,4 +518,153 @@ fn test_inverted_trie_healing_pseudo_content_tags() {
     });
     assert!(has_healed_subdim, "摄影照片细分或文字密度必须成功自愈至文件类型根节点下");
 }
+
+#[test]
+fn test_code_paths_preserved_across_healing_merge_hoist_and_reject() {
+    let pack_conn = Connection::open_in_memory().unwrap();
+    let master_conn = setup_model_b_master_conn();
+    master_conn
+        .execute_batch(
+            "INSERT INTO workspace_files (file_fingerprint, path, workspace_id, status) VALUES
+            ('fp_r1', 'D:\\\\files\\\\r1.png', 1, 1),
+            ('fp_r2', 'D:\\\\files\\\\r2.png', 1, 1),
+            ('fp_b1', 'D:\\\\files\\\\b1.png', 1, 1),
+            ('fp_g1', 'D:\\\\files\\\\g1.jpg', 1, 1),
+            ('fp_g2', 'D:\\\\files\\\\g2.jpg', 1, 1),
+            ('fp_s1', 'D:\\\\files\\\\s1.exe', 1, 1),
+            ('fp_s2', 'D:\\\\files\\\\s2.exe', 1, 1),
+            ('fp_sec1', 'D:\\\\files\\\\sec1.pdf', 1, 1),
+            ('fp_sec_rej', 'D:\\\\files\\\\sec_rej.pdf', 1, 1);",
+        )
+        .unwrap();
+
+    // 1. 副码归一：omw.04962784.n (红色副码) -> omw.00395626.s (红色正统码)，同时含未变异的蓝色 (omw.00370869.s)
+    // 2. 地理位置提权：/builtin.file_type/omw.03234306.n/builtin.geographical_location/... -> /builtin.file_type/builtin.geographical_location/...
+    // 3. BypassAndHoist + 同名兄弟合并：/builtin.content_tags/omw.06355894.n/omw.06566077.n 与 /builtin.content_tags/omw.06566077.n
+    // 4. RejectSubtree：安全等级下包含副词 .r 子树（应被裁剪，且父节点 code_paths 不得回扫被裁剪子树）
+    insert_ftr_rows_b(
+        &master_conn,
+        &[
+            ("fp_r1", "omw.04962784.n", "/builtin.file_type/omw.03234306.n/builtin.main_color/omw.04962784.n", "/文件类型/图片/主色调/红色"),
+            ("fp_r2", "omw.04962784.n", "/builtin.file_type/omw.03234306.n/builtin.main_color/omw.04962784.n", "/文件类型/图片/主色调/红色"),
+            ("fp_b1", "omw.00370869.s", "/builtin.file_type/omw.03234306.n/builtin.main_color/omw.00370869.s", "/文件类型/图片/主色调/蓝色"),
+            ("fp_g1", "_ext.city_a", "/builtin.file_type/omw.03234306.n/builtin.geographical_location/_ext.city_a", "/文件类型/图片/地理位置/北京"),
+            ("fp_g2", "_ext.city_b", "/builtin.file_type/omw.03234306.n/builtin.geographical_location/_ext.city_b", "/文件类型/图片/地理位置/上海"),
+            ("fp_s1", "omw.06566077.n", "/builtin.content_tags/omw.06355894.n/omw.06566077.n", "/内容标签/代码/软件"),
+            ("fp_s2", "omw.06566077.n", "/builtin.content_tags/omw.06566077.n", "/内容标签/软件"),
+            ("fp_sec1", "omw.00416301.s", "/builtin.file_purpose/omw.06470073.n/builtin.security_level/omw.00416301.s", "/文件用途/工作文档/安全等级/机密"),
+            ("fp_sec_rej", "omw.00053394.r", "/builtin.file_purpose/omw.06470073.n/builtin.security_level/omw.00053394.r", "/文件用途/工作文档/安全等级/一般"),
+        ],
+    );
+
+    let resp = query_taxonomy_tree_fast(
+        &pack_conn,
+        "zh-CN",
+        None,
+        &master_conn,
+        false,
+        Some(1),
+        None,
+        true,
+    )
+    .expect("query_taxonomy_tree_fast failed");
+
+    fn find_by_code<'a>(nodes: &'a [TaxonomyNode], code: &str) -> Option<&'a TaxonomyNode> {
+        for n in nodes {
+            if n.code == code {
+                return Some(n);
+            }
+            if let Some(found) = find_by_code(&n.children, code) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    // 1. 副码归一的红色：逻辑 code_path 是正统码 omw.00395626.s，物理 code_paths 保留 omw.04962784.n
+    let red = find_by_code(&resp.root_nodes, "omw.00395626.s").expect("missing 红色");
+    assert_eq!(red.file_count, 2);
+    assert_eq!(
+        red.code_paths,
+        vec!["/builtin.file_type/omw.03234306.n/builtin.main_color/omw.04962784.n"]
+    );
+
+    // 未变异的蓝色：逻辑 code_path 与物理路径一致，code_paths 为空（零膨胀）
+    let blue = find_by_code(&resp.root_nodes, "omw.00370869.s").expect("missing 蓝色");
+    assert_eq!(blue.file_count, 1);
+    assert!(blue.code_paths.is_empty(), "未变异节点不应冗余输出 code_paths: {:?}", blue.code_paths);
+
+    // 2. 地理位置提权：父节点 code_paths 应压缩为单个安全物理前缀，而非 2 条叶子路径
+    let geo = find_by_code(&resp.root_nodes, "builtin.geographical_location").expect("missing 地理位置");
+    assert_eq!(geo.file_count, 2);
+    assert_eq!(
+        geo.code_paths,
+        vec!["/builtin.file_type/omw.03234306.n/builtin.geographical_location"]
+    );
+
+    // 3. BypassAndHoist + 同名兄弟合并：软件同时保留两条物理路径（禁止压缩到深度 1 根维度 /builtin.content_tags）
+    let sw = find_by_code(&resp.root_nodes, "omw.06566077.n").expect("missing 软件");
+    assert_eq!(sw.file_count, 2);
+    assert!(
+        !sw.code_paths.iter().any(|p| p == "/builtin.content_tags"),
+        "非根节点 code_paths 不得向上过度压缩至深度 1 根维度: {:?}",
+        sw.code_paths
+    );
+    assert_eq!(sw.code_paths.len(), 2, "软件应合并保留两条物理分支前缀: {:?}", sw.code_paths);
+
+    // 4. RejectSubtree：安全等级仅保留非拒绝子树的物理路径，不包含被拒绝的 .r 节点
+    let sec = find_by_code(&resp.root_nodes, "builtin.security_level").expect("missing 安全等级");
+    assert_eq!(sec.file_count, 1);
+    assert_eq!(
+        sec.code_paths,
+        vec!["/builtin.file_purpose/omw.06470073.n/builtin.security_level/omw.00416301.s"]
+    );
+
+    // 5. 全树不变量校验：模拟 Desktop tag-tree-query-filter.ts 的 tag_paths 前缀查询，
+    //    验证树上任意节点的 (code_paths ?? [code_path]) 命中的去重文件数 === file_count
+    fn verify_all_nodes_match_db(conn: &Connection, nodes: &[TaxonomyNode]) {
+        for n in nodes {
+            let query_paths: Vec<&str> = if !n.code_paths.is_empty() {
+                n.code_paths.iter().map(String::as_str).collect()
+            } else if let Some(ref cp) = n.code_path {
+                vec![cp.as_str()]
+            } else {
+                vec![]
+            };
+            if !query_paths.is_empty() {
+                let mut matched_fps = std::collections::HashSet::<String>::new();
+                for qp in &query_paths {
+                    let like_pat = format!("{}/%", qp);
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT DISTINCT ftr.file_fingerprint
+                             FROM file_tag_relations ftr
+                             JOIN tag_paths tp ON tp.path_id = ftr.path_id
+                             WHERE tp.code_path = ?1 OR tp.code_path LIKE ?2",
+                        )
+                        .unwrap();
+                    let rows = stmt
+                        .query_map(rusqlite::params![qp, like_pat], |r| r.get::<_, String>(0))
+                        .unwrap();
+                    for fp in rows.flatten() {
+                        matched_fps.insert(fp);
+                    }
+                }
+                assert_eq!(
+                    matched_fps.len(),
+                    n.file_count,
+                    "节点 {} ({}) 物理查询命中数 {} 与 file_count {} 不一致 (code_path={:?}, code_paths={:?})",
+                    n.name,
+                    n.code,
+                    matched_fps.len(),
+                    n.file_count,
+                    n.code_path,
+                    n.code_paths
+                );
+            }
+            verify_all_nodes_match_db(conn, &n.children);
+        }
+    }
+    verify_all_nodes_match_db(&master_conn, &resp.root_nodes);
+}
 }

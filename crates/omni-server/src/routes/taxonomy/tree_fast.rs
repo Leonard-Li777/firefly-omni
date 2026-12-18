@@ -6,7 +6,8 @@ use super::pool::{
     PACK_SQL_IN_CHUNK_SIZE,
 };
 use super::tree_assemble::{
-    TrieNode, build_trie_subtree, count_nodes, is_root_dimension_fast, resolve_concept_cached,
+    AssembledNode, TrieNode, build_trie_subtree, count_nodes, finalize_assembled_nodes,
+    is_root_dimension_fast, normalize_code_path, resolve_concept_cached,
 };
 use super::utils::*;
 use std::collections::{HashMap, HashSet};
@@ -425,10 +426,30 @@ pub fn query_taxonomy_tree_fast_with_cache(
 
     // 2. 仅对唯一 path_id 各做一次 code_path.split('/') 建 Trie（模型 B 核心提速）：
     // path_agg 已把几十万关系行压成数千条唯一 path_id，逐行切串开销从 O(关系行数) 降为 O(唯一 path_id 数)。
-    // 按 path_id 升序保证装配顺序确定（与写入顺序一致，避免 HashMap 随机序影响同码辩论归属）。
+    // 按 path_id 升序保证装配顺序确定（与写入顺序一致，避免 HashMap 随机序影响同码辩论归属），
+    // 并同步分配稠密 raw_id -> active_prefix_index 位图，用于最终零分配等价性校验与最小前缀覆盖压缩。
     let mut agg_entries: Vec<_> = path_agg.iter().collect();
     agg_entries.sort_by_key(|(path_id, _)| **path_id);
+    let mut raw_paths_table: Vec<String> = Vec::with_capacity(agg_entries.len());
+    let mut active_prefix_index: HashMap<String, roaring::RoaringBitmap> = HashMap::new();
     for (path_id, (raw_code_path, bitmap)) in agg_entries {
+        let norm_raw_code_path = normalize_code_path(raw_code_path);
+        let raw_id_opt = if !norm_raw_code_path.is_empty() {
+            let raw_id = raw_paths_table.len() as u32;
+            let mut prefix = String::with_capacity(norm_raw_code_path.len());
+            for seg in norm_raw_code_path.split('/').filter(|s| !s.is_empty()) {
+                prefix.push('/');
+                prefix.push_str(seg);
+                active_prefix_index
+                    .entry(prefix.clone())
+                    .or_default()
+                    .insert(raw_id);
+            }
+            raw_paths_table.push(norm_raw_code_path);
+            Some(raw_id)
+        } else {
+            None
+        };
         let fps = if include_files { path_fps.get(path_id) } else { None };
         // code_path 末段即 leaf_code（模型 B tag_paths.leaf_code 锚点），无需逐行读 ftr.tag_code
         let tag_code = raw_code_path.rsplit('/').next().unwrap_or("").to_string();
@@ -674,6 +695,7 @@ pub fn query_taxonomy_tree_fast_with_cache(
                         sort_order,
                         direct_files: HashSet::new(),
                         direct_bitmap: roaring::RoaringBitmap::new(),
+                        direct_raw_ids: roaring::RoaringBitmap::new(),
                         children_paths: Vec::new(),
                         children_set: HashSet::new(),
                         pos: None,
@@ -698,6 +720,9 @@ pub fn query_taxonomy_tree_fast_with_cache(
             if i == seg_len - 1 {
                 if let Some(target_node) = node_map.get_mut(&curr_code_path) {
                     target_node.direct_bitmap |= bitmap;
+                    if let Some(raw_id) = raw_id_opt {
+                        target_node.direct_raw_ids.insert(raw_id);
+                    }
                     if include_files {
                         if let Some(fps) = fps {
                             target_node.direct_files.extend(fps.iter().cloned());
@@ -767,7 +792,7 @@ pub fn query_taxonomy_tree_fast_with_cache(
     // 5. 顶层根节点过滤与排序输出（节点结构转换与子树装配委托 tree_assemble）
     // 一次性快照标签准入规则（Spec v2.4 §2.5 Slice 1E），消除装配阶段每节点 RwLock + Arc::clone
     let admissibility = omni_core::tag_admissibility::try_config().ok();
-    let mut roots = Vec::new();
+    let mut assembled_roots: Vec<AssembledNode> = Vec::new();
     let mut visited = HashSet::new();
 
     let root_paths: Vec<String> = node_map
@@ -785,7 +810,7 @@ pub fn query_taxonomy_tree_fast_with_cache(
         for r_path in &root_paths {
             if let Some(r_node) = node_map.get(r_path) {
                 if r_node.code == target_root || r_node.code_path == target_norm {
-                    if let Some((root_nodes, _, _)) = build_trie_subtree(
+                    if let Some((root_nodes, _, _, _)) = build_trie_subtree(
                         r_path,
                         &node_map,
                         &resolved_names,
@@ -797,9 +822,9 @@ pub fn query_taxonomy_tree_fast_with_cache(
                         &mut concept_cache,
                         &mut visited,
                     ) {
-                        for (root_node, _) in root_nodes {
-                            if !root_node.children.is_empty() || root_node.file_count > 0 {
-                                roots.push(root_node);
+                        for root_node in root_nodes {
+                            if !root_node.children.is_empty() || root_node.node.file_count > 0 {
+                                assembled_roots.push(root_node);
                             }
                         }
                     }
@@ -821,7 +846,7 @@ pub fn query_taxonomy_tree_fast_with_cache(
         });
 
         for r_path in sorted_root_paths {
-            if let Some((root_nodes, _, _)) = build_trie_subtree(
+            if let Some((root_nodes, _, _, _)) = build_trie_subtree(
                 &r_path,
                 &node_map,
                 &resolved_names,
@@ -833,14 +858,21 @@ pub fn query_taxonomy_tree_fast_with_cache(
                 &mut concept_cache,
                 &mut visited,
             ) {
-                for (root_node, _) in root_nodes {
-                    if !root_node.children.is_empty() || root_node.file_count > 0 {
-                        roots.push(root_node);
+                for root_node in root_nodes {
+                    if !root_node.children.is_empty() || root_node.node.file_count > 0 {
+                        assembled_roots.push(root_node);
                     }
                 }
             }
         }
     }
+
+    let mut roots = finalize_assembled_nodes(
+        assembled_roots,
+        &raw_paths_table,
+        &active_prefix_index,
+        true,
+    );
 
         // 顶层根节点排序：sort_order (>0 升序) 为主判据，其次 ROOT_DIMENSION_CONCEPTS 规范概念序，再次 code 字典序。
         // 主判据与回退路径 (L1300 一带) 及 desktop 服务端 (TagTreeQuery) 的 `order > 0` 语义保持一致。

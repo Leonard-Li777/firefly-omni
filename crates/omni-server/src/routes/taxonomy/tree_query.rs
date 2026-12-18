@@ -190,6 +190,7 @@ pub fn query_taxonomy_tree(
                 files: Vec::new(),
                 children: Vec::new(),
                 code_path: None,
+                code_paths: Vec::new(),
                 name_path: None,
             },
         );
@@ -227,6 +228,7 @@ pub fn query_taxonomy_tree(
                     files: Vec::new(),
                     children: Vec::new(),
                     code_path: None,
+                    code_paths: Vec::new(),
                     name_path: None,
                 },
             );
@@ -427,6 +429,7 @@ pub fn query_taxonomy_tree(
                                                                 files: Vec::new(),
                                                                 children: Vec::new(),
                                                                 code_path: None,
+                                                                code_paths: Vec::new(),
                                                                 name_path: None,
                                                             },
                                                         );
@@ -462,6 +465,7 @@ pub fn query_taxonomy_tree(
                                                         files: Vec::new(),
                                                         children: Vec::new(),
                                                         code_path: None,
+                                                        code_paths: Vec::new(),
                                                         name_path: None,
                                                     },
                                                 );
@@ -592,6 +596,7 @@ pub fn query_taxonomy_tree(
             files,
             children,
             code_path: base_node.code_path.clone(),
+            code_paths: base_node.code_paths.clone(),
             name_path: base_node.name_path.clone(),
         };
 
