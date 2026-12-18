@@ -2170,9 +2170,9 @@ mod file_type_gating_hardening_tests {
     }
 
     #[test]
-    fn test_ci_cross_end_consistency_with_file_extension_policies_json() {
-        // 定位 monorepo 中只读 SSOT 文件 apps/desktop/pro/packages/shared/resources/file-extension-policies.json
-        // 2. 零自过滤全量校验 controlled-concepts.json 中所有 parentName 以 "扩展名" 结尾的受控扩展名概念
+    fn test_ci_cross_end_consistency_with_controlled_concepts_json() {
+        // 定位 monorepo 中只读 SSOT 文件 apps/desktop/pro/packages/shared/resources/controlled-concepts.json
+        // 零自过滤全量校验 controlled-concepts.json 中所有 parentName 以 "扩展名" 结尾的受控扩展名概念
         let controlled_concepts_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../../desktop/pro/packages/shared/resources/controlled-concepts.json");
         let cc_raw = std::fs::read_to_string(&controlled_concepts_path)
@@ -2350,6 +2350,72 @@ mod file_type_gating_hardening_tests {
             Some(Concept::内容标签.code())
         );
         assert!(action_tag.code_path.is_none());
+    }
+
+    #[test]
+    fn test_manga_file_type_gating_and_arbitration_parity() {
+        let policies = get_default_dimension_policies();
+
+        // 1. manga 门禁规则与 TS controlled-topology.ts 对齐：放行 image / ebook / archive，拦截 audio
+        assert!(is_file_type_applicable(&["image".to_string()], "manga"));
+        assert!(is_file_type_applicable(&["ebook".to_string()], "manga"));
+        assert!(is_file_type_applicable(&["archive".to_string()], "manga"));
+        assert!(!is_file_type_applicable(&["audio".to_string()], "manga"));
+
+        // 2. 仲裁器对 Some("manga") 放行视觉/漫画受控维度，不降级至 builtin.content_tags
+        let img_sub_dim = Concept::图片细分.code().to_string();
+        let comic_dim = "builtin.comic_categories".to_string();
+        let comic_tag_code = "builtin.shonen_manga".to_string();
+        let tags = vec![
+            TagChainItem {
+                code: Concept::摄影照片.code().to_string(),
+                name: Concept::摄影照片.zh_name().to_string(),
+                confidence: 0.88,
+                via_parent_code: Some(img_sub_dim.clone()),
+                parent_codes: vec![img_sub_dim.clone()],
+                code_path: Some(format!(
+                    "/{}/{}/{}/{}",
+                    Concept::文件类型.code(),
+                    Concept::图片.code(),
+                    Concept::图片细分.code(),
+                    Concept::摄影照片.code()
+                )),
+                ..Default::default()
+            },
+            TagChainItem {
+                code: comic_tag_code.clone(),
+                name: "少年漫".to_string(),
+                confidence: 0.91,
+                via_parent_code: Some(comic_dim.clone()),
+                parent_codes: vec![comic_dim.clone()],
+                code_path: Some(format!("/{}/{}", comic_dim, comic_tag_code)),
+                ..Default::default()
+            },
+        ];
+
+        let out = arbitrate_tags_by_dimension_policies_for_file_type(tags, &policies, Some("manga"));
+
+        let visual_tag = out
+            .iter()
+            .find(|t| t.code == Concept::摄影照片.code())
+            .expect("manga 应放行视觉受控维度图片细分下的标签");
+        assert_eq!(
+            visual_tag.via_parent_code.as_deref(),
+            Some(img_sub_dim.as_str()),
+            "视觉受控维度标签在 manga 下不得降级至 builtin.content_tags"
+        );
+        assert!(visual_tag.code_path.is_some());
+
+        let manga_tag = out
+            .iter()
+            .find(|t| t.code == comic_tag_code)
+            .expect("manga 应放行漫画分类受控维度下的标签");
+        assert_eq!(
+            manga_tag.via_parent_code.as_deref(),
+            Some(comic_dim.as_str()),
+            "漫画受控维度标签在 manga 下不得降级至 builtin.content_tags"
+        );
+        assert!(manga_tag.code_path.is_some());
     }
 }
 

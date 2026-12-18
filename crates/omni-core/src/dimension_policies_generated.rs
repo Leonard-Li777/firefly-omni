@@ -2019,6 +2019,10 @@ pub fn is_file_type_applicable(applicable_file_types: &[String], file_type: &str
         if a == "document" && ft == "text" {
             return true;
         }
+        // 漫画(manga)涵盖单页图片、电子书与压缩包归档形态，与 TS controlled-topology.ts 对齐
+        if ft == "manga" && matches!(a.as_str(), "image" | "ebook" | "archive") {
+            return true;
+        }
     }
     false
 }
