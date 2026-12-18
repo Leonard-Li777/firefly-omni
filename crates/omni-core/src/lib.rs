@@ -1849,6 +1849,114 @@ pub fn is_non_office_ext(ext: &str) -> bool {
     NON_OFFICE_EXTENSIONS.contains(&clean.as_str())
 }
 
+/// 物理文件类型大类、物理形态细分与 14 个扩展名维度的静态受控码点查集合（L2 正向 Code 点查范式，零自然语言数组）
+static PHYSICAL_FILE_TYPE_AND_DIM_CODES: std::sync::LazyLock<
+    std::collections::HashSet<&'static str>,
+> = std::sync::LazyLock::new(|| {
+    use crate::concepts::Concept;
+    std::collections::HashSet::from([
+        // 文件类型根维度及其历史驼峰别名
+        Concept::文件类型.code(),
+        "builtin.fileType",
+        // 15 个物理文件类型大类根节点
+        Concept::图片.code(),
+        Concept::视频.code(),
+        Concept::音频.code(),
+        Concept::文档.code(),
+        Concept::文本.code(),
+        Concept::源代码.code(),
+        Concept::压缩包.code(),
+        Concept::电子书.code(),
+        Concept::字体.code(),
+        Concept::程序.code(),
+        Concept::系统文件.code(),
+        Concept::数据库.code(),
+        Concept::应用数据.code(),
+        Concept::磁盘映像.code(),
+        Concept::模型.code(),
+        // 14 个物理形态细分维度（模型无细分维度，严禁伪码）
+        Concept::图片细分.code(),
+        Concept::视频细分.code(),
+        Concept::音频细分.code(),
+        Concept::文档细分.code(),
+        Concept::文本细分.code(),
+        Concept::源代码细分.code(),
+        Concept::压缩包细分.code(),
+        Concept::电子书细分.code(),
+        Concept::字体细分.code(),
+        Concept::程序细分.code(),
+        Concept::系统文件细分.code(),
+        Concept::数据库细分.code(),
+        Concept::应用数据细分.code(),
+        Concept::磁盘映像细分.code(),
+        // 14 个物理扩展名维度
+        Concept::图片扩展名.code(),
+        Concept::视频扩展名.code(),
+        Concept::音频扩展名.code(),
+        Concept::文档扩展名.code(),
+        Concept::文本扩展名.code(),
+        Concept::源代码扩展名.code(),
+        Concept::压缩包扩展名.code(),
+        Concept::电子书扩展名.code(),
+        Concept::字体扩展名.code(),
+        Concept::程序扩展名.code(),
+        Concept::系统文件扩展名.code(),
+        Concept::数据库扩展名.code(),
+        Concept::应用数据扩展名.code(),
+        Concept::磁盘映像扩展名.code(),
+    ])
+});
+
+/// $O(1)$ 零拷贝判定受控码是否属于物理文件类型大类、物理形态细分、物理扩展名维度或受控物理扩展名叶子（Spec §4.3）
+///
+/// - 一级：命中静态 `LazyLock<HashSet<&'static str>>`（~45 个 `Concept::*.code()`，零堆膨胀）；
+/// - 二级：对 `builtin.<ext>` 直接调用编译期跳转表 `ExtensionTopologyResolver::resolve_ext_dim(ext, None)`，与 `extension_topology.rs` 100% 同源零漂移。
+pub fn is_physical_file_type_or_extension_code(code: &str) -> bool {
+    let trimmed = code.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if PHYSICAL_FILE_TYPE_AND_DIM_CODES.contains(trimmed) {
+        return true;
+    }
+    if let Some(ext) = trimmed.strip_prefix("builtin.") {
+        if !ext.is_empty()
+            && !ext.starts_with('.')
+            && !ext.bytes().any(|b| b.is_ascii_whitespace())
+        {
+            return ExtensionTopologyResolver::resolve_ext_dim(ext, None).is_some();
+        }
+    }
+    false
+}
+
+/// 带文件类型门禁的维度策略仲裁包装层（含物理文件类型/扩展名防回弹守卫，Spec §4.3）
+///
+/// 显式遮蔽 `pub use dimension_policies_generated::*;` 导出的同名底层函数：
+/// 凡命中 `is_physical_file_type_or_extension_code(&tag.code)` 且被文件类型门禁否决
+/// （或降级至 `builtin.content_tags` + `code_path == None`）的标签，直接从返回列表移除；
+/// 普通非物理语义标签保持既有降级策略。
+pub fn arbitrate_tags_by_dimension_policies_for_file_type(
+    tags: Vec<TagChainItem>,
+    policies: &std::collections::HashMap<String, DimensionExecutionPolicy>,
+    file_type: Option<&str>,
+) -> Vec<TagChainItem> {
+    let content_tags_code = crate::concepts::Concept::内容标签.code();
+    let mut arbitrated =
+        dimension_policies_generated::arbitrate_tags_by_dimension_policies_for_file_type(
+            tags, policies, file_type,
+        );
+    if file_type.is_some_and(|ft| !ft.trim().is_empty()) {
+        arbitrated.retain(|tag| {
+            let is_downgraded_physical = is_physical_file_type_or_extension_code(&tag.code)
+                && tag.via_parent_code.as_deref() == Some(content_tags_code)
+                && tag.code_path.is_none();
+            !is_downgraded_physical
+        });
+    }
+    arbitrated
+}
+
 #[cfg(test)]
 mod slice_1e_concept_and_root_tests {
     use super::*;
@@ -1979,6 +2087,269 @@ mod slice_1e_concept_and_root_tests {
         let finished = builder.finish();
         assert!(finished.is_top_root_alias_code(dyn_root_code));
         assert!(!empty_idx.is_top_root_alias_code(dyn_root_code));
+    }
+}
+
+#[cfg(test)]
+mod file_type_gating_hardening_tests {
+    use super::*;
+    use crate::concepts::Concept;
+
+    #[test]
+    fn test_is_physical_file_type_or_extension_code_primitives_and_boundaries() {
+        // 物理根/大类/细分/扩展名维度全部返回 true
+        for &c in &[
+            Concept::文件类型,
+            Concept::图片,
+            Concept::视频,
+            Concept::音频,
+            Concept::文档,
+            Concept::文本,
+            Concept::源代码,
+            Concept::压缩包,
+            Concept::电子书,
+            Concept::字体,
+            Concept::程序,
+            Concept::系统文件,
+            Concept::数据库,
+            Concept::应用数据,
+            Concept::磁盘映像,
+            Concept::模型,
+            Concept::图片细分,
+            Concept::文档细分,
+            Concept::应用数据细分,
+            Concept::磁盘映像细分,
+            Concept::文档扩展名,
+            Concept::程序扩展名,
+            Concept::源代码扩展名,
+            Concept::应用数据扩展名,
+        ] {
+            assert!(
+                is_physical_file_type_or_extension_code(c.code()),
+                "物理类型/维度受控码应返回 true: {}",
+                c.code()
+            );
+        }
+
+        // 受控物理扩展名叶子及多义 .ts 返回 true
+        for code in &[
+            "builtin.doc",
+            "builtin.ts",
+            "builtin.mp3",
+            "builtin.jpg",
+            "builtin.lnk",
+            "builtin.pdf",
+            "builtin.rs",
+            "  builtin.doc  ",
+        ] {
+            assert!(
+                is_physical_file_type_or_extension_code(code),
+                "物理扩展名码应返回 true: {code}"
+            );
+        }
+
+        // 纯内容语义码、未受控扩展码与非法格式返回 false
+        for code in &[
+            Concept::动作.code(),
+            Concept::摄影照片.code(),
+            Concept::内容标签.code(),
+            Concept::题材.code(),
+            "_ext.custom_tag.12345678",
+            "user.manual_tag",
+            "builtin.nonexistent_ext_xyz",
+            "builtin..doc",
+            "builtin. doc",
+            "builtin.",
+            "",
+        ] {
+            assert!(
+                !is_physical_file_type_or_extension_code(code),
+                "非物理语义码或非法格式应返回 false: {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_ci_cross_end_consistency_with_file_extension_policies_json() {
+        // 定位 monorepo 中只读 SSOT 文件 apps/desktop/pro/packages/shared/resources/file-extension-policies.json
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let policy_path = manifest_dir.join(
+            "../../../desktop/pro/packages/shared/resources/file-extension-policies.json",
+        );
+        assert!(
+            policy_path.exists(),
+            "必须能读取 file-extension-policies.json: {}",
+            policy_path.display()
+        );
+        let raw = std::fs::read_to_string(&policy_path)
+            .expect("读取 file-extension-policies.json 失败");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&raw).expect("解析 file-extension-policies.json 失败");
+
+        let cat_map = parsed
+            .get("categories")
+            .and_then(|c| c.get("category_ext_map"))
+            .and_then(|m| m.as_object())
+            .expect("categories.category_ext_map 必须为对象");
+
+        let mut checked_controlled = 0usize;
+        for (_cat, exts_val) in cat_map {
+            let exts = exts_val.as_array().expect("扩展名列表必须为数组");
+            for ext_val in exts {
+                let raw_ext = ext_val.as_str().expect("扩展名必须为字符串");
+                let clean = raw_ext.trim().trim_start_matches('.').to_ascii_lowercase();
+                if clean.is_empty() {
+                    continue;
+                }
+                // 仅对已在 ExtensionTopologyResolver 注册的受控扩展名做跨端对拍
+                if ExtensionTopologyResolver::resolve_ext_dim(&clean, None).is_some() {
+                    let code = format!("builtin.{clean}");
+                    assert!(
+                        is_physical_file_type_or_extension_code(&code),
+                        "受控扩展名 {raw_ext} ({code}) 必须被 is_physical_file_type_or_extension_code 识别为 true"
+                    );
+                    checked_controlled += 1;
+                }
+            }
+        }
+        assert!(
+            checked_controlled >= 200,
+            "受控扩展名对拍覆盖数过低: {checked_controlled}"
+        );
+        // 显式锁定多义 .ts 与事故样本 .doc
+        assert!(is_physical_file_type_or_extension_code("builtin.ts"));
+        assert!(is_physical_file_type_or_extension_code("builtin.doc"));
+    }
+
+    #[test]
+    fn test_application_executable_decoupled_and_unknown_fail_closed() {
+        let policies = get_default_dimension_policies();
+
+        // 1. application 与 executable 彻底解耦，互不放行
+        assert!(!is_file_type_applicable(
+            &["executable".to_string()],
+            "application"
+        ));
+        assert!(!is_file_type_applicable(
+            &["application".to_string()],
+            "executable"
+        ));
+        if let Some(prog_ext) = policies.get(Concept::程序扩展名.code()) {
+            assert!(
+                !is_file_type_applicable(&prog_ext.applicable_file_types, "application"),
+                ".lnk (application) 不得命中 program_extensions"
+            );
+            assert!(
+                is_file_type_applicable(&prog_ext.applicable_file_types, "executable"),
+                "executable 应正常命中 program_extensions"
+            );
+        }
+        if let Some(op_plat) = policies.get("builtin.operating_platform") {
+            assert!(
+                !is_file_type_applicable(&op_plat.applicable_file_types, "application"),
+                ".lnk (application) 不得命中 operating_platform"
+            );
+        }
+
+        // 2. unknown 分类放行通用 ["*"] 维度，对受限媒体维度 Fail-Closed
+        assert!(is_file_type_applicable(&["*".to_string()], "unknown"));
+        assert!(!is_file_type_applicable(
+            &["document".to_string()],
+            "unknown"
+        ));
+        assert!(!is_file_type_applicable(
+            &["image".to_string(), "video".to_string()],
+            "unknown"
+        ));
+        if let Some(theme) = policies.get("builtin.theme") {
+            assert!(
+                is_file_type_applicable(&theme.applicable_file_types, "unknown"),
+                "unknown 应对通用 ['*'] 内容维度放行"
+            );
+        }
+        if let Some(doc_ext) = policies.get(Concept::文档扩展名.code()) {
+            assert!(
+                !is_file_type_applicable(&doc_ext.applicable_file_types, "unknown"),
+                "unknown 应对受限文档扩展名维度 Fail-Closed"
+            );
+        }
+        if let Some(img_sub) = policies.get(Concept::图片细分.code()) {
+            assert!(
+                !is_file_type_applicable(&img_sub.applicable_file_types, "unknown"),
+                "unknown 应对受限图片细分维度 Fail-Closed"
+            );
+        }
+    }
+
+    #[test]
+    fn test_arbitration_drops_rejected_physical_codes_without_content_tags_rebound() {
+        let policies = get_default_dimension_policies();
+        let tags = vec![
+            // 被 application 门禁否决的物理扩展名码：必须直接丢弃（0 条降级至 builtin.content_tags）
+            TagChainItem {
+                code: "builtin.doc".to_string(),
+                name: "doc".to_string(),
+                confidence: 0.92,
+                via_parent_code: Some(Concept::文档扩展名.code().to_string()),
+                parent_codes: vec![Concept::文档扩展名.code().to_string()],
+                code_path: Some(format!(
+                    "/{}/{}/{}/builtin.doc",
+                    Concept::文件类型.code(),
+                    Concept::文档.code(),
+                    Concept::文档扩展名.code()
+                )),
+                ..Default::default()
+            },
+            // 被 application 门禁否决的物理形态细分码：必须直接丢弃
+            TagChainItem {
+                code: Concept::文档.code().to_string(),
+                name: Concept::文档.zh_name().to_string(),
+                confidence: 0.90,
+                via_parent_code: Some(Concept::文档细分.code().to_string()),
+                parent_codes: vec![Concept::文档细分.code().to_string()],
+                ..Default::default()
+            },
+            // 普通非物理开放语义标签（游戏类型下的「动作」）：在 application 下仍保持既有降级至 builtin.content_tags 策略
+            TagChainItem {
+                code: Concept::动作.code().to_string(),
+                name: Concept::动作.zh_name().to_string(),
+                confidence: 0.85,
+                via_parent_code: Some(Concept::游戏类型.code().to_string()),
+                parent_codes: vec![Concept::游戏类型.code().to_string()],
+                code_path: Some(format!(
+                    "/{}/{}/{}/{}",
+                    Concept::文件用途.code(),
+                    Concept::游戏娱乐.code(),
+                    Concept::游戏类型.code(),
+                    Concept::动作.code()
+                )),
+                ..Default::default()
+            },
+        ];
+
+        let out = arbitrate_tags_by_dimension_policies_for_file_type(
+            tags,
+            &policies,
+            Some("application"),
+        );
+
+        assert!(
+            !out.iter().any(|t| t.code == "builtin.doc"),
+            "被否决的物理扩展名码 builtin.doc 必须直接丢弃，严禁降级回弹"
+        );
+        assert!(
+            !out.iter().any(|t| t.code == Concept::文档.code()),
+            "被否决的物理文件类型码必须直接丢弃"
+        );
+        let action_tag = out
+            .iter()
+            .find(|t| t.code == Concept::动作.code())
+            .expect("普通非物理开放语义标签应保留并降级至 builtin.content_tags");
+        assert_eq!(
+            action_tag.via_parent_code.as_deref(),
+            Some(Concept::内容标签.code())
+        );
+        assert!(action_tag.code_path.is_none());
     }
 }
 

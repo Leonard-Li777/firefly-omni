@@ -6645,52 +6645,7 @@ async fn perceive_file_handler(
     .unwrap_or_default();
 
     // 9.1 基于维度策略执行文件类型门禁 + 单选互斥 argmax 与多选维度放行最终一致性仲裁
-    let ext_norm = ext.trim().trim_start_matches('.').to_ascii_lowercase();
-    let mime_norm = mime_type.trim().to_ascii_lowercase();
-    let omni_file_type: Option<&'static str> = if is_image {
-        Some("image")
-    } else if is_video {
-        Some("video")
-    } else if is_audio {
-        Some("audio")
-    } else if matches!(ext_norm.as_str(), "epub" | "mobi" | "azw3" | "fb2" | "cbz" | "cbr") {
-        Some("ebook")
-    } else if matches!(
-        ext_norm.as_str(),
-        "txt" | "md" | "markdown" | "log" | "csv" | "tsv" | "rtf" | "ini" | "cfg" | "conf" | "srt" | "vtt" | "ass" | "lrc"
-    ) {
-        Some("text")
-    } else if matches!(
-        ext_norm.as_str(),
-        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "odt" | "ods" | "odp" | "wps" | "pages" | "numbers" | "key"
-    ) {
-        Some("document")
-    } else if matches!(ext_norm.as_str(), "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" | "zst") {
-        Some("archive")
-    } else if matches!(ext_norm.as_str(), "iso" | "dmg" | "img" | "vhd" | "vhdx" | "vmdk") {
-        Some("diskimage")
-    } else if matches!(
-        ext_norm.as_str(),
-        "exe" | "msi" | "apk" | "ipa" | "app" | "deb" | "rpm" | "appimage" | "bat" | "cmd" | "sh" | "dll" | "so" | "dylib"
-    ) {
-        Some("executable")
-    } else if matches!(
-        ext_norm.as_str(),
-        "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "java" | "go" | "c" | "cpp" | "h" | "hpp" | "cs" | "rb" | "php" | "swift" | "kt" | "sql" | "html" | "css" | "scss" | "json" | "yaml" | "yml" | "toml" | "xml"
-    ) {
-        Some("code")
-    } else if matches!(ext_norm.as_str(), "ttf" | "otf" | "woff" | "woff2") {
-        Some("font")
-    } else if matches!(ext_norm.as_str(), "psd" | "ai" | "sketch" | "fig" | "xd" | "blend" | "dwg" | "dxf") {
-        Some("design")
-    } else if matches!(ext_norm.as_str(), "db" | "sqlite" | "sqlite3" | "mdb" | "accdb") {
-        Some("database")
-    } else if mime_norm.starts_with("text/") {
-        // MIME 兜底放在显式扩展名之后，避免 text/html、text/javascript、text/x-python 等代码/脚本被劫持为 text
-        Some("text")
-    } else {
-        None
-    };
+    let omni_file_type = resolve_omni_file_type(is_image, is_video, is_audio, &ext, &mime_type);
     let mut structured_visual_tags = arbitrate_tags_by_dimension_policies_for_file_type(
         structured_visual_tags,
         &current_policies,
@@ -7268,6 +7223,95 @@ pub(crate) fn reload_global_text_vector_table() -> bool {
     true
 }
 
+/// 按 `file-extension-policies.json` 基准解析物理文件类型（Spec §4.1）：
+/// - 保留现网已对齐的媒体及 `executable`/`code`/`design`/`font`/`database`/`diskimage` 映射；
+/// - 增量补齐 `application`/`filesystem`/`model` 及 `font`/`database` 缺口扩展名；
+/// - 含非空未知扩展名时返回 `Some("unknown")`，仅当无路径/无扩展名且未命中媒体或 text/* MIME 时返回 `None`。
+pub(crate) fn resolve_omni_file_type(
+    is_image: bool,
+    is_video: bool,
+    is_audio: bool,
+    ext: &str,
+    mime_type: &str,
+) -> Option<&'static str> {
+    let ext_norm = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    let mime_norm = mime_type.trim().to_ascii_lowercase();
+    if is_image {
+        Some("image")
+    } else if is_video {
+        Some("video")
+    } else if is_audio {
+        Some("audio")
+    } else if matches!(ext_norm.as_str(), "epub" | "mobi" | "azw3" | "fb2" | "cbz" | "cbr") {
+        Some("ebook")
+    } else if matches!(
+        ext_norm.as_str(),
+        "txt" | "md" | "markdown" | "log" | "csv" | "tsv" | "rtf" | "ini" | "cfg" | "conf" | "srt" | "vtt" | "ass" | "lrc"
+    ) {
+        Some("text")
+    } else if matches!(
+        ext_norm.as_str(),
+        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "odt" | "ods" | "odp" | "wps" | "pages" | "numbers" | "key"
+    ) {
+        Some("document")
+    } else if matches!(ext_norm.as_str(), "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" | "zst") {
+        Some("archive")
+    } else if matches!(ext_norm.as_str(), "iso" | "dmg" | "img" | "vhd" | "vhdx" | "vmdk") {
+        Some("diskimage")
+    } else if matches!(
+        ext_norm.as_str(),
+        "exe" | "msi" | "apk" | "ipa" | "app" | "deb" | "rpm" | "appimage" | "bat" | "cmd" | "sh" | "dll" | "so" | "dylib"
+    ) {
+        Some("executable")
+    } else if matches!(
+        ext_norm.as_str(),
+        "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "java" | "go" | "c" | "cpp" | "h" | "hpp" | "cs" | "rb" | "php" | "swift" | "kt" | "sql" | "html" | "css" | "scss" | "json" | "yaml" | "yml" | "toml" | "xml"
+    ) {
+        Some("code")
+    } else if matches!(
+        ext_norm.as_str(),
+        "ttf" | "otf" | "woff" | "woff2" | "eot" | "ttc" | "fon"
+    ) {
+        Some("font")
+    } else if matches!(ext_norm.as_str(), "psd" | "ai" | "sketch" | "fig" | "xd" | "blend" | "dwg" | "dxf") {
+        Some("design")
+    } else if matches!(
+        ext_norm.as_str(),
+        "db" | "sqlite" | "sqlite3" | "mdb" | "accdb" | "dbf"
+    ) {
+        Some("database")
+    } else if matches!(
+        ext_norm.as_str(),
+        "lnk" | "url" | "desktop" | "webloc" | "torrent" | "ics" | "vcf" | "reg" | "plist"
+    ) {
+        Some("application")
+    } else if matches!(ext_norm.as_str(), "sys" | "drv" | "inf" | "cat") {
+        Some("filesystem")
+    } else if matches!(
+        ext_norm.as_str(),
+        "obj" | "fbx" | "stl" | "gltf" | "glb" | "dae" | "3ds"
+    ) {
+        Some("model")
+    } else if mime_norm.starts_with("text/") {
+        // MIME 兜底放在显式扩展名之后，避免 text/html、text/javascript、text/x-python 等代码/脚本被劫持为 text
+        Some("text")
+    } else if !ext_norm.is_empty() {
+        Some("unknown")
+    } else {
+        None
+    }
+}
+
+/// 便捷路径版物理文件类型解析（供单测与纯路径场景复用）
+#[cfg(test)]
+pub(crate) fn resolve_omni_file_type_from_path(file_path: &str) -> Option<&'static str> {
+    let ext = std::path::Path::new(file_path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    resolve_omni_file_type(false, false, false, ext, "")
+}
+
 /// LLM 产物返送打标请求体: POST /api/text/tag（spec §3.3）
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -7290,9 +7334,12 @@ pub struct TextTagRequest {
     /// 文本来源种类（"multimodal_desc" | "document" | "summary" 等）
     #[serde(default)]
     pub source_kind: Option<String>,
-    /// 线上键 mediaKind: "image"|"video"|"audio"|"document"|"text"|"code"
+    /// 线上键 mediaKind: "image"|"video"|"audio"|"document"|"text"|"code"（保留既有任务路由语义）
     #[serde(default)]
     pub media_kind: Option<String>,
+    /// 线上键 fileType / file_type（负责物理门禁，与 mediaKind 职责分离，Spec §4.2）
+    #[serde(default, alias = "file_type")]
+    pub file_type: Option<String>,
     /// 线上键 anchorContextText（Tier 3 无缓存锚点时用于即时编码锚点并回填 AnchorCache）
     #[serde(default)]
     pub anchor_context_text: Option<String>,
@@ -7312,23 +7359,85 @@ pub fn is_expanded_capacity_source(source_kind: Option<&str>, text: &str) -> boo
     }
 }
 
-/// 全媒体视觉排他过滤：非视觉介质（文档/文本/代码/音频或 resolved_source_kind == "document"）严禁输出视觉专有标签
+/// 归一化已知物理文件类型字符串；非空未知值统一归入 `"unknown"`
+fn canonicalize_known_file_type(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "image" => "image",
+        "video" => "video",
+        "audio" => "audio",
+        "document" => "document",
+        "text" => "text",
+        "code" => "code",
+        "archive" => "archive",
+        "ebook" => "ebook",
+        "manga" => "manga",
+        "application" => "application",
+        "executable" => "executable",
+        "font" => "font",
+        "database" => "database",
+        "diskimage" => "diskimage",
+        "design" => "design",
+        "filesystem" => "filesystem",
+        "model" => "model",
+        "unknown" => "unknown",
+        _ => "unknown",
+    }
+}
+
+/// 归一化 `/api/text/tag` 物理门禁文件类型（Spec §4.2）：
+/// - `file_type` 经 `trim()` 为空串时视作 `None`（兼容旧调用方回退 `media_kind`）；
+/// - `file_type` 非空且不在已知类型集中时归入 `"unknown"`（严禁因非法 `file_type` 回退 `media_kind` 放宽门禁）。
+pub(crate) fn normalize_text_tag_file_type(
+    file_type: Option<&str>,
+    media_kind: Option<&str>,
+) -> Option<&'static str> {
+    if let Some(ft) = file_type.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(canonicalize_known_file_type(ft));
+    }
+    media_kind
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(canonicalize_known_file_type)
+}
+
+/// 全媒体视觉排他过滤：非视觉介质（`!matches!(ft, "image" | "video" | "manga")` 或 `resolved_source_kind == "document"`）严禁输出视觉专有标签
 fn filter_text_tag_visual_exclusivity(
     tags: &mut Vec<omni_core::TagChainItem>,
-    media_kind: Option<&str>,
+    effective_file_type: Option<&str>,
     resolved_source_kind: &str,
 ) {
-    let is_non_visual_media = matches!(
-        media_kind,
-        Some("document") | Some("text") | Some("code") | Some("audio")
-    );
-    if is_non_visual_media || resolved_source_kind == "document" {
+    let is_non_visual_file_type = effective_file_type
+        .is_some_and(|ft| !matches!(ft, "image" | "video" | "manga"));
+    if is_non_visual_file_type || resolved_source_kind == "document" {
         tags.retain(|t| {
             !omni_core::tag_identity::is_visual_exclusive_tag(&t.name)
                 && !omni_core::tag_identity::is_visual_exclusive_tag(&t.code)
                 && !omni_core::tag_identity::is_image_exclusive_tag(&t.name)
+                && !omni_core::tag_identity::is_image_exclusive_tag(&t.code)
         });
     }
+}
+
+/// `/api/text/tag` Step 0 与 Step 3 双出口单一收口过滤（Spec §4.2）：
+/// 1. 视觉排他过滤（`!matches!(ft, "image" | "video" | "manga")` 或 `resolved_source_kind == "document"`）；
+/// 2. 剔除所有物理文件类型与物理扩展名受控码（`omni_core::is_physical_file_type_or_extension_code`）；
+/// 3. 有效 `file_type` 非空时统一执行维度策略仲裁（被否决物理码由 `omni_core` 包装层直接丢弃）。
+pub(crate) fn finalize_text_tag_exit_filters(
+    mut tags: Vec<omni_core::TagChainItem>,
+    effective_file_type: Option<&str>,
+    resolved_source_kind: &str,
+    policies: &std::collections::HashMap<String, omni_core::DimensionExecutionPolicy>,
+) -> Vec<omni_core::TagChainItem> {
+    filter_text_tag_visual_exclusivity(&mut tags, effective_file_type, resolved_source_kind);
+    tags.retain(|t| !omni_core::is_physical_file_type_or_extension_code(&t.code));
+    if effective_file_type.is_some() {
+        tags = omni_core::arbitrate_tags_by_dimension_policies_for_file_type(
+            tags,
+            policies,
+            effective_file_type,
+        );
+    }
+    tags
 }
 
 fn build_text_tag_headers(
@@ -7421,6 +7530,8 @@ async fn text_tag_handler(
     let req_allow_new_tags = req.allow_new_tags;
     let exclude_names = req.exclude_names;
     let media_kind = req.media_kind;
+    let effective_file_type =
+        normalize_text_tag_file_type(req.file_type.as_deref(), media_kind.as_deref());
     let anchor_context_text = req.anchor_context_text;
 
     let is_expanded = is_expanded_capacity_source(req.source_kind.as_deref(), &text);
@@ -7458,14 +7569,19 @@ async fn text_tag_handler(
             .count();
 
         if !req_allow_new_tags || ext_count == 0 {
-            let mut tags = omni_pro::text::TextTagger::finalize_tag_candidates_with_source(
+            let tags = omni_pro::text::TextTagger::finalize_tag_candidates_with_source(
                 candidates,
                 Some(&resolved_source_kind),
             );
-            filter_text_tag_visual_exclusivity(
-                &mut tags,
-                media_kind.as_deref(),
+            let policies = state
+                .dimension_policies
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let tags = finalize_text_tag_exit_filters(
+                tags,
+                effective_file_type,
                 &resolved_source_kind,
+                &policies,
             );
             return (tags, false, false, None);
         }
@@ -7589,14 +7705,19 @@ async fn text_tag_handler(
             (true, false, Some(reason))
         };
 
-        let mut tags = omni_pro::text::TextTagger::finalize_tag_candidates_with_source(
+        let tags = omni_pro::text::TextTagger::finalize_tag_candidates_with_source(
             candidates,
             Some(&resolved_source_kind),
         );
-        filter_text_tag_visual_exclusivity(
-            &mut tags,
-            media_kind.as_deref(),
+        let policies = state
+            .dimension_policies
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let tags = finalize_text_tag_exit_filters(
+            tags,
+            effective_file_type,
             &resolved_source_kind,
+            &policies,
         );
         (tags, degraded, gate_evaluated, final_reason)
     })
@@ -11325,6 +11446,246 @@ Page Fault 异常处理
             assert!(!flag.load(std::sync::atomic::Ordering::Relaxed));
         }
         assert!(flag.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn test_resolve_omni_file_type_ac6_and_non_media_extensions() {
+        // AC-6 核心样本
+        assert_eq!(resolve_omni_file_type_from_path("Google Docs.lnk"), Some("application"));
+        assert_eq!(resolve_omni_file_type_from_path("Arial.ttf"), Some("font"));
+        assert_eq!(resolve_omni_file_type_from_path("movies.db"), Some("database"));
+        assert_eq!(resolve_omni_file_type_from_path("foo.xyzunknown"), Some("unknown"));
+        assert_eq!(resolve_omni_file_type_from_path("Makefile"), None);
+        assert_eq!(resolve_omni_file_type(false, false, false, "", ""), None);
+
+        // 增量补齐的非媒体扩展名
+        for ext in ["lnk", "url", "desktop", "webloc", "torrent", "ics", "vcf", "reg", "plist"] {
+            assert_eq!(
+                resolve_omni_file_type(false, false, false, ext, ""),
+                Some("application"),
+                ".{ext} 应归属 application"
+            );
+        }
+        for ext in ["sys", "drv", "inf", "cat"] {
+            assert_eq!(
+                resolve_omni_file_type(false, false, false, ext, ""),
+                Some("filesystem"),
+                ".{ext} 应归属 filesystem"
+            );
+        }
+        for ext in ["obj", "fbx", "stl", "gltf", "glb", "dae", "3ds"] {
+            assert_eq!(
+                resolve_omni_file_type(false, false, false, ext, ""),
+                Some("model"),
+                ".{ext} 应归属 model"
+            );
+        }
+        for ext in ["eot", "ttc", "fon"] {
+            assert_eq!(
+                resolve_omni_file_type(false, false, false, ext, ""),
+                Some("font"),
+                ".{ext} 应归属 font"
+            );
+        }
+        for ext in ["sqlite3", "accdb", "dbf"] {
+            assert_eq!(
+                resolve_omni_file_type(false, false, false, ext, ""),
+                Some("database"),
+                ".{ext} 应归属 database"
+            );
+        }
+
+        // 既有已对齐映射保持不变，且显式扩展名优先于 text/* MIME 兜底
+        assert_eq!(resolve_omni_file_type_from_path("setup.msi"), Some("executable"));
+        assert_eq!(resolve_omni_file_type_from_path("query.sql"), Some("code"));
+        assert_eq!(resolve_omni_file_type_from_path("scene.blend"), Some("design"));
+        assert_eq!(resolve_omni_file_type_from_path("os.iso"), Some("diskimage"));
+        assert_eq!(
+            resolve_omni_file_type(false, false, false, ".LNK", "text/plain"),
+            Some("application")
+        );
+        assert_eq!(
+            resolve_omni_file_type(false, false, false, ".xyzunknown", "application/octet-stream"),
+            Some("unknown")
+        );
+    }
+
+    #[test]
+    fn test_text_tag_request_serde_and_file_type_normalization() {
+        // 同时兼容 fileType 与 file_type
+        let req_camel: TextTagRequest = serde_json::from_str(
+            r#"{"fileFingerprint":"fp1","text":"hello","fileType":"application"}"#,
+        )
+        .expect("camelCase fileType 应反序列化成功");
+        assert_eq!(req_camel.file_type.as_deref(), Some("application"));
+
+        let req_snake: TextTagRequest = serde_json::from_str(
+            r#"{"fileFingerprint":"fp2","text":"hello","file_type":"application"}"#,
+        )
+        .expect("snake_case file_type 应反序列化成功");
+        assert_eq!(req_snake.file_type.as_deref(), Some("application"));
+
+        // 归一化与职责分离：非法非空 file_type 归入 unknown，严禁回退 media_kind 放宽门禁
+        assert_eq!(
+            normalize_text_tag_file_type(Some("unexpected"), Some("image")),
+            Some("unknown")
+        );
+        assert_eq!(
+            normalize_text_tag_file_type(Some("application"), Some("image")),
+            Some("application")
+        );
+        // 空串/空白 file_type 视作 None，向后兼容旧调用方回退 media_kind
+        assert_eq!(
+            normalize_text_tag_file_type(Some("   "), Some("document")),
+            Some("document")
+        );
+        assert_eq!(
+            normalize_text_tag_file_type(None, Some("image")),
+            Some("image")
+        );
+        assert_eq!(normalize_text_tag_file_type(None, None), None);
+    }
+
+    #[test]
+    fn test_finalize_text_tag_exit_filters_strips_physical_and_visual_tags() {
+        use omni_core::concepts::Concept;
+
+        let policies = omni_core::get_default_dimension_policies();
+        let make_candidates = || {
+            vec![
+                // 物理扩展名码
+                omni_core::TagChainItem {
+                    code: "builtin.doc".to_string(),
+                    name: "doc".to_string(),
+                    confidence: 0.95,
+                    via_parent_code: Some(Concept::文档扩展名.code().to_string()),
+                    ..Default::default()
+                },
+                // 物理文件类型大类码
+                omni_core::TagChainItem {
+                    code: Concept::文档.code().to_string(),
+                    name: Concept::文档.zh_name().to_string(),
+                    confidence: 0.92,
+                    via_parent_code: Some(Concept::文件类型.code().to_string()),
+                    ..Default::default()
+                },
+                // 视觉专有标签（无水印）
+                omni_core::TagChainItem {
+                    code: Concept::无水印.code().to_string(),
+                    name: Concept::无水印.zh_name().to_string(),
+                    confidence: 0.90,
+                    via_parent_code: Some(Concept::水印程度.code().to_string()),
+                    ..Default::default()
+                },
+                // 合法通用内容标签（科幻）
+                omni_core::TagChainItem {
+                    code: Concept::科幻.code().to_string(),
+                    name: Concept::科幻.zh_name().to_string(),
+                    confidence: 0.88,
+                    via_parent_code: Some(Concept::题材.code().to_string()),
+                    ..Default::default()
+                },
+            ]
+        };
+
+        // 1. application 与非法非空 fileType="unexpected"（归一为 unknown）均输出 0 条物理码与 0 条视觉排他标签
+        for ft in [Some("application"), Some("unknown")] {
+            let out = finalize_text_tag_exit_filters(make_candidates(), ft, "text", &policies);
+            assert!(
+                out.iter()
+                    .all(|t| !omni_core::is_physical_file_type_or_extension_code(&t.code)),
+                "file_type={ft:?} 不得输出任何物理文件类型或物理扩展名标签"
+            );
+            assert!(
+                out.iter()
+                    .all(|t| !omni_core::tag_identity::is_visual_exclusive_tag(&t.code)
+                        && !omni_core::tag_identity::is_visual_exclusive_tag(&t.name)),
+                "file_type={ft:?} 不得输出任何视觉排他标签"
+            );
+            assert!(
+                out.iter().any(|t| t.code == Concept::科幻.code()),
+                "file_type={ft:?} 应保留合法通用内容标签"
+            );
+        }
+
+        // 2. image 保留视觉标签但依然剔除物理扩展名/物理文件类型码
+        let img_out =
+            finalize_text_tag_exit_filters(make_candidates(), Some("image"), "multimodal_desc", &policies);
+        assert!(img_out
+            .iter()
+            .all(|t| !omni_core::is_physical_file_type_or_extension_code(&t.code)));
+        assert!(img_out.iter().any(|t| t.code == Concept::无水印.code()));
+        assert!(img_out.iter().any(|t| t.code == Concept::科幻.code()));
+    }
+
+    #[tokio::test]
+    async fn test_text_tag_handler_dual_exit_file_type_gating_http() {
+        use tower::ServiceExt;
+
+        let state = build_minimal_test_state();
+        let app = create_app_router(state);
+
+        // 覆盖 fileType="application"、file_type="application" 与非法非空 fileType="unexpected"（不回退 mediaKind="image"），
+        // 且同时覆盖 Step 0（allowNewTags=false）与 Step 3（allowNewTags=true）双出口
+        let payloads = [
+            serde_json::json!({
+                "fileFingerprint": "fp-app-step0",
+                "text": "Google Docs 快捷方式 doc pdf mp3 无水印 高清摄影",
+                "allowNewTags": false,
+                "fileType": "application"
+            }),
+            serde_json::json!({
+                "fileFingerprint": "fp-app-snake-step0",
+                "text": "Google Docs 快捷方式 doc pdf mp3 无水印 高清摄影",
+                "allowNewTags": false,
+                "file_type": "application"
+            }),
+            serde_json::json!({
+                "fileFingerprint": "fp-unexpected-step3",
+                "text": "Google Docs 快捷方式 doc pdf mp3 无水印 高清摄影",
+                "allowNewTags": true,
+                "mediaKind": "image",
+                "fileType": "unexpected"
+            }),
+        ];
+
+        for payload in payloads {
+            let resp = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/api/text/tag")
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(payload.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let tags: Vec<omni_core::TagChainItem> =
+                serde_json::from_slice(&body).expect("响应体必须为 TagChainItem 数组");
+            for tag in &tags {
+                assert!(
+                    !omni_core::is_physical_file_type_or_extension_code(&tag.code),
+                    "payload={payload} 不得泄漏物理码: {} ({})",
+                    tag.name,
+                    tag.code
+                );
+                assert!(
+                    !omni_core::tag_identity::is_visual_exclusive_tag(&tag.code)
+                        && !omni_core::tag_identity::is_visual_exclusive_tag(&tag.name)
+                        && !omni_core::tag_identity::is_image_exclusive_tag(&tag.name)
+                        && !omni_core::tag_identity::is_image_exclusive_tag(&tag.code),
+                    "payload={payload} 不得泄漏视觉排他标签: {} ({})",
+                    tag.name,
+                    tag.code
+                );
+            }
+        }
     }
 
     #[tokio::test]
