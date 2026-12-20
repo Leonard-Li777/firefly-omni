@@ -1238,6 +1238,11 @@ pub mod vision {
             false
         }
 
+        pub fn try_pin_gemma_text_session(
+        ) -> Option<std::sync::Arc<dyn std::any::Any + Send + Sync>> {
+            None
+        }
+
         pub fn warmup_ocr(_model_size: &str) -> bool {
             false
         }

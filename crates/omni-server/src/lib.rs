@@ -1908,8 +1908,9 @@ async fn start_server_inner(
                             Ok((sherpa_freed, gemma_evicted)) => {
                                 if sherpa_freed > 0 {
                                     tracing::info!(
-                                        "[Tier2Reaper] 已回收空闲 Sherpa ONNX 会话 {} 个",
-                                        sherpa_freed
+                                        "[Tier2Reaper] 已回收空闲 Sherpa ONNX 会话估算内存 {} 字节 ({:.1} MB)",
+                                        sherpa_freed,
+                                        sherpa_freed as f64 / (1024.0 * 1024.0)
                                     );
                                 }
                                 if gemma_evicted {
@@ -8626,28 +8627,39 @@ async fn search_cluster_handler(
         .map(|s| s.trim() == "1")
         .unwrap_or(false);
 
-    // Spec §2 S4：携带 X-Omni-Skip-If-Evicted: 1 的后台轮询，若 Gemma 文本塔未加载则 O(1) 非阻塞跳过，
-    // 绝不唤醒 600MB 文本塔，且响应体严禁包含 result / clusters 字段（防前端静默覆盖为空聚类）
-    if skip_if_evicted && is_gemma_request {
-        let state_snap = omni_pro::OmniVisionEngine::gemma_text_state();
-        if !omni_pro::OmniVisionEngine::is_gemma_text_loaded_nonblocking() && state_snap != "loaded"
-        {
-            return (
-                StatusCode::OK,
-                Json(SearchClusterResponse {
-                    success: true,
-                    result: None,
-                    cache_key: None,
-                    cache_hit: None,
-                    cache_miss: None,
-                    skipped: Some(true),
-                    reason: Some("gemma_text_not_loaded".to_string()),
-                    gemma_text_state: Some(state_snap.to_string()),
-                    error: None,
-                }),
-            );
-        }
-    }
+    // Spec §2 S4：携带 X-Omni-Skip-If-Evicted: 1 的后台轮询，通过 try_pin_gemma_text_session()
+    // 非阻塞钉住已装载的 Arc<Session> 句柄并移入 spawn_blocking（结构性消除 TOCTOU 误唤醒）；
+    // 若返回 None 则直接返 200 OK skipped（不含 result/clusters）。
+    let _pinned_gemma_text_guard: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>> =
+        if skip_if_evicted && is_gemma_request {
+            match omni_pro::OmniVisionEngine::try_pin_gemma_text_session() {
+                Some(guard) => Some(guard),
+                None => {
+                    let raw_state = omni_pro::OmniVisionEngine::gemma_text_state();
+                    let reported_state = if raw_state == "loaded" {
+                        "idle_evicted"
+                    } else {
+                        raw_state
+                    };
+                    return (
+                        StatusCode::OK,
+                        Json(SearchClusterResponse {
+                            success: true,
+                            result: None,
+                            cache_key: None,
+                            cache_hit: None,
+                            cache_miss: None,
+                            skipped: Some(true),
+                            reason: Some("gemma_text_not_loaded".to_string()),
+                            gemma_text_state: Some(reported_state.to_string()),
+                            error: None,
+                        }),
+                    );
+                }
+            }
+        } else {
+            None
+        };
 
     // Spec §2 S4：前台用户请求（不带 skip header）若当前文本塔已空闲回收/未加载，
     // 派发独立后台唤醒任务（不随客户端 HTTP 断连取消），加载完成后通过 SSE 广播 loaded。
@@ -8674,6 +8686,7 @@ async fn search_cluster_handler(
     let (mut cancel_guard, cancel_flag) = CancelOnDrop::new();
 
     let res = tokio::task::spawn_blocking(move || -> anyhow::Result<ClusterTaskOutcome> {
+        let _keep_gemma_text_alive = _pinned_gemma_text_guard;
         if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
             tracing::debug!("[HAC] 聚类任务尚未开始即检测到取消令牌，提前退出");
             return Ok(ClusterTaskOutcome::Cancelled);
