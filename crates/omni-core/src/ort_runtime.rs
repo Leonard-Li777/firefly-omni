@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -14,12 +14,56 @@ pub enum ModelTier {
     Tier3,
 }
 
+/// Tier 2 默认空闲驱逐超时（秒）：10 分钟无请求后由 30s 后台协程被动回收
+pub const DEFAULT_TIER2_IDLE_TIMEOUT_SECS: u64 = 600;
+/// `OMNI_TIER2_IDLE_TIMEOUT_SECS` 允许的最大有效上限（秒）：24 小时
+pub const MAX_TIER2_IDLE_TIMEOUT_SECS: u64 = 86_400;
+
+static TIER2_TIMEOUT_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// 解析 `OMNI_TIER2_IDLE_TIMEOUT_SECS` 环境变量值的纯函数（供生产读取与单测直接验证）：
+/// - 未设置或空串：回落默认 `Some(600s)`；
+/// - `0`：返回 `None`（显式禁用 Tier 2 空闲驱逐）；
+/// - `1..=86400`：返回 `Some(Duration::from_secs(v))`；
+/// - 其他非法值：首次输出 `tracing::warn!` 并回落默认 `Some(600s)`。
+pub fn tier2_idle_timeout_from_str(raw: Option<&str>) -> Option<Duration> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Some(Duration::from_secs(DEFAULT_TIER2_IDLE_TIMEOUT_SECS));
+    };
+    match s.parse::<u64>() {
+        Ok(0) => None,
+        Ok(v) if (1..=MAX_TIER2_IDLE_TIMEOUT_SECS).contains(&v) => Some(Duration::from_secs(v)),
+        _ => {
+            if TIER2_TIMEOUT_WARNED
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                tracing::warn!(
+                    "OMNI_TIER2_IDLE_TIMEOUT_SECS 值 {:?} 非法（合法范围 0 或 1..={}），已回落默认 {}s",
+                    s,
+                    MAX_TIER2_IDLE_TIMEOUT_SECS,
+                    DEFAULT_TIER2_IDLE_TIMEOUT_SECS
+                );
+            }
+            Some(Duration::from_secs(DEFAULT_TIER2_IDLE_TIMEOUT_SECS))
+        }
+    }
+}
+
 impl ModelTier {
-    /// 默认空闲回收超时时间（Tier 3 为 300 秒）
+    /// 默认空闲回收超时时间：
+    /// - `Tier1`: `None`（轻量常驻）
+    /// - `Tier2`: 读取 `OMNI_TIER2_IDLE_TIMEOUT_SECS`（默认 600 秒，`0` 禁用，`1..=86400` 有效）。
+    ///   注：后续新增 Tier 2 模型若确需常驻不驱逐，可在构造 `GenericWatchdog::new_passive` 时显式传入 `None` 覆写。
+    /// - `Tier3`: `Some(300s)`（空闲释放）
     pub fn idle_timeout(&self) -> Option<Duration> {
         match self {
+            ModelTier::Tier1 => None,
+            ModelTier::Tier2 => {
+                let raw = std::env::var("OMNI_TIER2_IDLE_TIMEOUT_SECS").ok();
+                tier2_idle_timeout_from_str(raw.as_deref())
+            }
             ModelTier::Tier3 => Some(Duration::from_secs(300)),
-            _ => None,
         }
     }
 }
@@ -2770,38 +2814,67 @@ where
     }
 }
 
-/// 看门狗内部状态，原子绑定实例与最近访问时间戳，消除 TOCTOU 状态撕裂竞态
-struct WatchdogState<T> {
-    item: Option<Arc<T>>,
-    last_accessed: Instant,
+/// 将 `Instant` 转换为相对于 `origin` 的有符号毫秒偏移（支持测试注入早于 `origin` 的历史时刻）
+#[inline]
+fn instant_to_offset_ms(origin: Instant, t: Instant) -> i64 {
+    if t >= origin {
+        t.duration_since(origin).as_millis().min(i64::MAX as u128) as i64
+    } else {
+        let delta = origin.duration_since(t).as_millis().min(i64::MAX as u128) as i64;
+        delta.saturating_neg()
+    }
 }
 
-/// 通用内存分级看门狗管理器 (针对 Tier 3 模型如 Chinese-CLIP 文本塔、RAM++)
-/// 支持在无请求超过指定空闲时长（默认 300 秒）后自动清空释放资源，并在下次请求时按需重新加载。
+/// 计算当前时刻相对于 `last_ms`（相对于 `origin` 的毫秒偏移）的已流逝时长
+#[inline]
+fn elapsed_since_offset_ms(origin: Instant, last_ms: i64) -> Duration {
+    let now_ms = origin.elapsed().as_millis().min(i64::MAX as u128) as i64;
+    let diff = now_ms.saturating_sub(last_ms);
+    if diff <= 0 {
+        Duration::ZERO
+    } else {
+        Duration::from_millis(diff as u64)
+    }
+}
+
+/// 看门狗内部状态（实例由 RwLock 保护；最近访问时间戳改用无锁 `AtomicI64` 消除热路径写锁争用）
+struct WatchdogState<T> {
+    item: Option<Arc<T>>,
+}
+
+/// 通用内存分级看门狗管理器 (针对 Tier 2 / Tier 3 模型如 EmbeddingGemma 文本塔、Chinese-CLIP 文本塔、RAM++)
+/// 支持在无请求超过指定空闲时长后自动清空释放资源，并在下次请求时按需重新加载。
 pub struct GenericWatchdog<T> {
-    timeout: Duration,
+    timeout: Option<Duration>,
+    created_at: Instant,
+    last_accessed_ms: Arc<AtomicI64>,
     state: Arc<RwLock<WatchdogState<T>>>,
     loader: Arc<dyn Fn() -> Option<T> + Send + Sync>,
     stop_signal: Arc<AtomicBool>,
+    loaded: Arc<AtomicBool>,
+    ever_loaded: Arc<AtomicBool>,
 }
 
 impl<T: Send + Sync + 'static> GenericWatchdog<T> {
-    /// 创建看门狗管理器，并启动后台检查线程
+    /// 创建看门狗管理器，并启动后台检查线程（适用于 Tier 3 主动巡检）
     pub fn new<F>(timeout: Duration, loader: F) -> Self
     where
         F: Fn() -> Option<T> + Send + Sync + 'static,
     {
-        let state = Arc::new(RwLock::new(WatchdogState {
-            item: None,
-            last_accessed: Instant::now(),
-        }));
+        let created_at = Instant::now();
+        let last_accessed_ms = Arc::new(AtomicI64::new(0));
+        let state = Arc::new(RwLock::new(WatchdogState { item: None }));
         let stop_signal = Arc::new(AtomicBool::new(false));
+        let loaded = Arc::new(AtomicBool::new(false));
+        let ever_loaded = Arc::new(AtomicBool::new(false));
 
         let state_clone = Arc::clone(&state);
         let stop_clone = Arc::clone(&stop_signal);
+        let loaded_clone = Arc::clone(&loaded);
+        let last_ms_clone = Arc::clone(&last_accessed_ms);
 
         // 启动看门狗巡检守护线程
-        // 采用 1000ms (1秒) 巡检间隔，并优先通过读锁探测，杜绝空转高频争抢独占写锁
+        // 采用 1000ms (1秒) 巡检间隔，优先无锁原子探测，杜绝空转争抢锁
         std::thread::Builder::new()
             .name("tier3-watchdog".to_string())
             .spawn(move || {
@@ -2811,32 +2884,70 @@ impl<T: Send + Sync + 'static> GenericWatchdog<T> {
                         break;
                     }
 
-                    // 快径探测：仅在 item 存在且已超时的情况下才去获取独占写锁
-                    let should_evict = {
-                        let guard = state_clone.read().unwrap();
-                        guard.item.is_some() && guard.last_accessed.elapsed() >= timeout
-                    };
+                    // 无锁快径探测：仅在已加载且已超时的情况下才去获取独占写锁
+                    let should_evict = loaded_clone.load(Ordering::Acquire)
+                        && elapsed_since_offset_ms(
+                            created_at,
+                            last_ms_clone.load(Ordering::Acquire),
+                        ) >= timeout;
 
                     if should_evict {
-                        let mut guard = state_clone.write().unwrap();
-                        // 在写锁保护下二次原子确认，杜绝 TOCTOU 竞态
-                        if guard.item.is_some() && guard.last_accessed.elapsed() >= timeout {
-                            tracing::info!(
-                                "Tier 3 模型空闲超时 ({:?})，看门狗自动释放 Session 显存与内存",
-                                timeout
-                            );
-                            guard.item = None;
-                        }
+                        let dropped = {
+                            let mut guard = state_clone.write().unwrap_or_else(|e| e.into_inner());
+                            // 在写锁保护下二次原子确认，且仅在无外部在途推理引用时驱逐
+                            if let Some(ref arc) = guard.item {
+                                if elapsed_since_offset_ms(
+                                    created_at,
+                                    last_ms_clone.load(Ordering::Acquire),
+                                ) >= timeout
+                                    && Arc::strong_count(arc) == 1
+                                {
+                                    tracing::info!(
+                                        "Tier 3 模型空闲超时 ({:?})，看门狗自动释放 Session 显存与内存",
+                                        timeout
+                                    );
+                                    loaded_clone.store(false, Ordering::Release);
+                                    guard.item.take()
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        };
+                        drop(dropped);
                     }
                 }
             })
             .ok();
 
         Self {
-            timeout,
+            timeout: Some(timeout),
+            created_at,
+            last_accessed_ms,
             state,
             loader: Arc::new(loader),
             stop_signal,
+            loaded,
+            ever_loaded,
+        }
+    }
+
+    /// 创建被动看门狗管理器（无论 `timeout` 为 `Some` 还是 `None`，均 **0 后台 OS 线程**）
+    /// 由外部既有协程（如 `omni-server` 30s 回收协程经 `spawn_blocking`）周期驱动 `evict_if_idle()`。
+    pub fn new_passive<F>(timeout: Option<Duration>, loader: F) -> Self
+    where
+        F: Fn() -> Option<T> + Send + Sync + 'static,
+    {
+        Self {
+            timeout,
+            created_at: Instant::now(),
+            last_accessed_ms: Arc::new(AtomicI64::new(0)),
+            state: Arc::new(RwLock::new(WatchdogState { item: None })),
+            loader: Arc::new(loader),
+            stop_signal: Arc::new(AtomicBool::new(false)),
+            loaded: Arc::new(AtomicBool::new(false)),
+            ever_loaded: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -2848,33 +2959,77 @@ impl<T: Send + Sync + 'static> GenericWatchdog<T> {
         Self::new(Duration::from_secs(300), loader)
     }
 
-    /// 获取或按需加载当前实例，并在原子锁保护下刷新最近访问时间戳
-    pub fn get_or_load(&self) -> Option<Arc<T>> {
-        // 快速读取路径：如果已经加载，快速获取只读锁返回，并刷新时间戳
+    #[inline]
+    fn refresh_last_accessed(&self) {
+        let now_ms = self.created_at.elapsed().as_millis().min(i64::MAX as u128) as i64;
+        self.last_accessed_ms.store(now_ms, Ordering::Release);
+    }
+
+    /// 注入外部已构建好的实例并标记为已加载（写锁内先置 item 与时间戳再 Release 标记）
+    pub fn install_loaded(&self, item: T) {
+        let old = {
+            let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+            let prev = guard.item.replace(Arc::new(item));
+            self.refresh_last_accessed();
+            self.ever_loaded.store(true, Ordering::Release);
+            self.loaded.store(true, Ordering::Release);
+            prev
+        };
+        drop(old);
+    }
+
+    /// 非阻塞快路径获取已加载实例（使用 `try_read()`，正在装载或驱逐持写锁时立即返 `None`，永不触发 loader）
+    pub fn get_if_loaded(&self) -> Option<Arc<T>> {
+        let guard = self.state.try_read().ok()?;
+        guard.item.as_ref().map(Arc::clone)
+    }
+
+    /// 无锁查询当前是否处于已装载状态
+    pub fn is_loaded_fast(&self) -> bool {
+        self.loaded.load(Ordering::Acquire)
+    }
+
+    /// 无锁查询是否曾成功装载过（仅首次成功后置 true，用于区分 cold_uninitialized 与 idle_evicted）
+    pub fn has_ever_loaded(&self) -> bool {
+        self.ever_loaded.load(Ordering::Acquire)
+    }
+
+    /// 获取或按需加载当前实例，返回 `(Arc<T>, created_now)`：
+    /// - 热路径仅持读锁并通过 `AtomicI64` 无锁刷新访问时间戳，彻底消除并发推理的写锁争用；
+    /// - 仅当当前调用在写锁下实际执行了 `loader()` 并成功装载时，`created_now` 才为 `true`。
+    pub fn get_or_load_with_created(&self) -> Option<(Arc<T>, bool)> {
+        // 快速读取路径：仅持读锁并无锁刷新最近访问时间戳
         {
-            let read = self.state.read().unwrap();
+            let read = self.state.read().unwrap_or_else(|e| e.into_inner());
             if let Some(ref it) = read.item {
                 let arc_item = Arc::clone(it);
-                drop(read);
-                // 刷新最近访问时间
-                self.state.write().unwrap().last_accessed = Instant::now();
-                return Some(arc_item);
+                self.refresh_last_accessed();
+                return Some((arc_item, false));
             }
         }
 
-        // 慢速加载路径：获取写锁，执行 loader 并原子写入 item 与当前时间戳
-        let mut write = self.state.write().unwrap();
+        // 慢速加载路径：获取写锁，执行 loader 并原子写入 item 与当前时间戳，再 Release 置位 loaded
+        let mut write = self.state.write().unwrap_or_else(|e| e.into_inner());
         if write.item.is_none() {
             if let Some(it) = (self.loader)() {
-                write.item = Some(Arc::new(it));
-                write.last_accessed = Instant::now();
+                let arc = Arc::new(it);
+                write.item = Some(Arc::clone(&arc));
+                self.refresh_last_accessed();
+                self.ever_loaded.store(true, Ordering::Release);
+                self.loaded.store(true, Ordering::Release);
+                Some((arc, true))
             } else {
-                return None;
+                None
             }
         } else {
-            write.last_accessed = Instant::now();
+            self.refresh_last_accessed();
+            write.item.clone().map(|arc| (arc, false))
         }
-        write.item.clone()
+    }
+
+    /// 获取或按需加载当前实例，并无锁刷新最近访问时间戳
+    pub fn get_or_load(&self) -> Option<Arc<T>> {
+        self.get_or_load_with_created().map(|(arc, _)| arc)
     }
 
     /// 执行闭包操作并自动维持访问心跳
@@ -2897,45 +3052,91 @@ impl<T: Send + Sync + 'static> GenericWatchdog<T> {
             .is_some()
     }
 
-    /// 刷新已常驻项的最后访问时间（未加载时不触发构建，仅续期并返回是否已加载）
+    /// 刷新已常驻项的最后访问时间（无锁快路径：未加载时不触发构建，仅续期并返回是否已加载）
     pub fn touch(&self) -> bool {
-        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
-        if guard.item.is_some() {
-            guard.last_accessed = Instant::now();
+        if self.loaded.load(Ordering::Acquire) {
+            self.refresh_last_accessed();
             true
         } else {
             false
         }
     }
 
-    /// 手动执行空闲驱逐检查（如超时则立即卸载并返回 true）
+    /// 手动/被动执行空闲驱逐检查：
+    /// - 若 `timeout` 为 `None`（禁用驱逐）直接返回 `false`；
+    /// - 无锁快检未超时直接返回；写锁内核验超时且 `Arc::strong_count == 1`（无在途推理持有句柄）；
+    /// - 先 `loaded.store(false, Release)` 再 `item.take()`，并将旧 `Arc` 移出写锁外析构。
     pub fn evict_if_idle(&self) -> bool {
-        let mut guard = self.state.write().unwrap();
-        if guard.item.is_some() && guard.last_accessed.elapsed() >= self.timeout {
-            guard.item = None;
-            return true;
+        let Some(timeout) = self.timeout else {
+            return false;
+        };
+        if !self.loaded.load(Ordering::Acquire) {
+            return false;
         }
-        false
+        if elapsed_since_offset_ms(
+            self.created_at,
+            self.last_accessed_ms.load(Ordering::Acquire),
+        ) < timeout
+        {
+            return false;
+        }
+        let dropped = {
+            let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref arc) = guard.item {
+                if elapsed_since_offset_ms(
+                    self.created_at,
+                    self.last_accessed_ms.load(Ordering::Acquire),
+                ) >= timeout
+                    && Arc::strong_count(arc) == 1
+                {
+                    self.loaded.store(false, Ordering::Release);
+                    guard.item.take()
+                } else {
+                    None
+                }
+            } else {
+                self.loaded.store(false, Ordering::Release);
+                None
+            }
+        };
+        let evicted = dropped.is_some();
+        drop(dropped);
+        evicted
     }
 
     /// 测试辅助：手动重置最后访问时间
     #[doc(hidden)]
     pub fn set_last_accessed_for_test(&self, time: Instant) {
-        self.state.write().unwrap().last_accessed = time;
+        let offset_ms = instant_to_offset_ms(self.created_at, time);
+        self.last_accessed_ms.store(offset_ms, Ordering::Release);
     }
 
     /// 测试辅助：直接强制卸载
     #[doc(hidden)]
     pub fn unload_now(&self) {
-        self.state.write().unwrap().item = None;
+        let dropped = {
+            let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+            self.loaded.store(false, Ordering::Release);
+            guard.item.take()
+        };
+        drop(dropped);
     }
 
     /// 测试辅助：手动直接设置内部已加载项
     #[doc(hidden)]
     pub fn set_item_for_test(&self, item: Option<Arc<T>>) {
-        let mut guard = self.state.write().unwrap();
-        guard.item = item;
-        guard.last_accessed = Instant::now();
+        let old = {
+            let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+            let is_some = item.is_some();
+            let prev = std::mem::replace(&mut guard.item, item);
+            self.refresh_last_accessed();
+            if is_some {
+                self.ever_loaded.store(true, Ordering::Release);
+            }
+            self.loaded.store(is_some, Ordering::Release);
+            prev
+        };
+        drop(old);
     }
 }
 
@@ -2981,8 +3182,140 @@ mod tests {
     #[test]
     fn test_model_tier_timeout() {
         assert_eq!(ModelTier::Tier1.idle_timeout(), None);
-        assert_eq!(ModelTier::Tier2.idle_timeout(), None);
+        // 若外部测试环境未覆写 OMNI_TIER2_IDLE_TIMEOUT_SECS，默认应为 600s
+        if std::env::var("OMNI_TIER2_IDLE_TIMEOUT_SECS").is_err() {
+            assert_eq!(ModelTier::Tier2.idle_timeout(), Some(Duration::from_secs(600)));
+        }
         assert_eq!(ModelTier::Tier3.idle_timeout(), Some(Duration::from_secs(300)));
+    }
+
+    #[test]
+    fn test_tier2_idle_timeout_from_str_cases() {
+        assert_eq!(
+            tier2_idle_timeout_from_str(None),
+            Some(Duration::from_secs(600))
+        );
+        assert_eq!(
+            tier2_idle_timeout_from_str(Some("")),
+            Some(Duration::from_secs(600))
+        );
+        assert_eq!(tier2_idle_timeout_from_str(Some("0")), None);
+        assert_eq!(
+            tier2_idle_timeout_from_str(Some("1")),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            tier2_idle_timeout_from_str(Some("86400")),
+            Some(Duration::from_secs(86_400))
+        );
+        assert_eq!(
+            tier2_idle_timeout_from_str(Some("86401")),
+            Some(Duration::from_secs(600))
+        );
+        assert_eq!(
+            tier2_idle_timeout_from_str(Some("-5")),
+            Some(Duration::from_secs(600))
+        );
+        assert_eq!(
+            tier2_idle_timeout_from_str(Some("not-a-number")),
+            Some(Duration::from_secs(600))
+        );
+    }
+
+    #[test]
+    fn test_generic_watchdog_passive_lifecycle_and_inflight_protection() {
+        use std::sync::atomic::AtomicUsize;
+
+        let load_count = Arc::new(AtomicUsize::new(0));
+        let lc = Arc::clone(&load_count);
+        let wd = GenericWatchdog::<String>::new_passive(
+            Some(Duration::from_millis(50)),
+            move || {
+                let n = lc.fetch_add(1, Ordering::SeqCst) + 1;
+                Some(format!("loaded-{n}"))
+            },
+        );
+
+        // 初始态：未加载且从未加载过
+        assert!(!wd.is_loaded_fast());
+        assert!(!wd.has_ever_loaded());
+        assert!(wd.get_if_loaded().is_none());
+        assert!(!wd.evict_if_idle());
+
+        // 首次加载
+        let held = wd.get_or_load().expect("should load");
+        assert_eq!(held.as_str(), "loaded-1");
+        assert!(wd.is_loaded_fast());
+        assert!(wd.has_ever_loaded());
+        assert!(wd.get_if_loaded().is_some());
+
+        // 在途引用持有（strong_count > 1）：即便超时也不得驱逐
+        wd.set_last_accessed_for_test(Instant::now() - Duration::from_secs(10));
+        assert!(!wd.evict_if_idle(), "在途 strong_count > 1 必须跳过驱逐");
+        assert!(wd.is_loaded_fast());
+
+        // 释放外部引用后，驱逐成功；is_loaded_fast=false 且 has_ever_loaded=true
+        drop(held);
+        assert!(wd.evict_if_idle(), "空闲且无在途引用应成功驱逐");
+        assert!(!wd.is_loaded_fast());
+        assert!(wd.has_ever_loaded());
+        assert!(wd.get_if_loaded().is_none());
+        assert!(!wd.evict_if_idle(), "重复驱逐应幂等返回 false");
+
+        // 再次按需重载
+        let reloaded = wd.get_or_load().expect("should reload");
+        assert_eq!(reloaded.as_str(), "loaded-2");
+        assert!(wd.is_loaded_fast());
+        assert!(wd.has_ever_loaded());
+        assert_eq!(load_count.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn test_generic_watchdog_get_if_loaded_nonblocking_under_write_lock() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+
+        let wd = Arc::new(GenericWatchdog::<String>::new_passive(
+            Some(Duration::from_secs(600)),
+            move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.lock().unwrap().recv();
+                Some("slow-model".to_string())
+            },
+        ));
+
+        let wd_bg = Arc::clone(&wd);
+        let handle = std::thread::spawn(move || wd_bg.get_or_load());
+
+        // 等待后台线程进入 loader（此时写锁已被占用）
+        entered_rx.recv().expect("loader should start");
+
+        let t0 = Instant::now();
+        let probe = wd.get_if_loaded();
+        let elapsed = t0.elapsed();
+        assert!(probe.is_none(), "写锁占用期间 get_if_loaded 必须立即返回 None");
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "get_if_loaded 不得阻塞等待写锁，实际耗时 {:?}",
+            elapsed
+        );
+
+        let _ = release_tx.send(());
+        let loaded = handle.join().unwrap().expect("loader should finish");
+        assert_eq!(loaded.as_str(), "slow-model");
+        assert!(wd.get_if_loaded().is_some());
+    }
+
+    #[test]
+    fn test_generic_watchdog_passive_none_timeout_never_evicts() {
+        let wd = GenericWatchdog::<String>::new_passive(None, || Some("pinned".to_string()));
+        wd.install_loaded("pinned".to_string());
+        assert!(wd.is_loaded_fast());
+        assert!(wd.has_ever_loaded());
+        wd.set_last_accessed_for_test(Instant::now() - Duration::from_secs(99_999));
+        assert!(!wd.evict_if_idle(), "timeout=None 禁用驱逐时永不驱逐");
+        assert!(wd.is_loaded_fast());
     }
 
     #[test]
@@ -3063,6 +3396,8 @@ mod tests {
         assert_eq!(*item1, "model_v0");
         assert!(watchdog.is_loaded());
         assert_eq!(load_count.load(Ordering::SeqCst), 1);
+        // 释放调用方持有的 Arc 句柄（strong_count 归 1），再验证空闲驱逐
+        drop(item1);
 
         // 模拟超时：重置最后访问时间为 200ms 前
         watchdog.set_last_accessed_for_test(Instant::now() - Duration::from_millis(200));

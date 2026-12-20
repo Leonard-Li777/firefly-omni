@@ -159,6 +159,7 @@ impl AppState {
             user_data_dir,
             master_db_path,
             target_vectors_dir,
+            gemma_text_state: omni_pro::OmniVisionEngine::gemma_text_state().to_string(),
         }
     }
 
@@ -771,7 +772,10 @@ async fn engine_warmup_handler(
 
             if is_gemma {
                 match omni_pro::OmniVisionEngine::warmup_gemma_text() {
-                    Ok(_) => text_ready = true,
+                    Ok(_) => {
+                        text_ready = true;
+                        state_clone.publish_status_event("ok");
+                    }
                     Err(e) => warnings.push(format!("gemma_text_warmup_failed: {e}")),
                 }
             } else {
@@ -976,6 +980,7 @@ async fn health_handler(
         "domainMatrix": omni_pro::vision::domain_matrix_health(),
         "tagger": omni_pro::vision::tagger_slots_health(),
     });
+    let gemma_text_state = omni_pro::OmniVisionEngine::gemma_text_state();
     Json(serde_json::json!({
         "status": "ok",
         "server": "firefly-omni",
@@ -988,6 +993,9 @@ async fn health_handler(
         "omwAvailable": omw_available,
         "omwSource": omw_source_label,
         "graphReady": graph_ready,
+        // Spec §2 S4：EmbeddingGemma 文本塔运行态三态（只读 O(1) 探测，严禁触发加载）
+        "gemma_text_state": gemma_text_state,
+        "gemma_text_ready": gemma_text_state == "loaded",
         // 工单 10：CLIP 文本塔探活五字段（只读探测，不加载模型）
         "clipText": clip_text_health(query.lang.as_deref()),
         // 规则资产装配状态（fail-closed 可观测出口）
@@ -1787,11 +1795,12 @@ async fn start_server_inner(
     });
 
     let initial_policies = routes::taxonomy::load_dimension_policies_from_db(db_path.as_deref());
-    // 使用 NativeRuntimeBinder 固化：先 Sherpa 运行时 A（SetDllDirectoryW），后 OmniOrtRuntime 运行时 B
+    // 使用 NativeRuntimeBinder 固化：先 Sherpa 运行时 A（SetDllDirectoryW + M-3 DLL 双钉），后 OmniOrtRuntime 运行时 B；
+    // Spec §2 S3：启动期仅扫描模型目录并完成 DLL 双钉，严禁同步加载 SenseVoice/CED/VAD ONNX 会话。
     let explicit_onnx_dir = layout.as_ref().map(|l| l.native_onnx_lib_dir());
     let (sherpa_raw, ort_init_res) = omni_core::ort_runtime::NativeRuntimeBinder::bind_all_with(
         explicit_onnx_dir.as_deref(),
-        |dir| SherpaManager::new_with_onnx_dir(dir),
+        |dir| SherpaManager::new_deferred_with_onnx_dir(dir),
     );
     let sherpa = Arc::new(sherpa_raw);
     if let Err(err) = ort_init_res {
@@ -1867,10 +1876,14 @@ async fn start_server_inner(
         shutdown_tx,
     };
 
-    // Spec §2.1：后台定时回收空闲超时（45s）的主库只读 SQLite 连接，
-    // 确保持久无新请求时 Windows 文件句柄仍可主动 Drop，避免仅靠下次请求惰性回收。
+    // Spec §2.1 & Spec §2 S3/S4：复用单条 30s 后台定时协程（0 新增 OS 线程）：
+    // 1) 回收空闲超时（45s）的主库只读 SQLite 连接，确保 Windows 文件句柄主动 Drop；
+    // 2) 通过 spawn_blocking 驱动 SherpaManager（S3）与 Gemma 文本塔 Tier 2（S4）被动空闲回收，
+    //    Gemma 发生回收时通过 SSE 广播 gemma_text_state = "idle_evicted"。
     {
         let pool_for_reaper = state.taxonomy_read_pool.clone();
+        let sherpa_for_reaper = state.sherpa.clone();
+        let state_for_reaper = state.clone();
         let mut shutdown_rx = state.shutdown_tx.subscribe();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
@@ -1882,6 +1895,33 @@ async fn start_server_inner(
                         let evicted = pool_for_reaper.evict_expired();
                         if evicted > 0 {
                             tracing::debug!("[TaxonomyReadPool] 后台定时回收空闲只读连接: {} 条", evicted);
+                        }
+                        let sherpa_tick = sherpa_for_reaper.clone();
+                        let tier2_res = tokio::task::spawn_blocking(move || {
+                            let timeout = omni_core::ModelTier::Tier2.idle_timeout();
+                            let sherpa_freed = sherpa_tick.evict_if_idle(timeout);
+                            let gemma_evicted = omni_pro::OmniVisionEngine::evict_gemma_text_if_idle();
+                            (sherpa_freed, gemma_evicted)
+                        })
+                        .await;
+                        match tier2_res {
+                            Ok((sherpa_freed, gemma_evicted)) => {
+                                if sherpa_freed > 0 {
+                                    tracing::info!(
+                                        "[Tier2Reaper] 已回收空闲 Sherpa ONNX 会话 {} 个",
+                                        sherpa_freed
+                                    );
+                                }
+                                if gemma_evicted {
+                                    tracing::info!(
+                                        "[Tier2Reaper] EmbeddingGemma 文本塔空闲回收完成，广播 SSE 状态 idle_evicted"
+                                    );
+                                    state_for_reaper.publish_status_event("ok");
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!("[Tier2Reaper] 后台空闲回收 spawn_blocking 异常: {err}");
+                            }
                         }
                     }
                     changed = shutdown_rx.changed() => {
@@ -1933,6 +1973,7 @@ async fn start_server_inner(
     // 当启动配置为 gemma_unified 时，后台非阻塞预热 EmbeddingGemma 文本塔，
     // 消除首次 /api/v1/vector/batch-embed-text 触发 174MB 加密塔冷解密导致的调用方 Abort 超时
     if is_pro_build && state.config.lock().unwrap().embedding_profile == "gemma_unified" {
+        let state_gemma = state.clone();
         tokio::spawn(async move {
             let start = std::time::Instant::now();
             match tokio::task::spawn_blocking(omni_pro::OmniVisionEngine::warmup_gemma_text).await {
@@ -1941,6 +1982,7 @@ async fn start_server_inner(
                         "EmbeddingGemma 文本塔启动后台预热完成 (耗时 {:.2}s)",
                         start.elapsed().as_secs_f32()
                     );
+                    state_gemma.publish_status_event("ok");
                 }
                 Ok(Err(err)) => {
                     tracing::debug!("[OmniServer] EmbeddingGemma 文本塔启动后台预热跳过/未就绪: {err}");
@@ -8359,6 +8401,7 @@ fn normalize_embedding_dim(profile: &str, requested: Option<usize>, configured_m
 #[serde(rename_all = "camelCase")]
 pub struct SearchClusterResponse {
     pub success: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<omni_pro::search::ClusterTreeResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_key: Option<String>,
@@ -8366,6 +8409,13 @@ pub struct SearchClusterResponse {
     pub cache_hit: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_miss: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(rename = "gemma_text_state", skip_serializing_if = "Option::is_none")]
+    pub gemma_text_state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
@@ -8552,6 +8602,7 @@ fn enrich_clusters_with_l1_l2_naming(
 /// 约束层次聚类多级目录自动归档: POST /api/search/cluster
 async fn search_cluster_handler(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<SearchClusterRequest>,
 ) -> (StatusCode, Json<SearchClusterResponse>) {
     let search = state.search.clone();
@@ -8563,6 +8614,63 @@ async fn search_cluster_handler(
         let cfg = state.config.lock().unwrap();
         (cfg.embedding_profile.clone(), cfg.mrl_dimension)
     };
+    let resolved_profile = req
+        .embedding_profile
+        .clone()
+        .filter(|p| !p.trim().is_empty())
+        .unwrap_or_else(|| configured_profile.clone());
+    let is_gemma_request = resolved_profile.contains("gemma");
+    let skip_if_evicted = headers
+        .get("x-omni-skip-if-evicted")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim() == "1")
+        .unwrap_or(false);
+
+    // Spec §2 S4：携带 X-Omni-Skip-If-Evicted: 1 的后台轮询，若 Gemma 文本塔未加载则 O(1) 非阻塞跳过，
+    // 绝不唤醒 600MB 文本塔，且响应体严禁包含 result / clusters 字段（防前端静默覆盖为空聚类）
+    if skip_if_evicted && is_gemma_request {
+        let state_snap = omni_pro::OmniVisionEngine::gemma_text_state();
+        if !omni_pro::OmniVisionEngine::is_gemma_text_loaded_nonblocking() && state_snap != "loaded"
+        {
+            return (
+                StatusCode::OK,
+                Json(SearchClusterResponse {
+                    success: true,
+                    result: None,
+                    cache_key: None,
+                    cache_hit: None,
+                    cache_miss: None,
+                    skipped: Some(true),
+                    reason: Some("gemma_text_not_loaded".to_string()),
+                    gemma_text_state: Some(state_snap.to_string()),
+                    error: None,
+                }),
+            );
+        }
+    }
+
+    // Spec §2 S4：前台用户请求（不带 skip header）若当前文本塔已空闲回收/未加载，
+    // 派发独立后台唤醒任务（不随客户端 HTTP 断连取消），加载完成后通过 SSE 广播 loaded。
+    if !skip_if_evicted
+        && is_gemma_request
+        && !omni_pro::OmniVisionEngine::is_gemma_text_loaded_nonblocking()
+    {
+        let state_wakeup = state.clone();
+        tokio::spawn(async move {
+            match tokio::task::spawn_blocking(omni_pro::OmniVisionEngine::warmup_gemma_text).await {
+                Ok(Ok(_)) => {
+                    state_wakeup.publish_status_event("ok");
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!("[HAC] 前台聚类后台唤醒 Gemma 文本塔失败: {err}");
+                }
+                Err(join_err) => {
+                    tracing::warn!("[HAC] 前台聚类后台唤醒 Gemma 任务异常中止: {join_err}");
+                }
+            }
+        });
+    }
+
     let (mut cancel_guard, cancel_flag) = CancelOnDrop::new();
 
     let res = tokio::task::spawn_blocking(move || -> anyhow::Result<ClusterTaskOutcome> {
@@ -9057,6 +9165,13 @@ async fn search_cluster_handler(
                     cache_key: outcome.cache_key,
                     cache_hit: Some(outcome.cache_hit),
                     cache_miss: None,
+                    skipped: None,
+                    reason: None,
+                    gemma_text_state: if is_gemma_request {
+                        Some(omni_pro::OmniVisionEngine::gemma_text_state().to_string())
+                    } else {
+                        None
+                    },
                     error: None,
                 }),
             )
@@ -9069,6 +9184,9 @@ async fn search_cluster_handler(
                 cache_key: None,
                 cache_hit: Some(false),
                 cache_miss: Some(true),
+                skipped: None,
+                reason: None,
+                gemma_text_state: None,
                 error: Some(miss_code),
             }),
         ),
@@ -9082,6 +9200,9 @@ async fn search_cluster_handler(
                     cache_key: None,
                     cache_hit: None,
                     cache_miss: None,
+                    skipped: None,
+                    reason: None,
+                    gemma_text_state: None,
                     error: Some("CLUSTER_CANCELLED".to_string()),
                 }),
             )
@@ -9094,6 +9215,9 @@ async fn search_cluster_handler(
                 cache_key: None,
                 cache_hit: None,
                 cache_miss: None,
+                skipped: None,
+                reason: None,
+                gemma_text_state: None,
                 error: Some(e.to_string()),
             }),
         ),
@@ -9105,6 +9229,9 @@ async fn search_cluster_handler(
                 cache_key: None,
                 cache_hit: None,
                 cache_miss: None,
+                skipped: None,
+                reason: None,
+                gemma_text_state: None,
                 error: Some(format!("Task panic: {e}")),
             }),
         ),
@@ -12182,4 +12309,76 @@ fn is_skippable_video_chunk_vector(chunk: &omni_core::OmniVideoChunk) -> bool {
         norm_sq += (v as f64) * (v as f64);
     }
     !norm_sq.is_finite() || norm_sq.sqrt() <= 1e-6
+}
+
+#[cfg(test)]
+mod tier2_gemma_cluster_skip_tests {
+    use super::*;
+
+    #[test]
+    fn skipped_cluster_response_omits_result_and_clusters() {
+        let resp = SearchClusterResponse {
+            success: true,
+            result: None,
+            cache_key: None,
+            cache_hit: None,
+            cache_miss: None,
+            skipped: Some(true),
+            reason: Some("gemma_text_not_loaded".to_string()),
+            gemma_text_state: Some("idle_evicted".to_string()),
+            error: None,
+        };
+        let val = serde_json::to_value(&resp).expect("serialize SearchClusterResponse");
+        let obj = val.as_object().expect("json object");
+        assert_eq!(obj.get("success").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(obj.get("skipped").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(
+            obj.get("reason").and_then(|v| v.as_str()),
+            Some("gemma_text_not_loaded")
+        );
+        assert_eq!(
+            obj.get("gemma_text_state").and_then(|v| v.as_str()),
+            Some("idle_evicted")
+        );
+        assert!(
+            !obj.contains_key("result"),
+            "skipped: true 响应绝不可包含 result 字段"
+        );
+        assert!(
+            !obj.contains_key("clusters"),
+            "skipped: true 响应绝不可包含 clusters 字段"
+        );
+    }
+
+    #[test]
+    fn status_event_serializes_gemma_text_state_snake_case_and_defaults_cold() {
+        let legacy = r#"{
+            "status": "ok",
+            "pid": 1,
+            "instanceId": "inst-1",
+            "revision": 2,
+            "port": 38200,
+            "version": "1.0.0",
+            "profile": "gemma_unified",
+            "mrlDimension": 512,
+            "userDataDir": null,
+            "masterDbPath": null,
+            "targetVectorsDir": null
+        }"#;
+        let parsed: OmniStatusEvent =
+            serde_json::from_str(legacy).expect("legacy OmniStatusEvent");
+        assert_eq!(parsed.gemma_text_state, "cold_uninitialized");
+
+        let mut updated = parsed;
+        updated.gemma_text_state = "idle_evicted".to_string();
+        let serialized = serde_json::to_value(&updated).expect("serialize OmniStatusEvent");
+        assert_eq!(
+            serialized.get("gemma_text_state").and_then(|v| v.as_str()),
+            Some("idle_evicted")
+        );
+        assert!(
+            serialized.get("gemmaTextState").is_none(),
+            "gemma_text_state 必须严格保持 snake_case"
+        );
+    }
 }

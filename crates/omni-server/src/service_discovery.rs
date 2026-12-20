@@ -21,7 +21,11 @@ pub const OMNI_SERVICE_ID: &str = "firefly-omni-server";
 /// Windows 文件锁指数退避序列（ms），与 TS 侧 ServiceDiscoveryFile 对齐
 pub const WINDOWS_LOCK_BACKOFFS_MS: [u64; 5] = [20, 40, 80, 160, 320];
 
-/// Omni SSE 状态事件载荷（跨语言 JSON 契约，camelCase）
+fn default_gemma_text_state() -> String {
+    "cold_uninitialized".to_string()
+}
+
+/// Omni SSE 状态事件载荷（跨语言 JSON 契约，camelCase；`gemma_text_state` 按 Spec §2 S4 保持 snake_case）
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OmniStatusEvent {
@@ -37,6 +41,9 @@ pub struct OmniStatusEvent {
     pub user_data_dir: Option<String>,
     pub master_db_path: Option<String>,
     pub target_vectors_dir: Option<String>,
+    /// EmbeddingGemma 文本塔运行态三态："cold_uninitialized" | "loaded" | "idle_evicted"
+    #[serde(rename = "gemma_text_state", default = "default_gemma_text_state")]
+    pub gemma_text_state: String,
 }
 
 /// 实例级服务发现文件 Schema V1（与 TS 侧 ServiceDiscoveryFileV1 对齐）

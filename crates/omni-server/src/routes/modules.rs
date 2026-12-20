@@ -132,13 +132,13 @@ pub async fn post_module_session_handler(
             let sherpa = state.sherpa.clone();
             match tokio::task::spawn_blocking(move || {
                 if sherpa.is_asr_ready() {
-                    return Ok(ASR_SENSEVOICE_RELEASED_BYTES);
+                    return Ok(sherpa.estimated_resident_bytes().max(ASR_SENSEVOICE_RELEASED_BYTES));
                 }
                 if !sherpa.is_asr_installed() {
                     return Err("MODULE_NOT_INSTALLED".to_string());
                 }
                 if sherpa.ensure_recognizer() {
-                    Ok(ASR_SENSEVOICE_RELEASED_BYTES)
+                    Ok(sherpa.estimated_resident_bytes().max(ASR_SENSEVOICE_RELEASED_BYTES))
                 } else {
                     Err("ASR_LOAD_FAILED".to_string())
                 }
@@ -282,14 +282,19 @@ pub async fn delete_module_session_handler(
                 ),
             }
         }
+        // 显式按 SherpaManager 音频群组全量 4 槽排空（recognizer / vad_config / denoiser / tagger）
         "asr-sensevoice-onnx" => {
             let sherpa = state.sherpa.clone();
             match tokio::task::spawn_blocking(move || {
-                if !sherpa.is_asr_ready() {
+                if !sherpa.has_any_loaded_session() {
                     return (0u64, Some("module_already_unloaded".to_string()));
                 }
-                sherpa.drop_session();
-                (ASR_SENSEVOICE_RELEASED_BYTES, None)
+                let released_bytes = sherpa.drop_session();
+                if released_bytes == 0 {
+                    (0u64, Some("module_already_unloaded".to_string()))
+                } else {
+                    (released_bytes, None)
+                }
             })
             .await
             {
@@ -390,16 +395,15 @@ pub async fn get_module_session_status_handler(
             );
             (loaded, if loaded { POCKET_CPU_RELEASED_BYTES } else { 0 })
         }
+        // 群组驻留/休眠对账覆盖全部 4 音频槽位，避免仅 denoiser/tagger 驻留时休眠协调器误判已清空
         "asr-sensevoice-onnx" => {
-            let loaded = state.sherpa.is_asr_ready();
-            (
-                loaded,
-                if loaded {
-                    ASR_SENSEVOICE_RELEASED_BYTES
-                } else {
-                    0
-                },
-            )
+            let loaded = state.sherpa.has_any_loaded_session();
+            let resident_bytes = if loaded {
+                state.sherpa.estimated_resident_bytes()
+            } else {
+                0
+            };
+            (loaded, resident_bytes)
         }
         "tts-m5-onnx" => {
             let loaded = state.m5.is_ready();
@@ -441,5 +445,18 @@ mod tests {
         assert!(!HIBERNATABLE_MODULE_IDS.contains(&"bekko"));
         assert!(!HIBERNATABLE_MODULE_IDS.contains(&"fts5"));
         assert!(!HIBERNATABLE_MODULE_IDS.contains(&"unknown-module"));
+    }
+
+    #[tokio::test]
+    async fn test_modules_asr_deferred_status_and_drain_returns_zero() {
+        let sherpa = std::sync::Arc::new(omni_pro::SherpaManager::new_deferred_with_onnx_dir(None));
+        assert!(!sherpa.has_any_loaded_session());
+        assert_eq!(sherpa.estimated_resident_bytes(), 0);
+        // 延迟初始化未加载任何槽位时，drop_session 在 spawn_blocking 中返回 0
+        let sherpa_clone = sherpa.clone();
+        let released = tokio::task::spawn_blocking(move || sherpa_clone.drop_session())
+            .await
+            .unwrap();
+        assert_eq!(released, 0);
     }
 }

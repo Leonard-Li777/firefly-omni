@@ -73,11 +73,24 @@ mupdf-sys = { path = "crates/mupdf-sys" }
 usearch = { path = "omni-pro/vendor/usearch" }
 
 [profile.release]
-opt-level = "z"
+opt-level = 2
 lto = "fat"
 codegen-units = 1
 panic = "unwind"
 strip = true
+
+# 计算密集核心 crate 精准提级至 opt-level = 3（恢复 SIMD/AVX2 向量化与热点内联）
+[profile.release.package.omni-vision]
+opt-level = 3
+
+[profile.release.package.omni-text]
+opt-level = 3
+
+[profile.release.package.ffp-crypto]
+opt-level = 3
+
+[profile.release.package.omni-pro]
+opt-level = 3
 
 # 开发与 watch 模式：加速第三方依赖执行速度（让 debug 版 exe 跑得飞快且保持快速增量编译）
 [profile.dev]
@@ -100,6 +113,24 @@ opt-level = 2
 opt-level = 2
 
 [profile.dev.package.omni-core]
+opt-level = 2
+
+[profile.dev.package.ffp-crypto]
+opt-level = 2
+
+[profile.dev.package.omni-text]
+opt-level = 2
+
+[profile.dev.package.omni-geo]
+opt-level = 2
+
+[profile.dev.package.omni-extract]
+opt-level = 2
+
+[profile.dev.package.omni-cleanup]
+opt-level = 2
+
+[profile.dev.package.omni-cover]
 opt-level = 2
 
 # 快速 release 测试 profile：保留优化，使用 thin LTO 与 16 并行 codegen 大幅缩短生成 exe 耗时

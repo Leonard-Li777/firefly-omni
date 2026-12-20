@@ -1226,6 +1226,18 @@ pub mod vision {
             false
         }
 
+        pub fn gemma_text_state() -> &'static str {
+            "cold_uninitialized"
+        }
+
+        pub fn evict_gemma_text_if_idle() -> bool {
+            false
+        }
+
+        pub fn is_gemma_text_loaded_nonblocking() -> bool {
+            false
+        }
+
         pub fn warmup_ocr(_model_size: &str) -> bool {
             false
         }
@@ -3386,6 +3398,18 @@ pub mod audio {
         }
         pub fn new_with_onnx_dir(_onnx_dir: Option<&std::path::Path>) -> Self {
             Self
+        }
+        pub fn new_deferred_with_onnx_dir(_onnx_dir: Option<&std::path::Path>) -> Self {
+            Self
+        }
+        pub fn evict_if_idle(&self, _timeout: Option<std::time::Duration>) -> usize {
+            0
+        }
+        pub fn has_any_loaded_session(&self) -> bool {
+            false
+        }
+        pub fn estimated_resident_bytes(&self) -> u64 {
+            0
         }
         pub fn denoise(&self, _samples: &[f32], _sample_rate: i32) -> Vec<f32> {
             Vec::new()

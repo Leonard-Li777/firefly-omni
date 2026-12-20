@@ -4,7 +4,10 @@ pub mod key;
 pub mod payload;
 pub mod decrypt;
 
-pub use decrypt::{decrypt_ffpc_bytes, decrypt_ffpc_payload, decrypt_v2_stream};
+pub use decrypt::{
+    decrypt_ffpc_bytes, decrypt_ffpc_payload, decrypt_ffpc_vec, decrypt_v2_stream,
+    decrypt_v2_stream_in_place,
+};
 pub use error::FfpError;
 pub use header::{
     build_v2_header_bytes, compute_canonical_siblings_digest, parse_v2_header,
