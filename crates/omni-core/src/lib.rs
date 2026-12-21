@@ -1152,6 +1152,14 @@ pub struct AudioTranscribeRequest {    pub file_path: String,
     pub duration_seconds: Option<u32>,
 }
 
+/// 单条带精确时间戳的音频转录分段（VAD 切分 + SenseVoice 识别）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AudioTranscribeSegment {
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub text: String,
+}
+
 /// 单指标音频转录响应
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AudioTranscribeResponse {
@@ -1168,6 +1176,9 @@ pub struct AudioTranscribeResponse {
     /// 本次音频转录是否因 duration_seconds 上限被截断（旧版 JSON 缺省反序列化为 false）
     #[serde(default)]
     pub truncated: bool,
+    /// 按 VAD 精确时间戳切分的逐句 ASR 字幕数据（旧版 JSON 缺省反序列化为空数组）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub segments: Vec<AudioTranscribeSegment>,
 }
 
 /// 音频转标准格式请求 (16kHz Mono PCM WAV + 降噪): POST /api/audio/convert

@@ -3346,11 +3346,20 @@ pub mod audio {
     }
 
     #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct SenseVoiceTimedSegment {
+        pub start_sec: f64,
+        pub end_sec: f64,
+        pub text: String,
+    }
+
+    #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
     pub struct SenseVoiceResult {
         pub text: String,
         pub lang: Option<String>,
         pub emotion: Option<String>,
         pub audio_events: Vec<String>,
+        #[serde(default)]
+        pub segments: Vec<SenseVoiceTimedSegment>,
     }
 
     pub fn normalize_ced_audio_event(_raw_event: &str) -> String {

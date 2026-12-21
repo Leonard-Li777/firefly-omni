@@ -17,6 +17,7 @@ use omni_core::{
         LAYER_FALLBACK_PHYSICAL,
     },
     AudioConvertRequest, AudioConvertResponse, AudioTranscribeRequest, AudioTranscribeResponse,
+    AudioTranscribeSegment,
     DuplicateFixRequest, DuplicateFixResponse, DuplicateScanRequest, DuplicateScanResponse,
     FsAdsRequest, FsAdsResponse, OmniConfig, OmniExtractionResult, OmniPerceptionBenchmark,
     OmniPerceptionRequest, OmniPerceptionResult, RequestOverrideProvider, RequestOverrides,
@@ -9357,6 +9358,20 @@ async fn audio_transcribe_handler(
         }
     }
 
+    let segments: Vec<AudioTranscribeSegment> = sv_opt
+        .as_ref()
+        .map(|s| {
+            s.segments
+                .iter()
+                .map(|seg| AudioTranscribeSegment {
+                    start_sec: seg.start_sec,
+                    end_sec: seg.end_sec,
+                    text: seg.text.clone(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
     let duration_ms = t_start.elapsed().as_millis() as u64;
     Ok(Json(AudioTranscribeResponse {
         file_path,
@@ -9367,6 +9382,7 @@ async fn audio_transcribe_handler(
         duration_ms,
         audio_duration_sec,
         truncated,
+        segments,
     }))
 }
 
