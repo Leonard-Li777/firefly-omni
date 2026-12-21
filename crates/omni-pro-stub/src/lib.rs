@@ -3463,7 +3463,9 @@ pub mod audio {
         pub fn tag_audio(&self, _samples: &[f32], _sample_rate: i32, _top_k: usize) -> Vec<String> {
             Vec::new()
         }
-        pub fn drop_session(&self) {}
+        pub fn drop_session(&self) -> u64 {
+            0
+        }
         pub fn unload(&self) {}
         pub fn is_asr_ready(&self) -> bool {
             false
