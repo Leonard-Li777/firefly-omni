@@ -26,6 +26,7 @@ fn setup_test_app() -> Router {
         taxonomy_read_pool: Arc::new(omni_server::routes::taxonomy::TaxonomyReadPool::new()),
         taxonomy_tree_cache: Arc::new(omni_server::routes::taxonomy::TaxonomyTreeCache::default()),
         sherpa: Arc::new(omni_server::SherpaManager::new()),
+        asr_gate: Arc::new(omni_server::routes::asr_cues::AsrPriorityGate::new()),
         moss: Arc::new(omni_server::MossTtsManager::new()),
         m5: Arc::new(omni_server::M5TtsManager::new()),
         anchor_cache: Arc::new(omni_core::anchor_cache::AnchorCache::default()),

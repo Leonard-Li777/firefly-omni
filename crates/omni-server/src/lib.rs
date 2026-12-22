@@ -103,6 +103,8 @@ pub struct AppState {
     pub taxonomy_tree_cache: Arc<routes::taxonomy::TaxonomyTreeCache>,
     /// Sherpa-ONNX 全栈音频 AI 管理引擎 (SenseVoice ASR / Silero VAD / GTCRN 降噪 / CED-mini 打标)
     pub sherpa: Arc<SherpaManager>,
+    /// 全局统一 ASR 优先级单席门控（`P0_REALTIME > P1_USER_IMMEDIATE > MAIN_QUEUE > P2_BACKGROUND`）
+    pub asr_gate: Arc<routes::asr_cues::AsrPriorityGate>,
     /// MOSS-TTS 48kHz RVQ-16 自包含音色管理与合成引擎
     pub moss: Arc<MossTtsManager>,
     /// M5-TTS 24kHz 轻量极速语音合成引擎 (51 预置音色)
@@ -324,6 +326,8 @@ pub fn create_app_router(state: AppState) -> Router {
             ));
         router = router
             .merge(protected_perception_routes)
+            .route("/api/audio/asr-cues", post(routes::asr_cues::post_asr_cues_handler))
+            .route("/api/audio/asr-cues/cancel", post(routes::asr_cues::post_asr_cues_cancel_handler))
             .route("/api/audio/transcribe", post(audio_transcribe_handler))
             .route("/api/audio/convert", post(audio_convert_handler))
             .route("/api/audio/analyze-voice", post(audio_analyze_voice_handler))
@@ -1841,6 +1845,7 @@ async fn start_server_inner(
         taxonomy_read_pool: Arc::new(routes::taxonomy::TaxonomyReadPool::new()),
         taxonomy_tree_cache: Arc::new(routes::taxonomy::TaxonomyTreeCache::default()),
         sherpa,
+        asr_gate: Arc::new(routes::asr_cues::AsrPriorityGate::new()),
         moss,
         m5,
         anchor_cache: Arc::new(omni_core::anchor_cache::AnchorCache::default()),
@@ -4742,6 +4747,7 @@ async fn perceive_file_handler(
             let run_audio_branch = |duration_seconds: u32, need_probe_audio_meta: bool| {
                 let file_path_for_audio = file_path.clone();
                 let sherpa_engine = state.sherpa.clone();
+                let asr_gate = state.asr_gate.clone();
                 let asr_cancel = asr_cancel.clone();
                 let perceive_timeout_sec = req.perceive_timeout_sec;
                 async move {
@@ -4775,107 +4781,42 @@ async fn perceive_file_handler(
                         None => None,
                     };
 
-                    // 音频 ASR 独立单席门控（与 VIDEO_VISUAL_PIPELINE_SEMAPHORE 彻底物理隔离），
-                    // OwnedSemaphorePermit 移入 spawn_blocking 闭包直至后台线程自然退出，严禁提前释放导致双跑。
-                    static AUDIO_ASR_PIPELINE_SEMAPHORE: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
-                        std::sync::OnceLock::new();
-                    let sem = std::sync::Arc::clone(
-                        AUDIO_ASR_PIPELINE_SEMAPHORE
-                            .get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1))),
-                    );
-                    let t_q = std::time::Instant::now();
-                    let permit = tokio::select! {
-                        biased;
-                        _ = asr_cancel.cancelled_async() => {
-                            return AudioAsrBranchOutput {
-                                queue_wait_ms: Some(t_q.elapsed().as_millis() as u64),
-                                cancelled: true,
-                                ..Default::default()
-                            };
-                        }
-                        _ = async {
-                            match deadline {
-                                Some(dl) => tokio::time::sleep_until(dl).await,
-                                None => std::future::pending::<()>().await,
-                            }
-                        } => {
-                            asr_cancel.cancel();
-                            return AudioAsrBranchOutput {
-                                queue_wait_ms: Some(t_q.elapsed().as_millis() as u64),
-                                cancelled: true,
-                                ..Default::default()
-                            };
-                        }
-                        res = sem.acquire_owned() => match res {
-                            Ok(p) => p,
-                            Err(_) => {
-                                return AudioAsrBranchOutput {
-                                    queue_wait_ms: Some(t_q.elapsed().as_millis() as u64),
-                                    cancelled: true,
-                                    ..Default::default()
-                                };
-                            }
-                        }
-                    };
-                    let queue_wait_ms = t_q.elapsed().as_millis() as u64;
-
                     let t_audio = std::time::Instant::now();
-                    let cancel_flag_for_asr = asr_cancel.flag();
-                    // spawn_blocking: 纯内存管道解码 + 纯内存 GTCRN 降噪 + VAD + SenseVoice ASR (带语言/情感解析) + CED-mini 打标
-                    let mut handle = tokio::task::spawn_blocking(move || {
-                        let _audio_permit = permit;
-                        if cancel_flag_for_asr.load(std::sync::atomic::Ordering::Relaxed) {
-                            return (None, Vec::new(), false, false, None, None, true);
+                    let cancel_flag_for_decode = asr_cancel.flag();
+                    let file_path_for_decode = file_path_for_audio.clone();
+
+                    // Step 1: 在门控外完成纯内存 FFmpeg 解码与媒体探测，避免 I/O 占用 ASR 推理席位
+                    let mut decode_handle = tokio::task::spawn_blocking(move || {
+                        if cancel_flag_for_decode.load(std::sync::atomic::Ordering::Acquire) {
+                            return (None, None, true);
                         }
-                        let path = std::path::Path::new(&file_path_for_audio);
+                        let path = std::path::Path::new(&file_path_for_decode);
                         let probe = if need_probe_audio_meta {
                             omni_core::resolve_ffmpeg_with_layout(omni_core::global_resource_layout().as_ref())
                                 .map(|ff| omni_pro::perceive::probe_media_info(&ff, path))
                         } else {
                             None
                         };
-                        if cancel_flag_for_asr.load(std::sync::atomic::Ordering::Relaxed) {
-                            return (None, Vec::new(), false, false, None, probe, true);
+                        if cancel_flag_for_decode.load(std::sync::atomic::Ordering::Acquire) {
+                            return (None, probe, true);
                         }
-                        let model_ready = sherpa_engine.ensure_recognizer();
-                        if cancel_flag_for_asr.load(std::sync::atomic::Ordering::Relaxed) {
-                            return (None, Vec::new(), model_ready, false, None, probe, true);
-                        }
-                        if let Some(decoded) = decode_audio_to_16k_mono_detailed_cancellable(
+                        let decoded = decode_audio_to_16k_mono_detailed_cancellable(
                             path,
                             Some(duration_seconds),
-                            Some(&cancel_flag_for_asr),
-                        ) {
-                            if cancel_flag_for_asr.load(std::sync::atomic::Ordering::Relaxed) {
-                                return (None, Vec::new(), model_ready, false, None, probe, true);
-                            }
-                            let analyzed_sec = decoded.samples.len() as f32 / 16000.0;
-                            let (sv, ev) = sherpa_engine.process_audio_pipeline_full_cancellable(
-                                &decoded.samples,
-                                16000,
-                                Some(&cancel_flag_for_asr),
-                            );
-                            let was_cancelled = cancel_flag_for_asr.load(std::sync::atomic::Ordering::Relaxed);
-                            if was_cancelled {
-                                (None, Vec::new(), model_ready, false, None, probe, true)
-                            } else {
-                                (sv, ev, model_ready, true, Some(analyzed_sec), probe, false)
-                            }
-                        } else {
-                            let was_cancelled = cancel_flag_for_asr.load(std::sync::atomic::Ordering::Relaxed);
-                            (None, Vec::new(), model_ready, false, None, probe, was_cancelled)
-                        }
+                            Some(&cancel_flag_for_decode),
+                        );
+                        let was_cancelled = cancel_flag_for_decode.load(std::sync::atomic::Ordering::Acquire);
+                        (decoded, probe, was_cancelled)
                     });
 
-                    tokio::select! {
+                    let (decoded_opt, fallback_probe, decode_cancelled) = tokio::select! {
                         biased;
                         _ = asr_cancel.cancelled_async() => {
-                            AudioAsrBranchOutput {
+                            return AudioAsrBranchOutput {
                                 audio_ms: Some(t_audio.elapsed().as_millis() as u64),
-                                queue_wait_ms: Some(queue_wait_ms),
                                 cancelled: true,
                                 ..Default::default()
-                            }
+                            };
                         }
                         _ = async {
                             match deadline {
@@ -4884,38 +4825,242 @@ async fn perceive_file_handler(
                             }
                         } => {
                             asr_cancel.cancel();
-                            AudioAsrBranchOutput {
+                            return AudioAsrBranchOutput {
                                 audio_ms: Some(t_audio.elapsed().as_millis() as u64),
-                                queue_wait_ms: Some(queue_wait_ms),
                                 cancelled: true,
                                 ..Default::default()
-                            }
+                            };
                         }
-                        res = &mut handle => {
-                            let elapsed_ms = t_audio.elapsed().as_millis() as u64;
-                            match res {
-                                Ok((sv, ev, model_ready, decoded_ok, analyzed_sec, probe, was_cancelled)) => {
-                                    AudioAsrBranchOutput {
-                                        audio_ms: Some(elapsed_ms),
-                                        queue_wait_ms: Some(queue_wait_ms),
-                                        sense_voice_result: if was_cancelled { None } else { sv },
-                                        events_result: if was_cancelled { Vec::new() } else { ev },
-                                        model_ready,
-                                        decoded_ok: if was_cancelled { false } else { decoded_ok },
-                                        analyzed_duration_sec: if was_cancelled { None } else { analyzed_sec },
-                                        fallback_probe: probe,
-                                        cancelled: was_cancelled,
-                                        disabled_by_zero_duration: false,
-                                    }
-                                }
-                                Err(_) => AudioAsrBranchOutput {
-                                    audio_ms: Some(elapsed_ms),
-                                    queue_wait_ms: Some(queue_wait_ms),
+                        res = &mut decode_handle => match res {
+                            Ok(tuple) => tuple,
+                            Err(_) => {
+                                return AudioAsrBranchOutput {
+                                    audio_ms: Some(t_audio.elapsed().as_millis() as u64),
                                     cancelled: asr_cancel.is_cancelled(),
                                     ..Default::default()
-                                },
+                                };
                             }
                         }
+                    };
+
+                    if decode_cancelled {
+                        return AudioAsrBranchOutput {
+                            audio_ms: Some(t_audio.elapsed().as_millis() as u64),
+                            fallback_probe,
+                            cancelled: true,
+                            ..Default::default()
+                        };
+                    }
+
+                    let Some(decoded) = decoded_opt else {
+                        return AudioAsrBranchOutput {
+                            audio_ms: Some(t_audio.elapsed().as_millis() as u64),
+                            model_ready: sherpa_engine.is_asr_ready(),
+                            decoded_ok: false,
+                            fallback_probe,
+                            cancelled: asr_cancel.is_cancelled(),
+                            ..Default::default()
+                        };
+                    };
+
+                    let analyzed_sec = decoded.samples.len() as f32 / 16000.0;
+                    let chunks = omni_pro::audio::split_pcm_for_yield_chunks(
+                        &decoded.samples,
+                        16000,
+                        omni_pro::audio::PERCEIVE_ASR_YIELD_CHUNK_SEC,
+                    );
+                    if chunks.is_empty() {
+                        return AudioAsrBranchOutput {
+                            audio_ms: Some(t_audio.elapsed().as_millis() as u64),
+                            model_ready: sherpa_engine.is_asr_ready(),
+                            decoded_ok: true,
+                            analyzed_duration_sec: Some(analyzed_sec),
+                            fallback_probe,
+                            ..Default::default()
+                        };
+                    }
+
+                    // Step 2: 按 12s 低能量边界分段申请/释放全局 `AppState.asr_gate`（MAIN_QUEUE），
+                    // 每次块间主动释放许可并让步，允许 `P0_REALTIME` 实时字幕零等待抢占，杜绝分钟级优先级反转。
+                    let shared_samples = Arc::new(decoded.samples);
+                    let mut total_queue_wait_ms: u64 = 0;
+                    let mut merged_sv_chunks: Vec<(f64, omni_pro::audio::SenseVoiceResult)> = Vec::new();
+                    let mut merged_events: Vec<String> = Vec::new();
+                    let mut model_ready = sherpa_engine.is_asr_ready();
+
+                    for (chunk_start_sec, start_idx, end_idx) in chunks {
+                        if asr_cancel.is_cancelled() {
+                            return AudioAsrBranchOutput {
+                                audio_ms: Some(t_audio.elapsed().as_millis() as u64),
+                                queue_wait_ms: Some(total_queue_wait_ms),
+                                model_ready,
+                                fallback_probe,
+                                cancelled: true,
+                                ..Default::default()
+                            };
+                        }
+
+                        let wait_timeout = match deadline {
+                            Some(dl) => {
+                                let now = tokio::time::Instant::now();
+                                if dl <= now {
+                                    asr_cancel.cancel();
+                                    return AudioAsrBranchOutput {
+                                        audio_ms: Some(t_audio.elapsed().as_millis() as u64),
+                                        queue_wait_ms: Some(total_queue_wait_ms),
+                                        model_ready,
+                                        fallback_probe,
+                                        cancelled: true,
+                                        ..Default::default()
+                                    };
+                                }
+                                Some(dl.saturating_duration_since(now))
+                            }
+                            None => Some(asr_gate.default_wait_timeout_for(routes::asr_cues::AsrPriority::MainQueue)),
+                        };
+
+                        let t_q = std::time::Instant::now();
+                        let permit = match asr_gate
+                            .acquire(
+                                routes::asr_cues::AsrPriority::MainQueue,
+                                Some(&asr_cancel),
+                                wait_timeout,
+                            )
+                            .await
+                        {
+                            Ok(p) => {
+                                total_queue_wait_ms = total_queue_wait_ms.saturating_add(t_q.elapsed().as_millis() as u64);
+                                p
+                            }
+                            Err(routes::asr_cues::AsrGateAcquireError::Timeout) => {
+                                total_queue_wait_ms = total_queue_wait_ms.saturating_add(t_q.elapsed().as_millis() as u64);
+                                asr_cancel.cancel();
+                                return AudioAsrBranchOutput {
+                                    audio_ms: Some(t_audio.elapsed().as_millis() as u64),
+                                    queue_wait_ms: Some(total_queue_wait_ms),
+                                    model_ready,
+                                    fallback_probe,
+                                    cancelled: true,
+                                    ..Default::default()
+                                };
+                            }
+                            Err(routes::asr_cues::AsrGateAcquireError::Cancelled) => {
+                                total_queue_wait_ms = total_queue_wait_ms.saturating_add(t_q.elapsed().as_millis() as u64);
+                                return AudioAsrBranchOutput {
+                                    audio_ms: Some(t_audio.elapsed().as_millis() as u64),
+                                    queue_wait_ms: Some(total_queue_wait_ms),
+                                    model_ready,
+                                    fallback_probe,
+                                    cancelled: true,
+                                    ..Default::default()
+                                };
+                            }
+                        };
+
+                        let sherpa_chunk = Arc::clone(&sherpa_engine);
+                        let samples_chunk = Arc::clone(&shared_samples);
+                        let cancel_flag_chunk = asr_cancel.flag();
+
+                        let mut chunk_handle = tokio::task::spawn_blocking(move || {
+                            // 许可移入 blocking 线程，本 12s 分段结束后立即 drop 归还门控
+                            let _audio_permit = permit;
+                            if cancel_flag_chunk.load(std::sync::atomic::Ordering::Acquire) {
+                                return (None, Vec::new(), false, true);
+                            }
+                            let ready = sherpa_chunk.ensure_recognizer();
+                            if cancel_flag_chunk.load(std::sync::atomic::Ordering::Acquire) {
+                                return (None, Vec::new(), ready, true);
+                            }
+                            let slice = &samples_chunk[start_idx..end_idx];
+                            let (sv, ev) = sherpa_chunk.process_audio_pipeline_full_cancellable(
+                                slice,
+                                16000,
+                                Some(&cancel_flag_chunk),
+                            );
+                            let was_cancelled = cancel_flag_chunk.load(std::sync::atomic::Ordering::Acquire);
+                            (sv, ev, ready, was_cancelled)
+                        });
+
+                        let (chunk_sv, chunk_ev, ready, was_cancelled) = tokio::select! {
+                            biased;
+                            _ = asr_cancel.cancelled_async() => {
+                                return AudioAsrBranchOutput {
+                                    audio_ms: Some(t_audio.elapsed().as_millis() as u64),
+                                    queue_wait_ms: Some(total_queue_wait_ms),
+                                    model_ready,
+                                    fallback_probe,
+                                    cancelled: true,
+                                    ..Default::default()
+                                };
+                            }
+                            _ = async {
+                                match deadline {
+                                    Some(dl) => tokio::time::sleep_until(dl).await,
+                                    None => std::future::pending::<()>().await,
+                                }
+                            } => {
+                                asr_cancel.cancel();
+                                return AudioAsrBranchOutput {
+                                    audio_ms: Some(t_audio.elapsed().as_millis() as u64),
+                                    queue_wait_ms: Some(total_queue_wait_ms),
+                                    model_ready,
+                                    fallback_probe,
+                                    cancelled: true,
+                                    ..Default::default()
+                                };
+                            }
+                            res = &mut chunk_handle => match res {
+                                Ok(tuple) => tuple,
+                                Err(_) => {
+                                    return AudioAsrBranchOutput {
+                                        audio_ms: Some(t_audio.elapsed().as_millis() as u64),
+                                        queue_wait_ms: Some(total_queue_wait_ms),
+                                        model_ready,
+                                        fallback_probe,
+                                        cancelled: asr_cancel.is_cancelled(),
+                                        ..Default::default()
+                                    };
+                                }
+                            }
+                        };
+
+                        model_ready = ready;
+                        if was_cancelled {
+                            return AudioAsrBranchOutput {
+                                audio_ms: Some(t_audio.elapsed().as_millis() as u64),
+                                queue_wait_ms: Some(total_queue_wait_ms),
+                                model_ready,
+                                fallback_probe,
+                                cancelled: true,
+                                ..Default::default()
+                            };
+                        }
+
+                        if let Some(sv) = chunk_sv {
+                            merged_sv_chunks.push((chunk_start_sec, sv));
+                        }
+                        for ev in chunk_ev {
+                            if !merged_events.contains(&ev) {
+                                merged_events.push(ev);
+                            }
+                        }
+
+                        // 块间主动让步一次，确保等待中的 P0_REALTIME 立即获得调度机会
+                        tokio::task::yield_now().await;
+                    }
+
+                    let final_sv = omni_pro::audio::merge_sense_voice_chunks(merged_sv_chunks);
+                    AudioAsrBranchOutput {
+                        audio_ms: Some(t_audio.elapsed().as_millis() as u64),
+                        queue_wait_ms: Some(total_queue_wait_ms),
+                        sense_voice_result: final_sv,
+                        events_result: merged_events,
+                        model_ready,
+                        decoded_ok: true,
+                        analyzed_duration_sec: Some(analyzed_sec),
+                        fallback_probe,
+                        cancelled: false,
+                        disabled_by_zero_duration: false,
                     }
                 }
             };
@@ -9266,44 +9411,71 @@ async fn audio_transcribe_handler(
 
     let file_path_c = file_path.clone();
     let sherpa_engine = state.sherpa.clone();
+    let asr_gate = state.asr_gate.clone();
 
-    // Step 1: 优先通过 SherpaManager 进程内转录 (纯内存解码 -> GTCRN 降噪 -> VAD -> SenseVoice ASR + CED-mini 打标)
-    let (sv_opt, mut events, audio_duration_sec, mut truncated) = tokio::task::spawn_blocking(move || -> Result<(Option<omni_pro::audio::SenseVoiceResult>, Vec<String>, Option<f64>, bool), String> {
+    // Step 1a: 在门控外完成纯内存解码，避免 I/O 阻塞 P0_REALTIME
+    let decoded_opt = tokio::task::spawn_blocking(move || {
         let path = std::path::Path::new(&file_path_c);
-        if let Some(decoded) = decode_audio_to_16k_mono_detailed(path, Some(duration_seconds)) {
-            let samples = decoded.samples;
-            if samples.is_empty() {
-                tracing::info!(
-                    file_path = %file_path_c,
-                    degraded = true,
-                    "[audio_transcribe_handler] 解码输出空样本，统一置 truncated=false"
-                );
-                return Ok((None, Vec::new(), None, false));
-            }
-            let ms = (samples.len() as u64 * 1000) / 16000;
-            let dur_sec = if ms > 0 { Some(ms as f64 / 1000.0) } else { None };
-            // 超短音频 (<0.1s) 无需进入 ASR 模型推理，安全返回空文本与真实时长
-            if samples.len() < 1600 {
-                return Ok((None, Vec::new(), dur_sec, decoded.truncated));
-            }
-            // 模型未就绪或加载失败时显式报错（映射 HTTP 500），严禁伪装为「真静音 200」
-            if !sherpa_engine.is_asr_ready() && !sherpa_engine.ensure_recognizer() {
-                return Err("ASR model not ready or failed to initialize".to_string());
-            }
-            let (sv, evs) = sherpa_engine.process_audio_pipeline_full(&samples, 16000);
-            Ok((sv, evs, dur_sec, decoded.truncated))
-        } else {
-            Ok((None, Vec::new(), None, false))
-        }
+        decode_audio_to_16k_mono_detailed(path, Some(duration_seconds))
     })
     .await
     .map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("ASR transcription task panicked: {}", e),
+            format!("Audio decode task panicked: {}", e),
         )
-    })?
-    .map_err(|msg| (StatusCode::INTERNAL_SERVER_ERROR, msg))?;
+    })?;
+
+    // Step 1b: 通过全局 AppState.asr_gate (MAIN_QUEUE) 申请席位后进入 SherpaManager 进程内推理
+    let (sv_opt, mut events, audio_duration_sec, mut truncated) = if let Some(decoded) = decoded_opt {
+        let samples = decoded.samples;
+        if samples.is_empty() {
+            tracing::info!(
+                file_path = %file_path,
+                degraded = true,
+                "[audio_transcribe_handler] 解码输出空样本，统一置 truncated=false"
+            );
+            (None, Vec::new(), None, false)
+        } else {
+            let ms = (samples.len() as u64 * 1000) / 16000;
+            let dur_sec = if ms > 0 { Some(ms as f64 / 1000.0) } else { None };
+            // 超短音频 (<0.1s) 无需进入 ASR 模型推理，安全返回空文本与真实时长
+            if samples.len() < 1600 {
+                (None, Vec::new(), dur_sec, decoded.truncated)
+            } else {
+                let wait_timeout = asr_gate.default_wait_timeout_for(routes::asr_cues::AsrPriority::MainQueue);
+                let permit = asr_gate
+                    .acquire(routes::asr_cues::AsrPriority::MainQueue, None, Some(wait_timeout))
+                    .await
+                    .map_err(|_| {
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "ASR priority gate wait timed out for /api/audio/transcribe".to_string(),
+                        )
+                    })?;
+                let trunc = decoded.truncated;
+                tokio::task::spawn_blocking(move || -> Result<(Option<omni_pro::audio::SenseVoiceResult>, Vec<String>, Option<f64>, bool), String> {
+                    let _permit = permit;
+                    // 模型未就绪或加载失败时显式报错（映射 HTTP 500），严禁伪装为「真静音 200」
+                    if !sherpa_engine.is_asr_ready() && !sherpa_engine.ensure_recognizer() {
+                        return Err("ASR model not ready or failed to initialize".to_string());
+                    }
+                    let (sv, evs) = sherpa_engine.process_audio_pipeline_full(&samples, 16000);
+                    Ok((sv, evs, dur_sec, trunc))
+                })
+                .await
+                .map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("ASR transcription task panicked: {}", e),
+                    )
+                })?
+                .map_err(|msg| (StatusCode::INTERNAL_SERVER_ERROR, msg))?
+            }
+        }
+    } else {
+        (None, Vec::new(), None, false)
+    };
 
     let mut transcript = sv_opt
         .as_ref()
@@ -9392,17 +9564,51 @@ async fn audio_transcribe_handler(
 async fn audio_convert_handler(
     State(state): State<AppState>,
     Json(req): Json<AudioConvertRequest>,
-) -> Json<AudioConvertResponse> {
+) -> Result<Json<AudioConvertResponse>, (StatusCode, Json<serde_json::Value>)> {
     let cfg = state.config.lock().unwrap().clone();
     let t_start = std::time::Instant::now();
     let file_path = req.file_path.clone();
     let duration_seconds = req.duration_seconds.unwrap_or(cfg.audio_analysis_duration);
 
+    // 1. FFmpeg 解码在门控外执行，避免阻塞高优先级 P0_REALTIME 字幕推理
+    let decode_path = file_path.clone();
+    let decoded_samples = tokio::task::spawn_blocking(move || {
+        let p = std::path::Path::new(&decode_path);
+        decode_audio_to_16k_mono(p, Some(duration_seconds))
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let Some(samples) = decoded_samples else {
+        let duration_ms = t_start.elapsed().as_millis() as u64;
+        return Ok(Json(AudioConvertResponse {
+            file_path,
+            output_path: String::new(),
+            duration_seconds,
+            duration_ms,
+        }));
+    };
+
+    // 2. GTCRN 降噪推理纳入全局 ASR 优先级门控（MAIN_QUEUE），等待超时显式返回 503
     let file_path_c = file_path.clone();
     let sherpa = state.sherpa.clone();
+    let asr_gate = state.asr_gate.clone();
+    let wait_timeout = asr_gate.default_wait_timeout_for(routes::asr_cues::AsrPriority::MainQueue);
+    let permit = asr_gate
+        .acquire(routes::asr_cues::AsrPriority::MainQueue, None, Some(wait_timeout))
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "error": "ASR priority gate busy or wait timeout"
+                })),
+            )
+        })?;
+
     let output_path = tokio::task::spawn_blocking(move || {
-        let p = std::path::Path::new(&file_path_c);
-        let samples = decode_audio_to_16k_mono(p, Some(duration_seconds))?;
+        let _permit = permit;
         let denoised_samples = sherpa.denoise(&samples, 16000);
 
         // 写入临时缓存目录
@@ -9421,7 +9627,10 @@ async fn audio_convert_handler(
         // 写入标准 16-bit PCM WAV (16000Hz 单声道)
         write_wav_s16le(&cache_path, &denoised_samples, 16000).ok()?;
         Some(cache_path)
-    }).await.ok().flatten();
+    })
+    .await
+    .ok()
+    .flatten();
 
     let duration_ms = t_start.elapsed().as_millis() as u64;
     let output_path_str = output_path
@@ -9430,12 +9639,12 @@ async fn audio_convert_handler(
         .unwrap_or("")
         .to_string();
 
-    Json(AudioConvertResponse {
+    Ok(Json(AudioConvertResponse {
         file_path,
         output_path: output_path_str,
         duration_seconds,
         duration_ms,
-    })
+    }))
 }
 
 /// 将 f32 样本转为 16-bit PCM WAV 写入指定路径
@@ -10131,8 +10340,31 @@ async fn audio_analyze_voice_handler(
 
     let sherpa = state.sherpa.clone();
     let moss = state.moss.clone();
+    let asr_gate = state.asr_gate.clone();
+    let wait_timeout = asr_gate.default_wait_timeout_for(routes::asr_cues::AsrPriority::MainQueue);
+    let permit = match asr_gate
+        .acquire(routes::asr_cues::AsrPriority::MainQueue, None, Some(wait_timeout))
+        .await
+    {
+        Ok(p) => p,
+        Err(_) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(AudioAnalyzeVoiceResponse {
+                    success: false,
+                    error: Some("ASR 优先级门控等待超时".to_string()),
+                    lang: "zh".to_string(),
+                    emotion: "neutral".to_string(),
+                    text: String::new(),
+                    frames: 0,
+                    codes: Vec::new(),
+                }),
+            );
+        }
+    };
 
     let res = tokio::task::spawn_blocking(move || {
+        let sherpa_permit = permit;
         // Stage 1: FFmpeg 频带通 (80-8000Hz) 与单声道合规下混 (前 15 秒)
         let raw_16k = match decode_audio_to_16k_mono_bandpass(&path, Some(15)) {
             Some(s) if !s.is_empty() => s,
@@ -10151,6 +10383,8 @@ async fn audio_analyze_voice_handler(
         };
 
         let sv_opt = sherpa.transcribe_full(&dry_vocal_stem, 16000);
+        // Sherpa 推理结束，立即释放 ASR 门控，不阻塞后续 MOSS-TTS Codec 编码期间的 P0_REALTIME 字幕
+        drop(sherpa_permit);
         let (text, lang, emotion) = if let Some(sv) = sv_opt {
             if omni_core::is_meaningful_asr_text(&sv.text) {
                 let l = sv.lang.unwrap_or_else(|| "zh".to_string());
@@ -11114,6 +11348,7 @@ Page Fault 异常处理
             taxonomy_read_pool: Arc::new(routes::taxonomy::TaxonomyReadPool::new()),
             taxonomy_tree_cache: Arc::new(routes::taxonomy::TaxonomyTreeCache::default()),
             sherpa: Arc::new(SherpaManager::new()),
+            asr_gate: Arc::new(routes::asr_cues::AsrPriorityGate::new()),
             moss: Arc::new(MossTtsManager::new_deferred()),
             m5: Arc::new(M5TtsManager::new_deferred()),
             anchor_cache: Arc::new(omni_core::anchor_cache::AnchorCache::default()),
@@ -12169,40 +12404,8 @@ Page Fault 异常处理
     }
 }
 
-/// 零新增外部依赖的 ASR 协作式取消句柄：同时提供异步 `watch` 唤醒与同步 `AtomicBool` 轮询。
-#[derive(Clone)]
-struct AsrCancelHandle {
-    tx: std::sync::Arc<tokio::sync::watch::Sender<bool>>,
-    flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
-}
-
-impl AsrCancelHandle {
-    fn new() -> Self {
-        let (tx, _rx) = tokio::sync::watch::channel(false);
-        Self {
-            tx: std::sync::Arc::new(tx),
-            flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        }
-    }
-
-    fn cancel(&self) {
-        self.flag.store(true, std::sync::atomic::Ordering::Relaxed);
-        let _ = self.tx.send(true);
-    }
-
-    fn is_cancelled(&self) -> bool {
-        self.flag.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    fn flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
-        std::sync::Arc::clone(&self.flag)
-    }
-
-    async fn cancelled_async(&self) {
-        let mut rx = self.tx.subscribe();
-        let _ = rx.wait_for(|&v| v).await;
-    }
-}
+/// 复用 `routes::asr_cues::AsrCancelToken` 作为统一零依赖 ASR 协作式取消句柄。
+type AsrCancelHandle = routes::asr_cues::AsrCancelToken;
 
 #[derive(Default)]
 struct VideoVisualBranchOutput {

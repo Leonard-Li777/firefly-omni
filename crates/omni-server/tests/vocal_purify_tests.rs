@@ -33,6 +33,7 @@ fn setup_test_app() -> (Router, Arc<SherpaManager>, Arc<MossTtsManager>) {
         taxonomy_read_pool: Arc::new(omni_server::routes::taxonomy::TaxonomyReadPool::new()),
         taxonomy_tree_cache: Arc::new(omni_server::routes::taxonomy::TaxonomyTreeCache::default()),
         sherpa: sherpa.clone(),
+        asr_gate: Arc::new(omni_server::routes::asr_cues::AsrPriorityGate::new()),
         moss: moss.clone(),
         m5: Arc::new(omni_server::M5TtsManager::new()),
         anchor_cache: Arc::new(omni_core::anchor_cache::AnchorCache::default()),

@@ -91,6 +91,7 @@ fn setup_test_app(profile: &str) -> axum::Router {
         taxonomy_tree_cache: Arc::new(omni_server::routes::taxonomy::TaxonomyTreeCache::default()),
 
         sherpa: Arc::new(omni_server::SherpaManager::new()),
+        asr_gate: Arc::new(omni_server::routes::asr_cues::AsrPriorityGate::new()),
 
         moss: Arc::new(omni_server::MossTtsManager::new()),
         m5: Arc::new(omni_server::M5TtsManager::new()),

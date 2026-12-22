@@ -433,6 +433,7 @@ mod tests {
             taxonomy_read_pool: Arc::new(crate::routes::taxonomy::TaxonomyReadPool::new()),
             taxonomy_tree_cache: Arc::new(crate::routes::taxonomy::TaxonomyTreeCache::default()),
             sherpa: Arc::new(crate::SherpaManager::new()),
+            asr_gate: Arc::new(crate::routes::asr_cues::AsrPriorityGate::new()),
             moss: Arc::new(crate::MossTtsManager::new_deferred()),
             m5: Arc::new(crate::M5TtsManager::new_deferred()),
             anchor_cache: Arc::new(omni_core::anchor_cache::AnchorCache::default()),
