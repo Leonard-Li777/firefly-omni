@@ -3406,6 +3406,130 @@ pub mod audio {
         None
     }
 
+    pub const PERCEIVE_ASR_YIELD_CHUNK_SEC: f32 = 12.0;
+
+    pub fn split_pcm_for_yield_chunks(
+        samples: &[f32],
+        sample_rate: i32,
+        _target_chunk_sec: f32,
+    ) -> Vec<(f64, usize, usize)> {
+        if samples.is_empty() || sample_rate <= 0 {
+            return Vec::new();
+        }
+        vec![(0.0, 0, samples.len())]
+    }
+
+    pub fn merge_sense_voice_chunks(
+        chunks: Vec<(f64, SenseVoiceResult)>,
+    ) -> Option<SenseVoiceResult> {
+        chunks.into_iter().next().map(|(_, res)| res)
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum AsrBackendKind {
+        SenseVoiceSmallInt8,
+        NemotronStreaming06BInt8,
+        WhisperLargeV3TurboInt8,
+    }
+
+    impl AsrBackendKind {
+        pub fn as_str(self) -> &'static str {
+            match self {
+                Self::SenseVoiceSmallInt8 => "sensevoice_small_int8",
+                Self::NemotronStreaming06BInt8 => "nemotron_3_5_streaming_0_6b_int8",
+                Self::WhisperLargeV3TurboInt8 => "whisper_large_v3_turbo_int8",
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct AsrCueItem {
+        pub start_ms: u64,
+        pub end_ms: u64,
+        pub text: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub confidence: Option<f32>,
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct AsrCuesRunResult {
+        pub cues: Vec<AsrCueItem>,
+        pub backend: AsrBackendKind,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum AsrCueError {
+        Cancelled,
+        DecodeFailed(String),
+        ModelNotReady(String),
+        UnsupportedLanguage {
+            language: String,
+            attempted_backends: Vec<AsrBackendKind>,
+        },
+    }
+
+    impl std::fmt::Display for AsrCueError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Self::Cancelled => write!(f, "ASR cue request cancelled"),
+                Self::DecodeFailed(msg) => write!(f, "Audio decode failed: {msg}"),
+                Self::ModelNotReady(msg) => write!(f, "ASR model not ready: {msg}"),
+                Self::UnsupportedLanguage {
+                    language,
+                    attempted_backends,
+                } => {
+                    let names: Vec<&str> = attempted_backends.iter().map(|b| b.as_str()).collect();
+                    write!(
+                        f,
+                        "Language '{}' is not supported by available local sherpa-onnx ASR models (attempted: [{}])",
+                        language,
+                        names.join(", ")
+                    )
+                }
+            }
+        }
+    }
+
+    impl std::error::Error for AsrCueError {}
+
+    pub fn filter_cues_by_core_window(
+        cues: Vec<AsrCueItem>,
+        core_start_ms: u64,
+        core_end_ms: u64,
+    ) -> Vec<AsrCueItem> {
+        if core_end_ms <= core_start_ms {
+            return Vec::new();
+        }
+        cues.into_iter()
+            .filter(|cue| {
+                let end = cue.end_ms.max(cue.start_ms);
+                let midpoint = cue.start_ms.saturating_add((end - cue.start_ms) / 2);
+                midpoint >= core_start_ms && midpoint < core_end_ms
+            })
+            .collect()
+    }
+
+    #[derive(Clone, Default)]
+    pub struct AudioWindowSessionCache;
+
+    impl AudioWindowSessionCache {
+        pub fn new() -> Self {
+            Self
+        }
+        pub fn evict_session(&self, _session_id: &str) {}
+        pub fn decode_window_cancellable(
+            &self,
+            _session_id: Option<&str>,
+            _file_path: &Path,
+            _decode_start_ms: u64,
+            _decode_end_ms: u64,
+            _cancel_flag: Option<&AtomicBool>,
+        ) -> Option<Vec<f32>> {
+            None
+        }
+    }
+
     pub struct SherpaManager;
     impl SherpaManager {
         pub fn new() -> Self {
@@ -3442,6 +3566,18 @@ pub mod audio {
             _cancel_flag: Option<&std::sync::atomic::AtomicBool>,
         ) -> Option<SenseVoiceResult> {
             None
+        }
+        pub fn transcribe_asr_cues_lightweight_cancellable(
+            &self,
+            _samples: &[f32],
+            _sample_rate: i32,
+            _decode_start_ms: u64,
+            _language_hint: Option<&str>,
+            _cancel_flag: Option<&AtomicBool>,
+        ) -> Result<AsrCuesRunResult, AsrCueError> {
+            Err(AsrCueError::ModelNotReady(
+                "CE stub: local ASR cues disabled".to_string(),
+            ))
         }
         pub fn transcribe(&self, _samples: &[f32], _sample_rate: i32) -> Option<String> {
             None
