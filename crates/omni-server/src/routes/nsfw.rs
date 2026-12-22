@@ -300,7 +300,14 @@ pub async fn nsfw_assert_handler(
         .filter(|t| t != "全年龄" && t != "安全")
         .collect();
     let is_sensitive = !flagged_tags.is_empty() || !sensitive_types.is_empty();
-    let status = if is_sensitive { "flagged" } else { "clean" }.to_string();
+    let status = if is_sensitive {
+        "flagged"
+    } else if content_rating.is_none() {
+        "skipped"
+    } else {
+        "clean"
+    }
+    .to_string();
 
     (
         StatusCode::OK,
