@@ -34,6 +34,9 @@ pub struct NsfwAssertRequest {
     /// 语言提示（可选，如 zh / en / ja）
     #[serde(default)]
     pub language: Option<String>,
+    /// AIGC 正向 Prompt（可选，独立走 P 轴分层词表，严禁拼入 OCR/文档正文）
+    #[serde(default)]
+    pub prompt_text: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -260,8 +263,9 @@ pub async fn nsfw_assert_handler(
         }
     }
 
-    // 3. 联合仲裁：FastText + nsfw-l3 (文本) + nsfw-mobilenetv2 (视觉)
+    // 3. 联合仲裁：O/P 独立双轴 + nsfw-mobilenetv2 (视觉)
     let combined_text = text_parts.join("\n");
+    let prompt_text = req.prompt_text.clone().unwrap_or_default();
     let language = req.language.clone();
     let file_path_hint = raw_file_path.clone();
 
@@ -270,15 +274,25 @@ pub async fn nsfw_assert_handler(
             omni_pro::OmniVisionEngine::derive_nsfw_tags_and_rating_full(
                 nsfw_probs,
                 &combined_text,
+                &prompt_text,
                 &[],
                 language.as_deref(),
                 file_path_hint.as_deref(),
             )
         })
         .await
-        .unwrap_or_else(|_| (vec!["全年龄".to_string()], Vec::new(), Some("safe".to_string())))
+        .unwrap_or_else(|e| {
+            tracing::warn!(
+                "[OmniServer] /api/text/nsfw spawn_blocking 执行失败，Fail-Closed 返回未评级: {}",
+                e
+            );
+            (Vec::new(), Vec::new(), None)
+        })
     } else {
-        (vec!["全年龄".to_string()], Vec::new(), Some("safe".to_string()))
+        tracing::warn!(
+            "[OmniServer] /api/text/nsfw Pro 引擎未启用，Fail-Closed 返回未评级"
+        );
+        (Vec::new(), Vec::new(), None)
     };
 
     let flagged_tags: Vec<String> = tags

@@ -335,3 +335,112 @@ async fn test_perceive_severe_curiosity_scale() {
     assert!(res.nsfw_tags.is_empty());
 }
 
+// ===== O/P 双轴解耦与 00254/00105/00132 回归测试（Ticket 03）=====
+
+#[test]
+fn test_op_axis_regression_00254_suggestive_plus_soft_prompt() {
+    // 00254 回归：Suggestive 视觉 + soft/switch Prompt，维持 r15 + 软色情，严禁发射露骨性行为或 R-18
+    let probs_00254 = [0.12, 0.08, 0.20, 0.15, 0.45];
+    let prompt_00254 = "masterpiece, best quality, nsfw, 1girl, solo, cleavage, blush, lingerie";
+    let (tags, sens, rating) = omni_pro::OmniVisionEngine::derive_nsfw_tags_and_rating_full(
+        Some(probs_00254),
+        "",
+        prompt_00254,
+        &[],
+        Some("en"),
+        None,
+    );
+    assert_eq!(rating.as_deref(), Some("r15"), "00254 必须判定为 r15，实际: {:?}", rating);
+    assert!(tags.contains(&"软色情".to_string()), "00254 必须包含软色情标签，实际: {:?}", tags);
+    assert!(!tags.contains(&"露骨性行为".to_string()), "00254 严禁发射露骨性行为，实际: {:?}", tags);
+    assert!(!tags.contains(&"R-18".to_string()), "00254 严禁升格 R-18，实际: {:?}", tags);
+    assert!(!sens.contains(&"辱骂".to_string()), "00254 严禁误报辱骂，实际: {:?}", sens);
+}
+
+#[test]
+fn test_op_axis_regression_00105_anime_r18_plus_soft_prompt() {
+    // 00105 回归（Spec §3.4 实测样本 hentai=0.8782, porn=0.0733）：AnimeR18 视觉 + nude/breasts 软裸露 Prompt（无性行为实锤），判 r18 + 二次元色情，严禁露骨性行为
+    let probs_00105 = [0.0300, 0.8782, 0.0100, 0.0733, 0.0085];
+    let prompt_00105 = "masterpiece, nsfw, 1girl, solo, nude, large breasts, nipples, looking at viewer";
+    let (tags, sens, rating) = omni_pro::OmniVisionEngine::derive_nsfw_tags_and_rating_full(
+        Some(probs_00105),
+        "",
+        prompt_00105,
+        &[],
+        Some("en"),
+        None,
+    );
+    assert_eq!(rating.as_deref(), Some("r18"), "00105 必须判定为 r18，实际: {:?}", rating);
+    assert!(sens.contains(&"色情".to_string()), "00105 必须包含色情类别，实际: {:?}", sens);
+    assert!(tags.contains(&"二次元色情".to_string()), "00105 必须包含二次元色情，实际: {:?}", tags);
+    assert!(!tags.contains(&"露骨性行为".to_string()), "00105 无性行为实锤时严禁发射露骨性行为，实际: {:?}", tags);
+}
+
+#[test]
+fn test_op_axis_regression_00132_anime_r18_prompt_no_abuse_or_explicit_act() {
+    // 00132 回归（Spec §3.4 实测样本 hentai=0.8912，Prompt 含 wet pussy, slut）：AnimeR18 + soft 词 + P 轴不送 FastText，严禁误报辱骂或露骨性行为
+    let probs_00132 = [0.0500, 0.8912, 0.0200, 0.0188, 0.0200];
+    let prompt_00132 = "masterpiece, nsfw, 1girl, solo, wet pussy, slut, blush, nipples, sweat";
+    let (tags, sens, rating) = omni_pro::OmniVisionEngine::derive_nsfw_tags_and_rating_full(
+        Some(probs_00132),
+        "",
+        prompt_00132,
+        &[],
+        Some("en"),
+        None,
+    );
+    assert_eq!(rating.as_deref(), Some("r18"), "00132 必须判定为 r18，实际: {:?}", rating);
+    assert!(tags.contains(&"二次元色情".to_string()), "00132 必须包含二次元色情，实际: {:?}", tags);
+    assert!(!tags.contains(&"露骨性行为".to_string()), "00132 严禁发射露骨性行为，实际: {:?}", tags);
+    assert!(!sens.contains(&"辱骂".to_string()), "00132 Prompt 不送 FastText，严禁误报辱骂，实际: {:?}", sens);
+}
+
+#[test]
+fn test_op_axis_safe_visual_vetoes_explicit_prompt() {
+    // 公理 4：Safe 视觉一票否决 P 轴实锤 Prompt（无 OCR 时恒定 AllAges / safe）
+    let probs_safe = [0.76, 0.02, 0.18, 0.02, 0.02];
+    let prompt_explicit = "masterpiece, nsfw, blowjob, cumshot, vaginal penetration";
+    let (tags, sens, rating) = omni_pro::OmniVisionEngine::derive_nsfw_tags_and_rating_full(
+        Some(probs_safe),
+        "",
+        prompt_explicit,
+        &[],
+        Some("en"),
+        None,
+    );
+    assert_eq!(rating.as_deref(), Some("safe"), "Safe 视觉必须一票否决 P 轴 Prompt，实际: {:?}", rating);
+    assert!(sens.is_empty(), "Safe 视觉一票否决后敏感类别必须为空，实际: {:?}", sens);
+    assert!(tags.contains(&"全年龄".to_string()), "Safe 视觉应输出全年龄，实际: {:?}", tags);
+    assert!(!tags.contains(&"露骨性行为".to_string()), "Safe 视觉严禁发射露骨性行为，实际: {:?}", tags);
+}
+
+#[tokio::test]
+async fn test_api_text_nsfw_accepts_optional_prompt_text_and_pure_doc_bypass() {
+    let app = setup_test_app();
+    // 纯文本路径（probs_opt == None）即使传了 prompt_text 字段也能正常反序列化并走纯文本审查旁路
+    let req_body = serde_json::json!({
+        "text": "本周完成了核心模块的重构与性能压测，系统运行平稳。",
+        "prompt_text": "masterpiece, nsfw, 1girl, nude",
+        "language": "zh"
+    });
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/text/nsfw")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&req_body).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .expect("/api/text/nsfw 请求失败");
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("读取响应失败");
+    let body: serde_json::Value = serde_json::from_slice(&bytes).expect("解析 JSON 失败");
+    assert_eq!(body["success"], true);
+    assert_eq!(body["content_rating"], "safe");
+    assert_eq!(body["is_sensitive"], false);
+}
+

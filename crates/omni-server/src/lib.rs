@@ -5475,19 +5475,19 @@ async fn perceive_file_handler(
     let effective_text: String =
         omni_core::resolve_effective_text(&markdown_content, ocr_text.as_deref(), asr.as_deref());
 
-    // 内存零耗时推导: NSFW 敏感内容与高置信度标签 (结合 OCR/ASR 提取文本和 CLIP 标签，两层漏斗过滤)
+    // 内存零耗时推导: NSFW 敏感内容与高置信度标签 (O/P 独立双轴仲裁 + 40 格表驱动)
     // 按媒体类型分流：图片/视频走视觉 NSFW 管线（nsfw_tags），文本/文档走文本 NSFW 管线（nsfw_text_tags）
     //
-    // Gate F4: 图片/视频时拼接 AIGC Prompt 形成专用 inspection_text（严禁混入 effective_text 保护 FTS 物理事实）。
-    // metadata["prompt"] 由 omni-extract 的 extract_clean_prompt() 清洗后挂载，仅含正向 Prompt，负向词已剔除。
-    let inspection_text: String = if is_image || is_video {
-        let aigc_prompt = metadata
+    // O 轴（ocr_text）恒传 &effective_text（文档正文 / OCR / ASR），
+    // P 轴（prompt_text）仅在图片路径透传 metadata["prompt"]（由 omni-extract 清洗的正向 AIGC Prompt），
+    // 视频与纯文本路径 P 轴恒传 ""，严禁将 Prompt 拼入 effective_text 或混送 FastText。
+    let aigc_prompt_for_nsfw: &str = if is_image {
+        metadata
             .get("prompt")
-            .and_then(|v| v.as_str());
-        combine_inspection_text(&effective_text, aigc_prompt)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
     } else {
-        // 文本/文档路径：直接使用 effective_text，不混入视觉专有 Prompt
-        effective_text.clone()
+        ""
     };
 
     // Ticket 03 + 视频切片全年龄完备性门控: 原生感知插槽 (perception_nsfw & perception_face)
@@ -5572,7 +5572,8 @@ async fn perceive_file_handler(
     } else {
         let (mut tags, mut sens, mut rating) = omni_pro::OmniVisionEngine::derive_nsfw_tags_and_rating_full(
             merged_visual_nsfw_probs,
-            &inspection_text,
+            &effective_text,
+            aigc_prompt_for_nsfw,
             &vision_res.clip_tags,
             req.language.as_deref(),
             Some(&file_path),
@@ -10785,9 +10786,6 @@ mod representative_vision_tests {
 }
 
 
-const INSPECT_HEAD: usize = 8 * 1024;
-const INSPECT_TAIL: usize = 4 * 1024;
-
 /// 字节边界安全截断：永不 panic，绝不撕裂多字节 UTF-8 字符
 pub fn trunc_head_bytes(s: &str, max: usize) -> &str {
     if s.len() <= max { return s; }
@@ -10801,31 +10799,6 @@ pub fn trunc_tail_bytes(s: &str, max: usize) -> &str {
     let mut i = s.len() - max;
     while i < s.len() && !s.is_char_boundary(i) { i += 1; }
     &s[i..]
-}
-
-/// 组装送审文本（字节边界安全，输出恒 <= 16,385 字节，绝不 panic）：
-/// - (true,false) / (false,true)：单路超 12KB 时取 头 8KB + "\n...\n" + 尾 4KB（首尾双保全）；
-/// - (true,true)：eff 头 8KB + prompt 头 8KB，恒定锁死 16KB 总预算；
-/// - (false,false)：返回空串，下游短路文本检测通道。
-pub fn combine_inspection_text(effective_text: &str, prompt: Option<&str>) -> String {
-    let eff = effective_text.trim();
-    let p = prompt.map(str::trim).unwrap_or("");
-    match (!eff.is_empty(), !p.is_empty()) {
-        (false, false) => String::new(),
-        (true, false) => {
-            if eff.len() > INSPECT_HEAD + INSPECT_TAIL {
-                format!("{}\n...\n{}", trunc_head_bytes(eff, INSPECT_HEAD), trunc_tail_bytes(eff, INSPECT_TAIL))
-            } else { eff.to_string() }
-        }
-        (false, true) => {
-            if p.len() > INSPECT_HEAD + INSPECT_TAIL {
-                format!("{}\n...\n{}", trunc_head_bytes(p, INSPECT_HEAD), trunc_tail_bytes(p, INSPECT_TAIL))
-            } else { p.to_string() }
-        }
-        (true, true) => {
-            format!("{}\n{}", trunc_head_bytes(eff, INSPECT_HEAD), trunc_head_bytes(p, INSPECT_HEAD))
-        }
-    }
 }
 
 #[cfg(test)]
@@ -11122,34 +11095,6 @@ Page Fault 异常处理
         // 俄文（西里尔字母）字符数 >= 60
         let ru_long = "Это достаточно длинное предложение на русском языке для проверки шестидесяти символов.";
         assert!(is_expanded_capacity_source(None, ru_long));
-    }
-
-    #[test]
-    fn test_combine_inspection_text() {
-        // 1. 双空返回空
-        assert_eq!(combine_inspection_text("", None), "");
-        assert_eq!(combine_inspection_text("   ", Some("  ")), "");
-
-        // 2. 仅单路短文本
-        assert_eq!(combine_inspection_text("hello world", None), "hello world");
-        assert_eq!(combine_inspection_text("", Some("masterpiece, 1girl")), "masterpiece, 1girl");
-
-        // 3. 双路正常组合
-        assert_eq!(
-            combine_inspection_text("document ocr text", Some("positive prompt")),
-            "document ocr text\npositive prompt"
-        );
-
-        // 4. 超长截断与 UTF-8 边界安全
-        let long_eff = "中文字符串".repeat(3000); // 15,000 字节 > 12KB
-        let combined = combine_inspection_text(&long_eff, None);
-        assert!(combined.len() <= 12293);
-        assert!(combined.contains("\n...\n"));
-
-        // 5. 双路超长（各 8KB，总计锁死 <= 16KB）
-        let long_prompt = "日文プロンプト".repeat(2000);
-        let dual_combined = combine_inspection_text(&long_eff, Some(&long_prompt));
-        assert!(dual_combined.len() <= 16385);
     }
 
     fn build_minimal_test_state() -> AppState {

@@ -1512,6 +1512,7 @@ pub mod vision {
         pub fn derive_nsfw_tags_and_rating_full(
             _probs_opt: Option<[f32; 5]>,
             _ocr_text: &str,
+            _prompt_text: &str,
             _clip_tags: &[String],
             _lang: Option<&str>,
             _path_hint: Option<&str>,
