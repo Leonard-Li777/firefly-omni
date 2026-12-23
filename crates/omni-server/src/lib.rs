@@ -8806,6 +8806,7 @@ enum JitSlotState {
 }
 
 /// 阶段 C 执行结果（供 `search_cluster_handler` 与单元测试共用同一条逻辑链）
+#[derive(Debug)]
 enum JitPhaseOutcome {
     Completed {
         jit_encoder_unavailable_reason: Option<String>,
@@ -10775,6 +10776,41 @@ async fn audio_analyze_voice_handler(
         );
     }
 
+    // Stage 1: FFmpeg 频带通 (80-8000Hz) 与单声道合规下混 (前 15 秒)
+    // 在获取 asr_gate 之前完成重度解码，避免阻塞 P0_REALTIME 实时字幕请求
+    let decode_res = tokio::task::spawn_blocking(move || decode_audio_to_16k_mono_bandpass(&path, Some(15))).await;
+    let raw_16k = match decode_res {
+        Ok(Some(s)) if !s.is_empty() => s,
+        Ok(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(AudioAnalyzeVoiceResponse {
+                    success: false,
+                    error: Some("音频文件转码失败或时长为空".to_string()),
+                    lang: "zh".to_string(),
+                    emotion: "neutral".to_string(),
+                    text: String::new(),
+                    frames: 0,
+                    codes: Vec::new(),
+                }),
+            );
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(AudioAnalyzeVoiceResponse {
+                    success: false,
+                    error: Some(format!("Audio decode task panicked: {}", e)),
+                    lang: "zh".to_string(),
+                    emotion: "neutral".to_string(),
+                    text: String::new(),
+                    frames: 0,
+                    codes: Vec::new(),
+                }),
+            );
+        }
+    };
+
     let sherpa = state.sherpa.clone();
     let moss = state.moss.clone();
     let asr_gate = state.asr_gate.clone();
@@ -10802,16 +10838,6 @@ async fn audio_analyze_voice_handler(
 
     let res = tokio::task::spawn_blocking(move || {
         let sherpa_permit = permit;
-        // Stage 1: FFmpeg 频带通 (80-8000Hz) 与单声道合规下混 (前 15 秒)
-        let raw_16k = match decode_audio_to_16k_mono_bandpass(&path, Some(15)) {
-            Some(s) if !s.is_empty() => s,
-            _ => {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    "音频文件转码失败或时长为空".to_string(),
-                ))
-            }
-        };
 
         // Stage 2 & 3: 纯内存 GTCRN 降噪 + Silero VAD 伴奏截断 + 3.0s 发音门禁 + 5.0s 黄金区间截取
         let dry_vocal_stem = match sherpa.purify_vocal_and_extract_dry_stem(&raw_16k, 16000) {
