@@ -636,6 +636,8 @@ async fn assets_reload_handler(
 
     match res {
         Ok(val) => {
+            // 语义资产重载后清空 JIT 聚类向量缓存（此时不持有 state.config 锁）
+            clear_jit_embedding_cache("assets_reload");
             // 语义资产重载后递增策略/语义版本号，令分类树服务端 LRU 缓存即时失效
             state
                 .policy_revision
@@ -1902,6 +1904,7 @@ async fn start_server_inner(
                         if evicted > 0 {
                             tracing::debug!("[TaxonomyReadPool] 后台定时回收空闲只读连接: {} 条", evicted);
                         }
+                        let _ = evict_expired_jit_embedding_cache();
                         let sherpa_tick = sherpa_for_reaper.clone();
                         let tier2_res = tokio::task::spawn_blocking(move || {
                             let timeout = omni_core::ModelTier::Tier2.idle_timeout();
@@ -1920,6 +1923,7 @@ async fn start_server_inner(
                                     );
                                 }
                                 if gemma_evicted {
+                                    clear_jit_embedding_cache("gemma_text_idle_evicted");
                                     tracing::info!(
                                         "[Tier2Reaper] EmbeddingGemma 文本塔空闲回收完成，广播 SSE 状态 idle_evicted"
                                     );
@@ -2229,6 +2233,9 @@ async fn update_config(
                 save_config_to_disk(&*cfg);
                 let cloned = cfg.clone();
                 drop(cfg);
+                if profile_changed || mrl_changed {
+                    clear_jit_embedding_cache("config_profile_or_mrl_changed");
+                }
                 if profile_changed && omni_pro::is_pro_enabled() {
                     let switched_to_gemma = cloned.embedding_profile == "gemma_unified";
                     tokio::task::spawn_blocking(move || {
@@ -8272,6 +8279,10 @@ pub struct SearchClusterRequest {
     /// 二轮原型吸收最低原始空间余弦相似度（默认 0.60）
     #[serde(default)]
     pub guarded_absorption_min_similarity: Option<f32>,
+    /// 单次请求允许用于 JIT 向量补全的软时间预算（毫秒，JSON 字段名 jitBudgetMs）。
+    /// 超出预算时主动中止剩余分块并返回结构化 `partialTimeout`，已算分块均已写入 JIT_EMBEDDING_CACHE。
+    #[serde(default)]
+    pub jit_budget_ms: Option<u64>,
 }
 
 fn default_allow_single_fallback_cluster() -> bool {
@@ -8307,50 +8318,247 @@ fn default_max_leaf_size() -> usize {
     50
 }
 
-/// JIT 向量缓存上限：满额时按 LRU 淘汰最久未访问的 25% 条目，避免长驻进程无界增长或整表清空引发冷启动雪崩
+/// JIT 向量缓存条目上限与字节上限（Spec §3.2）：满额时按 LRU 淘汰最久未访问条目至 ≤ 75%
 const JIT_CACHE_MAX_ENTRIES: usize = 4096;
+const JIT_CACHE_MAX_BYTES: usize = 12 * 1024 * 1024;
+/// JIT 向量缓存滑动 TTL：10 分钟未访问即过期回收
+const JIT_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+/// 聚类 JIT 软时间预算（毫秒）与外层微批切片大小（Spec §3.1.2 / §3.3）
+const DEFAULT_JIT_BUDGET_MS: u64 = 45_000;
+const MIN_JIT_BUDGET_MS: u64 = 5_000;
+const MAX_JIT_BUDGET_MS: u64 = 105_000;
+const JIT_CHUNK_SIZE: usize = 16;
 
-/// 有界 LRU 向量缓存（基于单调递增访问序号，零新增外部依赖）
-struct JitEmbeddingLruCache {
-    entries: HashMap<String, (Vec<f32>, u64)>,
+/// 定长 32 字节 JIT 缓存键（SHA-256，零堆 String 分配、零对齐填充）
+type JitCacheKey = [u8; 32];
+
+/// 统一 JIT 缓存键构造器：`profile + "\0" + (target_dim as u64).to_le_bytes() + "\0" + text`
+fn make_jit_cache_key(profile: &str, target_dim: usize, text: &str) -> JitCacheKey {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(profile.as_bytes());
+    hasher.update(b"\0");
+    hasher.update((target_dim as u64).to_le_bytes());
+    hasher.update(b"\0");
+    hasher.update(text.as_bytes());
+    hasher.finalize().into()
+}
+
+/// 钳制聚类 JIT 软时间预算至 `[5_000, 105_000]` 毫秒（缺省 `45_000`）
+fn clamp_jit_budget_ms(requested: Option<u64>) -> u64 {
+    requested
+        .unwrap_or(DEFAULT_JIT_BUDGET_MS)
+        .clamp(MIN_JIT_BUDGET_MS, MAX_JIT_BUDGET_MS)
+}
+
+struct JitCacheEntry {
+    vec: Vec<f32>,
     access_seq: u64,
+    last_accessed: std::time::Instant,
+    approx_bytes: usize,
+}
+
+/// 有界 LRU + 字节封顶 + 滑动 TTL 向量缓存（零新增外部依赖）
+struct JitEmbeddingLruCache {
+    entries: HashMap<JitCacheKey, JitCacheEntry>,
+    access_seq: u64,
+    total_bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+    ttl: std::time::Duration,
 }
 
 impl JitEmbeddingLruCache {
     fn new() -> Self {
+        Self::with_limits(JIT_CACHE_MAX_ENTRIES, JIT_CACHE_MAX_BYTES, JIT_CACHE_TTL)
+    }
+
+    fn with_limits(max_entries: usize, max_bytes: usize, ttl: std::time::Duration) -> Self {
         Self {
             entries: HashMap::new(),
             access_seq: 0,
+            total_bytes: 0,
+            max_entries: max_entries.max(1),
+            max_bytes: max_bytes.max(1),
+            ttl,
         }
     }
 
-    fn get(&mut self, key: &str) -> Option<Vec<f32>> {
-        if let Some((vec, seq)) = self.entries.get_mut(key) {
+    #[inline]
+    fn calc_entry_bytes(capacity: usize) -> usize {
+        std::mem::size_of::<JitCacheKey>()
+            + std::mem::size_of::<JitCacheEntry>()
+            + capacity.saturating_mul(std::mem::size_of::<f32>())
+    }
+
+    fn get(&mut self, key: &JitCacheKey) -> Option<Vec<f32>> {
+        self.get_at(key, std::time::Instant::now())
+    }
+
+    fn get_at(&mut self, key: &JitCacheKey, now: std::time::Instant) -> Option<Vec<f32>> {
+        let expired = self
+            .entries
+            .get(key)
+            .is_some_and(|entry| now.saturating_duration_since(entry.last_accessed) > self.ttl);
+        if expired {
+            if let Some(removed) = self.entries.remove(key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
+            }
+            return None;
+        }
+        if let Some(entry) = self.entries.get_mut(key) {
             self.access_seq = self.access_seq.wrapping_add(1);
-            *seq = self.access_seq;
-            Some(vec.clone())
+            entry.access_seq = self.access_seq;
+            entry.last_accessed = now;
+            Some(entry.vec.clone())
         } else {
             None
         }
     }
 
-    fn insert(&mut self, key: String, value: Vec<f32>) {
+    fn insert(&mut self, key: JitCacheKey, value: Vec<f32>) {
+        self.insert_at(key, value, std::time::Instant::now());
+    }
+
+    fn insert_at(&mut self, key: JitCacheKey, value: Vec<f32>, now: std::time::Instant) {
+        let approx_bytes = Self::calc_entry_bytes(value.capacity());
+        // 覆盖写不变量：若 key 已存在，先扣减旧条目 approx_bytes 再累加新值，杜绝 total_bytes 虚高漂移
+        if let Some(old) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.approx_bytes);
+        }
         self.access_seq = self.access_seq.wrapping_add(1);
         let seq = self.access_seq;
-        if !self.entries.contains_key(&key) && self.entries.len() >= JIT_CACHE_MAX_ENTRIES {
-            // 淘汰最久未访问的 25% 条目，保留热点向量并均摊淘汰开销
-            let evict_count = (JIT_CACHE_MAX_ENTRIES / 4).max(1);
-            let mut keys_by_age: Vec<(u64, String)> = self
+        self.entries.insert(
+            key,
+            JitCacheEntry {
+                vec: value,
+                access_seq: seq,
+                last_accessed: now,
+                approx_bytes,
+            },
+        );
+        self.total_bytes = self.total_bytes.saturating_add(approx_bytes);
+
+        if self.entries.len() > self.max_entries || self.total_bytes > self.max_bytes {
+            let target_entries = (self.max_entries * 3) / 4;
+            let target_bytes = (self.max_bytes * 3) / 4;
+            let mut keys_by_age: Vec<(u64, JitCacheKey)> = self
                 .entries
                 .iter()
-                .map(|(k, (_, s))| (*s, k.clone()))
+                .map(|(&k, e)| (e.access_seq, k))
                 .collect();
             keys_by_age.sort_unstable_by_key(|(s, _)| *s);
-            for (_, old_key) in keys_by_age.into_iter().take(evict_count) {
-                self.entries.remove(&old_key);
+            for (_, old_key) in keys_by_age {
+                if self.entries.len() <= target_entries && self.total_bytes <= target_bytes {
+                    break;
+                }
+                if old_key == key {
+                    continue;
+                }
+                if let Some(removed) = self.entries.remove(&old_key) {
+                    self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
+                }
             }
         }
-        self.entries.insert(key, (value, seq));
+    }
+
+    fn evict_expired(&mut self) -> (usize, usize) {
+        self.evict_expired_at(std::time::Instant::now())
+    }
+
+    fn evict_expired_at(&mut self, now: std::time::Instant) -> (usize, usize) {
+        let expired_keys: Vec<JitCacheKey> = self
+            .entries
+            .iter()
+            .filter_map(|(&k, e)| {
+                if now.saturating_duration_since(e.last_accessed) > self.ttl {
+                    Some(k)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut evicted_count = 0usize;
+        let mut freed_bytes = 0usize;
+        for k in expired_keys {
+            if let Some(removed) = self.entries.remove(&k) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
+                evicted_count += 1;
+                freed_bytes = freed_bytes.saturating_add(removed.approx_bytes);
+            }
+        }
+        (evicted_count, freed_bytes)
+    }
+
+    fn clear(&mut self) -> (usize, usize) {
+        let cleared_count = self.entries.len();
+        let freed_bytes = self.total_bytes;
+        self.entries.clear();
+        self.total_bytes = 0;
+        (cleared_count, freed_bytes)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+}
+
+/// 后台 30s 定时清理过期 JIT 缓存条目（由 Tier2Reaper 协程调用）
+fn evict_expired_jit_embedding_cache() -> (usize, usize) {
+    let Some(cache) = JIT_EMBEDDING_CACHE.get() else {
+        return (0, 0);
+    };
+    let Ok(mut guard) = cache.lock() else {
+        return (0, 0);
+    };
+    let (evicted, freed_bytes) = guard.evict_expired();
+    if evicted > 0 {
+        tracing::debug!(
+            "[JitEmbeddingCache] 后台定时回收过期条目: {} 条，估算释放 {} 字节",
+            evicted,
+            freed_bytes
+        );
+    }
+    (evicted, freed_bytes)
+}
+
+/// 事件驱动全量清空 JIT 缓存（调用方严禁持有任何外层锁）
+fn clear_jit_embedding_cache(reason: &str) {
+    let Some(cache) = JIT_EMBEDDING_CACHE.get() else {
+        return;
+    };
+    let Ok(mut guard) = cache.lock() else {
+        return;
+    };
+    let (cleared, freed_bytes) = guard.clear();
+    if cleared > 0 {
+        tracing::debug!(
+            "[JitEmbeddingCache] 事件触发全量清空 ({}): {} 条，估算释放 {} 字节",
+            reason,
+            cleared,
+            freed_bytes
+        );
+    }
+}
+
+/// 将单切片产出的缓存条目刷入 JIT_EMBEDDING_CACHE
+fn flush_jit_cache_entries(
+    cache: &Mutex<JitEmbeddingLruCache>,
+    entries: Vec<(JitCacheKey, Vec<f32>)>,
+) {
+    if entries.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = cache.lock() {
+        for (key, vec) in entries {
+            guard.insert(key, vec);
+        }
     }
 }
 
@@ -8460,40 +8668,6 @@ fn is_jit_encoder_unavailable_error(err: &anyhow::Error) -> bool {
     })
 }
 
-/// 按当前嵌入档位 JIT 编码单条文本并裁剪到目标维度，命中缓存时直接复用。
-#[allow(dead_code)]
-fn jit_embedding(
-    text: &str,
-    is_gemma: bool,
-    target_dim: usize,
-    bekko: Option<&omni_pro::text::BekkoEmbedder>,
-) -> anyhow::Result<Vec<f32>> {
-    let profile = if is_gemma { "gemma_unified" } else { "classic_light" };
-    let cache_key = format!("{profile}|{target_dim}|{text}");
-    let cache = JIT_EMBEDDING_CACHE.get_or_init(|| Mutex::new(JitEmbeddingLruCache::new()));
-    if let Ok(mut guard) = cache.lock() {
-        if let Some(vector) = guard.get(&cache_key) {
-            return Ok(vector);
-        }
-    }
-
-    let raw_vec = if is_gemma {
-        omni_pro::OmniVisionEngine::encode_gemma_text(text)?
-    } else {
-        let embedder = bekko.ok_or_else(|| anyhow::anyhow!("Bekko 嵌入器未初始化"))?;
-        embedder.embed(text)?
-    };
-    let raw_dim = raw_vec.len();
-    let vector = fit_embedding_to_dim(raw_vec, target_dim).ok_or_else(|| {
-        anyhow::anyhow!("JIT 向量维度 {}d 无法对齐到目标 {}d", raw_dim, target_dim)
-    })?;
-
-    if let Ok(mut guard) = cache.lock() {
-        guard.insert(cache_key, vector.clone());
-    }
-    Ok(vector)
-}
-
 /// 将编码结果裁剪/校验为目标维度。
 ///
 /// EmbeddingGemma 使用 MRL 训练，截断前缀并重新 L2 归一化仍是合法语义向量，
@@ -8545,6 +8719,15 @@ fn normalize_embedding_dim(profile: &str, requested: Option<usize>, configured_m
     }
 }
 
+/// JIT 断点续算文档级进度快照（Spec §3.3）
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct JitProgress {
+    pub completed: usize,
+    pub total: usize,
+    pub remaining: usize,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchClusterResponse {
@@ -8563,6 +8746,10 @@ pub struct SearchClusterResponse {
     pub reason: Option<String>,
     #[serde(rename = "gemma_text_state", skip_serializing_if = "Option::is_none")]
     pub gemma_text_state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub partial_timeout: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jit_progress: Option<JitProgress>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -8604,6 +8791,324 @@ enum ClusterTaskOutcome {
     Success(omni_pro::search::ClusterCacheOutcome),
     CacheMiss(String),
     Cancelled,
+    PartialTimeout {
+        completed: usize,
+        total: usize,
+        remaining: usize,
+    },
+}
+
+/// 聚类阶段 C 去重槽位三态（精确区分未尝试 / 已编码 / 单项失败，杜绝失败死循环）
+enum JitSlotState {
+    Unattempted,
+    Encoded(Vec<f32>),
+    Failed,
+}
+
+/// 阶段 C 执行结果（供 `search_cluster_handler` 与单元测试共用同一条逻辑链）
+enum JitPhaseOutcome {
+    Completed {
+        jit_encoder_unavailable_reason: Option<String>,
+        jit_skipped_due_to_unavailable: usize,
+    },
+    Cancelled,
+    PartialTimeout {
+        completed: usize,
+        total: usize,
+        remaining: usize,
+    },
+}
+
+/// 聚类阶段 C 核心执行器：外层 `JIT_CHUNK_SIZE=16` 切片循环 + 逐片立即刷写缓存 + 软预算与取消门控。
+#[allow(clippy::too_many_arguments)]
+fn run_cluster_jit_phase<FGemma, FClassic>(
+    is_gemma: bool,
+    active_profile: &str,
+    target_dim: usize,
+    requested_count: usize,
+    cancel_flag: &std::sync::atomic::AtomicBool,
+    jit_deadline: std::time::Instant,
+    cache: &Mutex<JitEmbeddingLruCache>,
+    unique_missing: &[(String, JitCacheKey)],
+    pending_docs: Vec<(usize, omni_pro::search::ClusterDocument, usize)>,
+    resolved_slots: &mut [Option<omni_pro::search::ClusterDocument>],
+    mut encode_gemma_chunk: FGemma,
+    mut encode_classic_item: FClassic,
+) -> JitPhaseOutcome
+where
+    FGemma: FnMut(
+        &[&str],
+        usize,
+        &std::sync::atomic::AtomicBool,
+        std::time::Instant,
+    ) -> anyhow::Result<Vec<Option<Vec<f32>>>>,
+    FClassic: FnMut(&str) -> anyhow::Result<Vec<f32>>,
+{
+    if unique_missing.is_empty() {
+        return JitPhaseOutcome::Completed {
+            jit_encoder_unavailable_reason: None,
+            jit_skipped_due_to_unavailable: 0,
+        };
+    }
+
+    if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+        tracing::debug!("[HAC] 批量 JIT 编码前检测到取消令牌，提前退出");
+        return JitPhaseOutcome::Cancelled;
+    }
+
+    let mut slot_states: Vec<JitSlotState> = (0..unique_missing.len())
+        .map(|_| JitSlotState::Unattempted)
+        .collect();
+    let mut jit_budget_exceeded = false;
+    let mut jit_encoder_unavailable_reason: Option<String> = None;
+
+    if is_gemma {
+        let mut completed_chunks: usize = 0;
+        for chunk_start in (0..unique_missing.len()).step_by(JIT_CHUNK_SIZE) {
+            if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                tracing::debug!("[HAC] 批量 JIT 切片前检测到取消令牌，提前退出");
+                return JitPhaseOutcome::Cancelled;
+            }
+            if completed_chunks > 0 && std::time::Instant::now() >= jit_deadline {
+                jit_budget_exceeded = true;
+                break;
+            }
+            let chunk_end = (chunk_start + JIT_CHUNK_SIZE).min(unique_missing.len());
+            let chunk_texts: Vec<&str> = unique_missing[chunk_start..chunk_end]
+                .iter()
+                .map(|(text, _)| text.as_str())
+                .collect();
+            let mut new_cache_entries: Vec<(JitCacheKey, Vec<f32>)> = Vec::new();
+            match encode_gemma_chunk(&chunk_texts, target_dim, cancel_flag, jit_deadline) {
+                Ok(raw_opts) => {
+                    let returned_len = raw_opts.len();
+                    if returned_len != chunk_texts.len() {
+                        tracing::warn!(
+                            "[HAC] encode_gemma_sentences_cancellable 返回数量异常: 期望 {} 实际 {}",
+                            chunk_texts.len(),
+                            returned_len
+                        );
+                    }
+                    for (offset, raw_opt) in raw_opts.into_iter().enumerate() {
+                        if offset >= chunk_texts.len() {
+                            break;
+                        }
+                        let u_idx = chunk_start + offset;
+                        match raw_opt {
+                            Some(raw_vec) => {
+                                let raw_dim = raw_vec.len();
+                                match fit_embedding_to_dim(raw_vec, target_dim) {
+                                    Some(aligned) => {
+                                        new_cache_entries
+                                            .push((unique_missing[u_idx].1, aligned.clone()));
+                                        slot_states[u_idx] = JitSlotState::Encoded(aligned);
+                                    }
+                                    None => {
+                                        tracing::warn!(
+                                            "[HAC] 批量 JIT 向量维度 {}d 无法对齐到目标 {}d（批次索引 {}）",
+                                            raw_dim,
+                                            target_dim,
+                                            u_idx
+                                        );
+                                        slot_states[u_idx] = JitSlotState::Failed;
+                                    }
+                                }
+                            }
+                            None => {
+                                // 软预算未算槽位保持 JitSlotState::Unattempted
+                                jit_budget_exceeded = true;
+                            }
+                        }
+                    }
+                    if returned_len < chunk_texts.len() {
+                        for u_idx in (chunk_start + returned_len)..chunk_end {
+                            slot_states[u_idx] = JitSlotState::Failed;
+                        }
+                    }
+                    // 切片结束立即将本片已完成条目写入 JIT_EMBEDDING_CACHE
+                    flush_jit_cache_entries(cache, new_cache_entries);
+                    completed_chunks += 1;
+                    if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                        tracing::debug!("[HAC] 批量 JIT 切片完成后检测到取消令牌，提前退出");
+                        return JitPhaseOutcome::Cancelled;
+                    }
+                    if jit_budget_exceeded {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                        tracing::debug!("[HAC] 批量 JIT 编码因客户端取消而中止: {}", err);
+                        return JitPhaseOutcome::Cancelled;
+                    }
+                    if is_jit_encoder_unavailable_error(&err) {
+                        let reason = err.to_string();
+                        let first_fp = pending_docs
+                            .first()
+                            .map(|(_, d, _)| d.fingerprint.as_str())
+                            .unwrap_or("<unknown>");
+                        tracing::warn!(
+                            "[HAC] 嵌入模型不可用（profile={}, target_dim={}d），已熔断本次聚类的批量 JIT 补全（共 {} 项，首项 {}）: {}",
+                            active_profile,
+                            target_dim,
+                            pending_docs.len(),
+                            first_fp,
+                            reason
+                        );
+                        jit_encoder_unavailable_reason = Some(reason);
+                        // 熔断剩余切片，绝不置 jit_budget_exceeded，绝不误报 PartialTimeout
+                        break;
+                    }
+                    // 禁止静默降级：单批失败显式上报并将本片槽位标为 Failed
+                    tracing::warn!(
+                        "[HAC] 批量 JIT 编码失败（profile={}, target_dim={}d，切片 {}..{}）: {}",
+                        active_profile,
+                        target_dim,
+                        chunk_start,
+                        chunk_end,
+                        err
+                    );
+                    for u_idx in chunk_start..chunk_end {
+                        slot_states[u_idx] = JitSlotState::Failed;
+                    }
+                    completed_chunks += 1;
+                }
+            }
+        }
+    } else {
+        // classic_light 档位：按 JIT_CHUNK_SIZE 切片逐条编码，每条前检取消与软预算，退出切片前必刷缓存
+        let mut completed_items: usize = 0;
+        'classic_chunks: for chunk_start in (0..unique_missing.len()).step_by(JIT_CHUNK_SIZE) {
+            if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                tracing::debug!("[HAC] classic_light JIT 切片前检测到取消令牌，提前退出");
+                return JitPhaseOutcome::Cancelled;
+            }
+            if completed_items > 0 && std::time::Instant::now() >= jit_deadline {
+                jit_budget_exceeded = true;
+                break;
+            }
+            let chunk_end = (chunk_start + JIT_CHUNK_SIZE).min(unique_missing.len());
+            let mut new_cache_entries: Vec<(JitCacheKey, Vec<f32>)> = Vec::new();
+            let mut cancelled_in_chunk = false;
+            let mut break_outer = false;
+
+            for u_idx in chunk_start..chunk_end {
+                if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    tracing::debug!(
+                        "[HAC] classic_light JIT 循环中检测到取消令牌（进度 {}/{}），提前退出",
+                        u_idx,
+                        unique_missing.len()
+                    );
+                    cancelled_in_chunk = true;
+                    break;
+                }
+                if completed_items > 0 && std::time::Instant::now() >= jit_deadline {
+                    jit_budget_exceeded = true;
+                    break_outer = true;
+                    break;
+                }
+                let (text, cache_key) = &unique_missing[u_idx];
+                match encode_classic_item(text) {
+                    Ok(raw_vec) => {
+                        let raw_dim = raw_vec.len();
+                        match fit_embedding_to_dim(raw_vec, target_dim) {
+                            Some(aligned) => {
+                                new_cache_entries.push((*cache_key, aligned.clone()));
+                                slot_states[u_idx] = JitSlotState::Encoded(aligned);
+                            }
+                            None => {
+                                tracing::warn!(
+                                    "[HAC] JIT 向量维度 {}d 无法对齐到目标 {}d",
+                                    raw_dim,
+                                    target_dim
+                                );
+                                slot_states[u_idx] = JitSlotState::Failed;
+                            }
+                        }
+                        completed_items += 1;
+                    }
+                    Err(err) => {
+                        if is_jit_encoder_unavailable_error(&err) {
+                            let reason = err.to_string();
+                            tracing::warn!(
+                                "[HAC] 嵌入模型不可用（profile={}, target_dim={}d），已熔断本次聚类的剩余 JIT 补全: {}",
+                                active_profile,
+                                target_dim,
+                                reason
+                            );
+                            jit_encoder_unavailable_reason = Some(reason);
+                            break_outer = true;
+                            break;
+                        } else {
+                            tracing::warn!(
+                                "[HAC] 文本 JIT 编码失败（profile={}, target_dim={}d）: {}",
+                                active_profile,
+                                target_dim,
+                                err
+                            );
+                            slot_states[u_idx] = JitSlotState::Failed;
+                            completed_items += 1;
+                        }
+                    }
+                }
+            }
+
+            // 无论本片正常完成还是因软预算/取消/熔断提前跳出，退出切片前必须先把当前已算条目刷入缓存
+            flush_jit_cache_entries(cache, new_cache_entries);
+            if cancelled_in_chunk {
+                return JitPhaseOutcome::Cancelled;
+            }
+            if break_outer {
+                break 'classic_chunks;
+            }
+        }
+    }
+
+    // 按文档槽位回填编码结果并精确统计文档级未尝试数与不可用跳过数
+    let mut remaining_unattempted_docs: usize = 0;
+    let mut jit_skipped_due_to_unavailable: usize = 0;
+    for (slot_idx, mut doc, u_idx) in pending_docs {
+        match &slot_states[u_idx] {
+            JitSlotState::Encoded(vec) => {
+                doc.embedding = vec.clone();
+                resolved_slots[slot_idx] = Some(doc);
+            }
+            JitSlotState::Unattempted => {
+                if jit_encoder_unavailable_reason.is_some() {
+                    jit_skipped_due_to_unavailable += 1;
+                } else {
+                    remaining_unattempted_docs += 1;
+                }
+            }
+            JitSlotState::Failed => {
+                if jit_encoder_unavailable_reason.is_none() {
+                    tracing::warn!(
+                        "[HAC] 条目 {} 缺少 {}d 向量且 JIT 补全未产出有效向量，已从本次聚类中剔除",
+                        doc.fingerprint,
+                        target_dim
+                    );
+                }
+            }
+        }
+    }
+
+    // 仅当触达软预算、未熔断、且存在未尝试文档（remaining > 0）时返回 PartialTimeout（防死循环）
+    if jit_budget_exceeded
+        && jit_encoder_unavailable_reason.is_none()
+        && remaining_unattempted_docs > 0
+    {
+        let completed = resolved_slots.iter().filter(|s| s.is_some()).count();
+        return JitPhaseOutcome::PartialTimeout {
+            completed,
+            total: requested_count,
+            remaining: remaining_unattempted_docs,
+        };
+    }
+
+    JitPhaseOutcome::Completed {
+        jit_encoder_unavailable_reason,
+        jit_skipped_due_to_unavailable,
+    }
 }
 
 /// Phase 2：对处于 medoid 兜底或未命中受控概念码的簇，利用只读语义包（L1 OMW 受控上位映射）
@@ -8799,6 +9304,8 @@ async fn search_cluster_handler(
                             skipped: Some(true),
                             reason: Some("gemma_text_not_loaded".to_string()),
                             gemma_text_state: Some(reported_state.to_string()),
+                            partial_timeout: None,
+                            jit_progress: None,
                             error: None,
                         }),
                     );
@@ -8932,7 +9439,7 @@ async fn search_cluster_handler(
         let mut resolved_slots: Vec<Option<omni_pro::search::ClusterDocument>> =
             vec![None; requested_count];
         // (slot_idx, doc, text_to_embed, cache_key)
-        let mut jit_candidates: Vec<(usize, omni_pro::search::ClusterDocument, String, String)> =
+        let mut jit_candidates: Vec<(usize, omni_pro::search::ClusterDocument, String, JitCacheKey)> =
             Vec::new();
 
         for (slot_idx, mut doc) in req.documents.into_iter().enumerate() {
@@ -8975,7 +9482,7 @@ async fn search_cluster_handler(
             } else {
                 doc.fingerprint.clone()
             };
-            let cache_key = format!("{cache_profile}|{target_dim}|{text_to_embed}");
+            let cache_key = make_jit_cache_key(&cache_profile, target_dim, &text_to_embed);
             jit_candidates.push((slot_idx, doc, text_to_embed, cache_key));
         }
 
@@ -8984,8 +9491,8 @@ async fn search_cluster_handler(
         // (slot_idx, doc, unique_idx)
         let mut pending_docs: Vec<(usize, omni_pro::search::ClusterDocument, usize)> = Vec::new();
         // (text_to_embed, cache_key)
-        let mut unique_missing: Vec<(String, String)> = Vec::new();
-        let mut missing_key_to_idx: HashMap<String, usize> = HashMap::new();
+        let mut unique_missing: Vec<(String, JitCacheKey)> = Vec::new();
+        let mut missing_key_to_idx: HashMap<JitCacheKey, usize> = HashMap::new();
 
         if !jit_candidates.is_empty() {
             let mut cache_guard = cache.lock().ok();
@@ -8999,7 +9506,7 @@ async fn search_cluster_handler(
                     Some(idx) => idx,
                     None => {
                         let idx = unique_missing.len();
-                        missing_key_to_idx.insert(cache_key.clone(), idx);
+                        missing_key_to_idx.insert(cache_key, idx);
                         unique_missing.push((text_to_embed, cache_key));
                         idx
                     }
@@ -9008,175 +9515,59 @@ async fn search_cluster_handler(
             }
         }
 
-        // 阶段 C：对未命中文本执行真批量 JIT 编码（gemma_unified 走一次性 encode_gemma_texts；classic_light 逐条编码并检查取消令牌）
-        let mut jit_encoder_unavailable_reason: Option<String> = None;
-        let mut jit_skipped_due_to_unavailable: usize = 0;
-
-        if !unique_missing.is_empty() {
-            if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                tracing::debug!("[HAC] 批量 JIT 编码前检测到取消令牌，提前退出");
-                return Ok(ClusterTaskOutcome::Cancelled);
-            }
-
-            let mut encoded_vecs: Vec<Option<Vec<f32>>> = vec![None; unique_missing.len()];
-            let mut new_cache_entries: Vec<(String, Vec<f32>)> = Vec::new();
-
-            if is_gemma {
-                let batch_texts: Vec<&str> = unique_missing
-                    .iter()
-                    .map(|(text, _)| text.as_str())
-                    .collect();
-                match omni_pro::OmniVisionEngine::encode_gemma_texts(
-                    &batch_texts,
-                    Some(cancel_flag.as_ref()),
-                ) {
-                    Ok(raw_vecs) => {
-                        if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                            tracing::debug!("[HAC] 批量 JIT 编码完成后检测到取消令牌，提前退出");
-                            return Ok(ClusterTaskOutcome::Cancelled);
-                        }
-                        if raw_vecs.len() != unique_missing.len() {
-                            tracing::warn!(
-                                "[HAC] encode_gemma_texts 返回数量异常: 期望 {} 实际 {}",
-                                unique_missing.len(),
-                                raw_vecs.len()
-                            );
-                        }
-                        for (u_idx, raw_vec) in raw_vecs.into_iter().enumerate() {
-                            if u_idx >= unique_missing.len() {
-                                break;
-                            }
-                            let raw_dim = raw_vec.len();
-                            match fit_embedding_to_dim(raw_vec, target_dim) {
-                                Some(aligned) => {
-                                    new_cache_entries
-                                        .push((unique_missing[u_idx].1.clone(), aligned.clone()));
-                                    encoded_vecs[u_idx] = Some(aligned);
-                                }
-                                None => {
-                                    tracing::warn!(
-                                        "[HAC] 批量 JIT 向量维度 {}d 无法对齐到目标 {}d（批次索引 {}）",
-                                        raw_dim,
-                                        target_dim,
-                                        u_idx
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                            tracing::debug!("[HAC] 批量 JIT 编码因客户端取消而中止: {}", err);
-                            return Ok(ClusterTaskOutcome::Cancelled);
-                        }
-                        if is_jit_encoder_unavailable_error(&err) {
-                            jit_skipped_due_to_unavailable = pending_docs.len();
-                            let reason = err.to_string();
-                            let first_fp = pending_docs
-                                .first()
-                                .map(|(_, d, _)| d.fingerprint.as_str())
-                                .unwrap_or("<unknown>");
-                            tracing::warn!(
-                                "[HAC] 嵌入模型不可用（profile={}, target_dim={}d），已熔断本次聚类的批量 JIT 补全（共 {} 项，首项 {}）: {}",
-                                active_profile,
-                                target_dim,
-                                pending_docs.len(),
-                                first_fp,
-                                reason
-                            );
-                            jit_encoder_unavailable_reason = Some(reason);
-                        } else {
-                            // 禁止静默降级：批量 JIT 失败必须显式暴露真实原因
-                            tracing::warn!(
-                                "[HAC] 批量 JIT 编码失败（profile={}, target_dim={}d，批次 {} 项）: {}",
-                                active_profile,
-                                target_dim,
-                                unique_missing.len(),
-                                err
-                            );
-                        }
-                    }
+        // 阶段 C：外层切片微批 JIT 编码（gemma_unified 走真 2D 分桶可取消编码；classic_light 切片逐条编码）+ 逐片回写缓存 + 软预算门控
+        let jit_budget_ms = clamp_jit_budget_ms(req.jit_budget_ms);
+        let jit_deadline =
+            std::time::Instant::now() + std::time::Duration::from_millis(jit_budget_ms);
+        let bekko_embedder = if !is_gemma && !unique_missing.is_empty() {
+            Some(omni_pro::text::BekkoEmbedder::new())
+        } else {
+            None
+        };
+        let (jit_encoder_unavailable_reason, jit_skipped_due_to_unavailable) =
+            match run_cluster_jit_phase(
+                is_gemma,
+                &active_profile,
+                target_dim,
+                requested_count,
+                cancel_flag.as_ref(),
+                jit_deadline,
+                cache,
+                &unique_missing,
+                pending_docs,
+                &mut resolved_slots,
+                |chunk_texts, dim, cancel, dl| {
+                    omni_pro::OmniVisionEngine::encode_gemma_sentences_cancellable(
+                        chunk_texts,
+                        dim,
+                        Some(cancel),
+                        Some(dl),
+                    )
+                },
+                |text| {
+                    bekko_embedder
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("Bekko 嵌入器未初始化"))?
+                        .embed(text)
+                },
+            ) {
+                JitPhaseOutcome::Completed {
+                    jit_encoder_unavailable_reason,
+                    jit_skipped_due_to_unavailable,
+                } => (jit_encoder_unavailable_reason, jit_skipped_due_to_unavailable),
+                JitPhaseOutcome::Cancelled => return Ok(ClusterTaskOutcome::Cancelled),
+                JitPhaseOutcome::PartialTimeout {
+                    completed,
+                    total,
+                    remaining,
+                } => {
+                    return Ok(ClusterTaskOutcome::PartialTimeout {
+                        completed,
+                        total,
+                        remaining,
+                    });
                 }
-            } else {
-                // classic_light 档位无批量接口：逐条编码，每次迭代检查取消令牌并支持模型不可用熔断
-                let bekko_embedder = omni_pro::text::BekkoEmbedder::new();
-                for (u_idx, (text, cache_key)) in unique_missing.iter().enumerate() {
-                    if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                        tracing::debug!(
-                            "[HAC] classic_light JIT 循环中检测到取消令牌（进度 {}/{}），提前退出",
-                            u_idx,
-                            unique_missing.len()
-                        );
-                        return Ok(ClusterTaskOutcome::Cancelled);
-                    }
-                    if jit_encoder_unavailable_reason.is_some() {
-                        break;
-                    }
-                    match bekko_embedder.embed(text) {
-                        Ok(raw_vec) => {
-                            let raw_dim = raw_vec.len();
-                            match fit_embedding_to_dim(raw_vec, target_dim) {
-                                Some(aligned) => {
-                                    new_cache_entries.push((cache_key.clone(), aligned.clone()));
-                                    encoded_vecs[u_idx] = Some(aligned);
-                                }
-                                None => {
-                                    tracing::warn!(
-                                        "[HAC] JIT 向量维度 {}d 无法对齐到目标 {}d",
-                                        raw_dim,
-                                        target_dim
-                                    );
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            if is_jit_encoder_unavailable_error(&err) {
-                                let reason = err.to_string();
-                                tracing::warn!(
-                                    "[HAC] 嵌入模型不可用（profile={}, target_dim={}d），已熔断本次聚类的剩余 JIT 补全: {}",
-                                    active_profile,
-                                    target_dim,
-                                    reason
-                                );
-                                jit_encoder_unavailable_reason = Some(reason);
-                            } else {
-                                tracing::warn!(
-                                    "[HAC] 文本 JIT 编码失败（profile={}, target_dim={}d）: {}",
-                                    active_profile,
-                                    target_dim,
-                                    err
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 批量回写 LRU 缓存
-            if !new_cache_entries.is_empty() {
-                if let Ok(mut guard) = cache.lock() {
-                    for (cache_key, vec) in new_cache_entries {
-                        guard.insert(cache_key, vec);
-                    }
-                }
-            }
-
-            // 按槽位回填编码结果
-            for (slot_idx, mut doc, u_idx) in pending_docs {
-                if let Some(vec) = encoded_vecs[u_idx].clone() {
-                    doc.embedding = vec;
-                    resolved_slots[slot_idx] = Some(doc);
-                } else if jit_encoder_unavailable_reason.is_some() && !is_gemma {
-                    jit_skipped_due_to_unavailable += 1;
-                } else if jit_encoder_unavailable_reason.is_none() {
-                    tracing::warn!(
-                        "[HAC] 条目 {} 缺少 {}d 向量且 JIT 补全未产出有效向量，已从本次聚类中剔除",
-                        doc.fingerprint,
-                        target_dim
-                    );
-                }
-            }
-        }
+            };
 
         let docs: Vec<omni_pro::search::ClusterDocument> =
             resolved_slots.into_iter().flatten().collect();
@@ -9332,7 +9723,45 @@ async fn search_cluster_handler(
                     } else {
                         None
                     },
+                    partial_timeout: None,
+                    jit_progress: None,
                     error: None,
+                }),
+            )
+        }
+        Ok(Ok(ClusterTaskOutcome::PartialTimeout {
+            completed,
+            total,
+            remaining,
+        })) => {
+            tracing::warn!(
+                "[HAC] JIT 向量补全触达软预算，返回可续算部分进度: completed={}/{}, remaining={}",
+                completed,
+                total,
+                remaining
+            );
+            (
+                StatusCode::OK,
+                Json(SearchClusterResponse {
+                    success: false,
+                    result: None,
+                    cache_key: None,
+                    cache_hit: None,
+                    cache_miss: None,
+                    skipped: None,
+                    reason: Some("jit_partial_timeout".to_string()),
+                    gemma_text_state: if is_gemma_request {
+                        Some(omni_pro::OmniVisionEngine::gemma_text_state().to_string())
+                    } else {
+                        None
+                    },
+                    partial_timeout: Some(true),
+                    jit_progress: Some(JitProgress {
+                        completed,
+                        total,
+                        remaining,
+                    }),
+                    error: Some("JIT_PARTIAL_TIMEOUT".to_string()),
                 }),
             )
         }
@@ -9347,6 +9776,8 @@ async fn search_cluster_handler(
                 skipped: None,
                 reason: None,
                 gemma_text_state: None,
+                partial_timeout: None,
+                jit_progress: None,
                 error: Some(miss_code),
             }),
         ),
@@ -9363,6 +9794,8 @@ async fn search_cluster_handler(
                     skipped: None,
                     reason: None,
                     gemma_text_state: None,
+                    partial_timeout: None,
+                    jit_progress: None,
                     error: Some("CLUSTER_CANCELLED".to_string()),
                 }),
             )
@@ -9378,6 +9811,8 @@ async fn search_cluster_handler(
                 skipped: None,
                 reason: None,
                 gemma_text_state: None,
+                partial_timeout: None,
+                jit_progress: None,
                 error: Some(e.to_string()),
             }),
         ),
@@ -9392,6 +9827,8 @@ async fn search_cluster_handler(
                 skipped: None,
                 reason: None,
                 gemma_text_state: None,
+                partial_timeout: None,
+                jit_progress: None,
                 error: Some(format!("Task panic: {e}")),
             }),
         ),
@@ -12503,6 +12940,8 @@ mod tier2_gemma_cluster_skip_tests {
             skipped: Some(true),
             reason: Some("gemma_text_not_loaded".to_string()),
             gemma_text_state: Some("idle_evicted".to_string()),
+            partial_timeout: None,
+            jit_progress: None,
             error: None,
         };
         let val = serde_json::to_value(&resp).expect("serialize SearchClusterResponse");
@@ -12557,5 +12996,440 @@ mod tier2_gemma_cluster_skip_tests {
             serialized.get("gemmaTextState").is_none(),
             "gemma_text_state 必须严格保持 snake_case"
         );
+    }
+}
+
+#[cfg(test)]
+mod jit_cache_and_partial_timeout_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    fn make_cluster_doc(id: &str) -> omni_pro::search::ClusterDocument {
+        omni_pro::search::ClusterDocument {
+            fingerprint: id.to_string(),
+            embedding: Vec::new(),
+            keywords: Vec::new(),
+            embedding_text: Some(id.to_string()),
+            prefer_embedding_text: false,
+            file_category: Some("document".to_string()),
+            attribute_keywords: Vec::new(),
+            hypernym_paths: Vec::new(),
+            file_centroid_embedding: None,
+            file_fingerprints: None,
+        }
+    }
+
+    #[test]
+    fn jit_cache_key_isolates_profile_dim_and_text() {
+        let k1 = make_jit_cache_key("gemma_unified", 512, "alpha");
+        let k2 = make_jit_cache_key("gemma_unified", 256, "alpha");
+        let k3 = make_jit_cache_key("classic_light", 512, "alpha");
+        let k4 = make_jit_cache_key("gemma_unified", 512, "beta");
+        let k5 = make_jit_cache_key("gemma_unified", 512, "alpha");
+        assert_eq!(k1, k5);
+        assert_ne!(k1, k2);
+        assert_ne!(k1, k3);
+        assert_ne!(k1, k4);
+        assert_eq!(std::mem::size_of_val(&k1), 32);
+    }
+
+    #[test]
+    fn jit_cache_overwrite_has_zero_byte_drift_and_clear_zeroes() {
+        let mut cache = JitEmbeddingLruCache::with_limits(64, 1024 * 1024, Duration::from_secs(600));
+        let now = Instant::now();
+        let key = make_jit_cache_key("gemma_unified", 8, "doc-1");
+
+        let v1 = vec![1.0_f32; 8];
+        cache.insert_at(key, v1, now);
+        let bytes_after_first = cache.total_bytes();
+        assert!(bytes_after_first > 0);
+        assert_eq!(cache.len(), 1);
+
+        // 连续覆盖写同一 key 10 次，total_bytes 不得虚高漂移
+        for _ in 0..10 {
+            let v_same = vec![2.0_f32; 8];
+            cache.insert_at(key, v_same, now);
+        }
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.total_bytes(), bytes_after_first);
+
+        // 覆盖写更大向量后，total_bytes 精确等于新条目大小
+        let v_big = vec![3.0_f32; 64];
+        let expected_big = JitEmbeddingLruCache::calc_entry_bytes(v_big.capacity());
+        cache.insert_at(key, v_big, now);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.total_bytes(), expected_big);
+
+        let (cleared, freed) = cache.clear();
+        assert_eq!(cleared, 1);
+        assert_eq!(freed, expected_big);
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.total_bytes(), 0);
+    }
+
+    #[test]
+    fn jit_cache_evicts_to_75_percent_on_entry_cap_and_byte_cap() {
+        let now = Instant::now();
+
+        // 1. 条目数上限淘汰：插入 max_entries + 1 条后应降至 <= 75%
+        let mut entry_cache = JitEmbeddingLruCache::with_limits(8, 1024 * 1024, Duration::from_secs(600));
+        for i in 0..9 {
+            let key = make_jit_cache_key("gemma_unified", 4, &format!("item-{i}"));
+            entry_cache.insert_at(key, vec![i as f32; 4], now);
+        }
+        assert!(entry_cache.len() <= 6, "len={}", entry_cache.len());
+
+        // 2. 字节上限淘汰：验证超 12 MiB（按比例缩小测试上限）时按 LRU 降至 <= 75%
+        let sample = vec![0.5_f32; 512];
+        let one_entry_bytes = JitEmbeddingLruCache::calc_entry_bytes(sample.capacity());
+        let max_bytes = one_entry_bytes * 8;
+        let mut byte_cache = JitEmbeddingLruCache::with_limits(4096, max_bytes, Duration::from_secs(600));
+        let k0 = make_jit_cache_key("gemma_unified", 512, "hot-key-0");
+        byte_cache.insert_at(k0, vec![0.1_f32; 512], now);
+        for i in 1..8 {
+            let k = make_jit_cache_key("gemma_unified", 512, &format!("cold-{i}"));
+            byte_cache.insert_at(k, vec![i as f32; 512], now);
+        }
+        // 访问 k0 使其成为最新热点，确保触发淘汰时不先删 k0
+        assert!(byte_cache.get_at(&k0, now).is_some());
+        let k_trigger = make_jit_cache_key("gemma_unified", 512, "trigger");
+        byte_cache.insert_at(k_trigger, vec![9.0_f32; 512], now);
+        assert!(
+            byte_cache.total_bytes() <= (max_bytes * 3) / 4,
+            "total_bytes={} > 75% of {}",
+            byte_cache.total_bytes(),
+            max_bytes
+        );
+        assert!(
+            byte_cache.get_at(&k0, now).is_some(),
+            "最近访问的热点键 k0 应保留"
+        );
+    }
+
+    #[test]
+    fn jit_cache_sliding_ttl_and_active_eviction() {
+        let mut cache = JitEmbeddingLruCache::with_limits(64, 1024 * 1024, Duration::from_secs(600));
+        let t0 = Instant::now();
+        let k_hot = make_jit_cache_key("gemma_unified", 4, "hot");
+        let k_cold = make_jit_cache_key("gemma_unified", 4, "cold");
+        cache.insert_at(k_hot, vec![1.0; 4], t0);
+        cache.insert_at(k_cold, vec![2.0; 4], t0);
+
+        // t0 + 400s 访问 k_hot 续期滑动 TTL
+        let t1 = t0 + Duration::from_secs(400);
+        assert!(cache.get_at(&k_hot, t1).is_some());
+
+        // t0 + 601s：k_cold 过期，k_hot 仅距上次访问 201s 仍有效
+        let t2 = t0 + Duration::from_secs(601);
+        let (evicted, freed) = cache.evict_expired_at(t2);
+        assert_eq!(evicted, 1);
+        assert!(freed > 0);
+        assert_eq!(cache.len(), 1);
+        assert!(cache.get_at(&k_cold, t2).is_none());
+        assert!(cache.get_at(&k_hot, t2).is_some());
+
+        // t2 + 601s：k_hot 在 get_at 时惰性过期并扣减 total_bytes
+        let t3 = t2 + Duration::from_secs(601);
+        assert!(cache.get_at(&k_hot, t3).is_none());
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.total_bytes(), 0);
+    }
+
+    #[test]
+    fn jit_budget_clamp_and_http_contract_serialization() {
+        assert_eq!(clamp_jit_budget_ms(None), 45_000);
+        assert_eq!(clamp_jit_budget_ms(Some(0)), 5_000);
+        assert_eq!(clamp_jit_budget_ms(Some(4_999)), 5_000);
+        assert_eq!(clamp_jit_budget_ms(Some(30_000)), 30_000);
+        assert_eq!(clamp_jit_budget_ms(Some(200_000)), 105_000);
+
+        let req_json = r#"{"documents": [], "jitBudgetMs": 25000}"#;
+        let req: SearchClusterRequest =
+            serde_json::from_str(req_json).expect("deserialize SearchClusterRequest");
+        assert_eq!(req.jit_budget_ms, Some(25_000));
+
+        let resp = SearchClusterResponse {
+            success: false,
+            result: None,
+            cache_key: None,
+            cache_hit: None,
+            cache_miss: None,
+            skipped: None,
+            reason: Some("jit_partial_timeout".to_string()),
+            gemma_text_state: None,
+            partial_timeout: Some(true),
+            jit_progress: Some(JitProgress {
+                completed: 16,
+                total: 40,
+                remaining: 24,
+            }),
+            error: Some("JIT_PARTIAL_TIMEOUT".to_string()),
+        };
+        let val = serde_json::to_value(&resp).expect("serialize partial timeout response");
+        let obj = val.as_object().expect("json object");
+        assert_eq!(obj.get("success").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(
+            obj.get("partialTimeout").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            obj.get("reason").and_then(|v| v.as_str()),
+            Some("jit_partial_timeout")
+        );
+        assert_eq!(
+            obj.get("error").and_then(|v| v.as_str()),
+            Some("JIT_PARTIAL_TIMEOUT")
+        );
+        assert!(!obj.contains_key("result"));
+        let progress = obj
+            .get("jitProgress")
+            .and_then(|v| v.as_object())
+            .expect("jitProgress object");
+        assert_eq!(progress.get("completed").and_then(|v| v.as_u64()), Some(16));
+        assert_eq!(progress.get("total").and_then(|v| v.as_u64()), Some(40));
+        assert_eq!(progress.get("remaining").and_then(|v| v.as_u64()), Some(24));
+    }
+
+    #[test]
+    fn run_cluster_jit_phase_gemma_partial_timeout_writes_cache_and_counts_docs_accurately() {
+        let cache = Mutex::new(JitEmbeddingLruCache::with_limits(
+            4096,
+            12 * 1024 * 1024,
+            Duration::from_secs(600),
+        ));
+        let cancel_flag = AtomicBool::new(false);
+        let target_dim = 4;
+
+        // 20 个唯一文本（跨越 2 个 JIT_CHUNK_SIZE=16 切片），其中第 0 个文本绑定 2 篇文档以验证文档级去重计数
+        let unique_missing: Vec<(String, JitCacheKey)> = (0..20)
+            .map(|i| {
+                let text = format!("unique-text-{i}");
+                let key = make_jit_cache_key("gemma_unified", target_dim, &text);
+                (text, key)
+            })
+            .collect();
+
+        let mut pending_docs = Vec::new();
+        // 文档 0 和文档 1 共享 unique_missing[0]
+        pending_docs.push((0, make_cluster_doc("doc-0a"), 0));
+        pending_docs.push((1, make_cluster_doc("doc-0b"), 0));
+        for u_idx in 1..20 {
+            pending_docs.push((u_idx + 1, make_cluster_doc(&format!("doc-{u_idx}")), u_idx));
+        }
+        let requested_count = pending_docs.len(); // 21
+        let mut resolved_slots: Vec<Option<omni_pro::search::ClusterDocument>> =
+            vec![None; requested_count];
+
+        // 设定已过期 deadline：第一片（16 条）允许至少推进一步，第二片前触发外层预算门控
+        let expired_deadline = Instant::now() - Duration::from_millis(1);
+        let mut gemma_calls = 0usize;
+        let outcome = run_cluster_jit_phase(
+            true,
+            "gemma_unified",
+            target_dim,
+            requested_count,
+            &cancel_flag,
+            expired_deadline,
+            &cache,
+            &unique_missing,
+            pending_docs,
+            &mut resolved_slots,
+            |chunk, dim, _, _| {
+                gemma_calls += 1;
+                Ok(chunk
+                    .iter()
+                    .enumerate()
+                    .map(|(i, _)| Some(vec![(i + 1) as f32; dim]))
+                    .collect())
+            },
+            |_| unreachable!("gemma branch should not call classic encoder"),
+        );
+
+        assert_eq!(gemma_calls, 1, "过期预算下仅执行第 1 片即应返回 PartialTimeout");
+        match outcome {
+            JitPhaseOutcome::PartialTimeout {
+                completed,
+                total,
+                remaining,
+            } => {
+                assert_eq!(total, 21);
+                // unique_missing[0..16] 对应 17 篇文档（u_idx=0 对应 2 篇，u_idx=1..16 各 1 篇），剩余 4 篇
+                assert_eq!(remaining, 4);
+                assert_eq!(completed, 17);
+            }
+            other => panic!("expected PartialTimeout, got {:?}", other),
+        }
+
+        // 验证第 1 片 16 条已立即写回缓存，二次调用时前 16 条 100% 命中
+        let mut guard = cache.lock().unwrap();
+        for (_, key) in &unique_missing[..16] {
+            assert!(guard.get(key).is_some(), "第 1 片必须已落入缓存");
+        }
+        for (_, key) in &unique_missing[16..] {
+            assert!(guard.get(key).is_none(), "未编码第 2 片不应在缓存中");
+        }
+    }
+
+    #[test]
+    fn run_cluster_jit_phase_model_missing_never_returns_partial_timeout() {
+        let cache = Mutex::new(JitEmbeddingLruCache::with_limits(
+            64,
+            1024 * 1024,
+            Duration::from_secs(600),
+        ));
+        let cancel_flag = AtomicBool::new(false);
+        let unique_missing: Vec<(String, JitCacheKey)> = (0..4)
+            .map(|i| {
+                let text = format!("doc-{i}");
+                let key = make_jit_cache_key("gemma_unified", 4, &text);
+                (text, key)
+            })
+            .collect();
+        let pending_docs: Vec<_> = (0..4)
+            .map(|i| (i, make_cluster_doc(&format!("d-{i}")), i))
+            .collect();
+        let mut resolved_slots = vec![None; 4];
+
+        let outcome = run_cluster_jit_phase(
+            true,
+            "gemma_unified",
+            4,
+            4,
+            &cancel_flag,
+            Instant::now() + Duration::from_secs(30),
+            &cache,
+            &unique_missing,
+            pending_docs,
+            &mut resolved_slots,
+            |_, _, _, _| {
+                Err(omni_core::OmniError::ModelMissing {
+                    path: std::path::PathBuf::from("emb/gemma_text.ffpc"),
+                }
+                .into())
+            },
+            |_| unreachable!(),
+        );
+
+        match outcome {
+            JitPhaseOutcome::Completed {
+                jit_encoder_unavailable_reason,
+                jit_skipped_due_to_unavailable,
+            } => {
+                assert!(jit_encoder_unavailable_reason.is_some());
+                assert_eq!(jit_skipped_due_to_unavailable, 4);
+            }
+            other => panic!("ModelMissing 熔断绝不可返回 PartialTimeout，实际 {:?}", other),
+        }
+    }
+
+    #[test]
+    fn run_cluster_jit_phase_failed_slots_with_zero_remaining_never_loops() {
+        let cache = Mutex::new(JitEmbeddingLruCache::with_limits(
+            64,
+            1024 * 1024,
+            Duration::from_secs(600),
+        ));
+        let cancel_flag = AtomicBool::new(false);
+        let unique_missing = vec![(
+            "bad-dim-text".to_string(),
+            make_jit_cache_key("gemma_unified", 4, "bad-dim-text"),
+        )];
+        let pending_docs = vec![(0, make_cluster_doc("d-0"), 0)];
+        let mut resolved_slots = vec![None; 1];
+
+        // 即使预算已到期，唯一一条已尝试但维度对齐失败（Failed），remaining == 0，不得返回 PartialTimeout
+        let outcome = run_cluster_jit_phase(
+            true,
+            "gemma_unified",
+            4,
+            1,
+            &cancel_flag,
+            Instant::now() - Duration::from_millis(1),
+            &cache,
+            &unique_missing,
+            pending_docs,
+            &mut resolved_slots,
+            |_, _, _, _| Ok(vec![Some(vec![1.0_f32; 2])]), // 2d < target_dim=4 -> Failed
+            |_| unreachable!(),
+        );
+
+        assert!(
+            matches!(outcome, JitPhaseOutcome::Completed { .. }),
+            "remaining == 0 时即使有 Failed 槽位也必须返回 Completed 而非 PartialTimeout"
+        );
+    }
+
+    #[test]
+    fn run_cluster_jit_phase_classic_light_flushes_cache_on_budget_exit_and_respects_cancel() {
+        let cache = Mutex::new(JitEmbeddingLruCache::with_limits(
+            64,
+            1024 * 1024,
+            Duration::from_secs(600),
+        ));
+        let cancel_flag = AtomicBool::new(false);
+        let unique_missing: Vec<(String, JitCacheKey)> = (0..5)
+            .map(|i| {
+                let text = format!("classic-{i}");
+                let key = make_jit_cache_key("classic_light", 4, &text);
+                (text, key)
+            })
+            .collect();
+        let pending_docs: Vec<_> = (0..5)
+            .map(|i| (i, make_cluster_doc(&format!("c-{i}")), i))
+            .collect();
+        let mut resolved_slots = vec![None; 5];
+
+        // classic_light 过期 deadline：首条编码后即触发预算门控并立即刷写缓存
+        let outcome = run_cluster_jit_phase(
+            false,
+            "classic_light",
+            4,
+            5,
+            &cancel_flag,
+            Instant::now() - Duration::from_millis(1),
+            &cache,
+            &unique_missing,
+            pending_docs.clone(),
+            &mut resolved_slots,
+            |_, _, _, _| unreachable!(),
+            |_| Ok(vec![1.0_f32; 4]),
+        );
+
+        match outcome {
+            JitPhaseOutcome::PartialTimeout {
+                completed,
+                total,
+                remaining,
+            } => {
+                assert_eq!(total, 5);
+                assert_eq!(completed, 1);
+                assert_eq!(remaining, 4);
+            }
+            other => panic!("expected PartialTimeout for classic_light, got {:?}", other),
+        }
+        assert!(
+            cache.lock().unwrap().get(&unique_missing[0].1).is_some(),
+            "classic_light 提前退出时必须已刷写首条缓存"
+        );
+
+        // cancel_flag 置位时立即返回 Cancelled
+        cancel_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut resolved_slots_cancel = vec![None; 5];
+        let cancel_outcome = run_cluster_jit_phase(
+            false,
+            "classic_light",
+            4,
+            5,
+            &cancel_flag,
+            Instant::now() + Duration::from_secs(30),
+            &cache,
+            &unique_missing,
+            pending_docs,
+            &mut resolved_slots_cancel,
+            |_, _, _, _| unreachable!(),
+            |_| unreachable!("cancelled before encoding"),
+        );
+        assert!(matches!(cancel_outcome, JitPhaseOutcome::Cancelled));
     }
 }

@@ -1391,6 +1391,15 @@ pub mod vision {
             Ok(vec![Vec::new(); sentences.len()])
         }
 
+        pub fn encode_gemma_sentences_cancellable(
+            sentences: &[&str],
+            _target_dim: usize,
+            _cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+            _deadline: Option<std::time::Instant>,
+        ) -> anyhow::Result<Vec<Option<Vec<f32>>>> {
+            Ok(vec![Some(Vec::new()); sentences.len()])
+        }
+
         pub fn gemma_cache_identity() -> Option<super::text::EmbedCacheIdentity> {
             None
         }
