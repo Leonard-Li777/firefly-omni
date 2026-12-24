@@ -64,22 +64,14 @@ pub struct FsSearchResponse {
     pub error: Option<String>,
 }
 
-/// 构造 Everything 检索串：path:"dir" keyword
+/// 构造 Everything 检索串：委托至 `omni_fs_search`
 pub fn build_everything_search(dir: &str, keyword: &str) -> String {
-    let dir_trim = dir.trim().trim_end_matches(['\\', '/']);
-    format!("path:\"{}\" {}", dir_trim, keyword.trim())
+    omni_fs_search::build_everything_search(dir, keyword)
 }
 
-/// 判断结果路径是否位于目标目录之下（Windows 大小写不敏感）
+/// 判断结果路径是否位于目标目录之下：委托至 `omni_fs_search`（dunce + Path::components）
 pub fn path_is_under_dir(result_path: &str, dir: &str) -> bool {
-    let dir_trim = dir.trim().trim_end_matches(['\\', '/']);
-    if dir_trim.is_empty() {
-        return false;
-    }
-    let rp = result_path.replace('/', "\\");
-    let dp = dir_trim.replace('/', "\\");
-    rp.to_lowercase()
-        .starts_with(&format!("{}\\", dp.to_lowercase()))
+    omni_fs_search::path_is_under_dir(result_path, dir)
 }
 
 /// 未分析文件高速搜索处理器: GET /api/v1/search/fs

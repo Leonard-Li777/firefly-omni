@@ -1,0 +1,21 @@
+[package]
+name = "omni-fs-search"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-ML local filesystem fast search (Everything IPC on Windows + parallel ignore-based fast-walk)"
+
+[dependencies]
+dunce = "1.0"
+ignore = "0.4"
+serde = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+] }

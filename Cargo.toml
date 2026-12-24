@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/omni-core",
+    "crates/omni-fs-search",
     "crates/omni-extract",
     "crates/omni-server",
     "crates/omni-cli",

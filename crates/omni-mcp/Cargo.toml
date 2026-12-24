@@ -3,17 +3,29 @@ name = "omni-mcp"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "Firefly Omni MCP stdio server (CE-Lite / CE-Extract / Pro)"
 
 [[bin]]
-name = "omni-mcp"
+name = "firefly-omni-mcp"
 path = "src/main.rs"
 
+[features]
+default = ["ce-lite"]
+ce-lite = []
+ce-extract = ["dep:omni-extract", "omni-extract/stub"]
+pro = ["dep:omni-extract", "omni-extract/pro", "dep:omni-pro"]
+
 [dependencies]
-omni-core = { path = "../omni-core" }
-omni-extract = { path = "../omni-extract" }
-omni-pro = { path = "../../omni-pro", package = "omni-pro" }
-tokio = { workspace = true }
+omni-fs-search = { path = "../omni-fs-search" }
+omni-extract = { path = "../omni-extract", default-features = false, optional = true }
+omni-pro = { path = "../../omni-pro", package = "omni-pro", optional = true }
+anyhow = { workspace = true }
+dunce = "1.0"
 serde = { workspace = true }
 serde_json = { workspace = true }
-anyhow = { workspace = true }
+tokio = { version = "1.38", features = ["rt-multi-thread", "macros", "io-std", "io-util"] }
 tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

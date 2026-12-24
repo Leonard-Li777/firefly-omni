@@ -9,7 +9,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 omni-core = { path = "../omni-core" }
-omni-extract = { path = "../omni-extract" }
+omni-extract = { path = "../omni-extract", features = ["pro"] }
 omni-pro = { path = "../../omni-pro", package = "omni-pro" }
 napi = { version = "2.16", features = ["async", "serde-json"] }
 napi-derive = "2.16"

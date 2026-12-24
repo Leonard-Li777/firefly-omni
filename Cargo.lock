@@ -4883,6 +4883,7 @@ dependencies = [
  "lopdf 0.42.0",
  "omni-core",
  "omni-pro",
+ "omni-pro-stub",
  "pdf-inspector",
  "quick-xml 0.36.2",
  "regex",
@@ -4892,6 +4893,18 @@ dependencies = [
  "tracing",
  "windows-sys 0.59.0",
  "zip 2.4.2",
+]
+
+[[package]]
+name = "omni-fs-search"
+version = "0.1.20"
+dependencies = [
+ "dunce",
+ "ignore",
+ "serde",
+ "tempfile",
+ "tracing",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -4921,13 +4934,16 @@ name = "omni-mcp"
 version = "0.1.20"
 dependencies = [
  "anyhow",
- "omni-core",
+ "dunce",
  "omni-extract",
+ "omni-fs-search",
  "omni-pro",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -5029,6 +5045,7 @@ dependencies = [
  "ndarray 0.16.1",
  "omni-core",
  "omni-extract",
+ "omni-fs-search",
  "omni-pro",
  "ort",
  "rand 0.8.8",

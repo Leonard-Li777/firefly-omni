@@ -1,3 +1,9 @@
+#[cfg(not(any(feature = "pro", feature = "stub")))]
+compile_error!("omni-extract 必须显式选择 pro 或 stub 后端（features = [\"pro\"] 或 features = [\"stub\"]）");
+
+#[cfg(all(feature = "stub", not(feature = "pro")))]
+use omni_pro_stub as omni_pro;
+
 use omni_core::{to_native_path_str, OmniConfig, OmniExtractionResult};
 use omni_pro::OmniVisionEngine;
 use anyhow::Result;
