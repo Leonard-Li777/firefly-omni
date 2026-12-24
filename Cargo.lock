@@ -4935,6 +4935,7 @@ version = "0.1.20"
 dependencies = [
  "anyhow",
  "dunce",
+ "omni-core",
  "omni-extract",
  "omni-fs-search",
  "omni-pro",

@@ -12,11 +12,12 @@ path = "src/main.rs"
 [features]
 default = ["ce-lite"]
 ce-lite = []
-ce-extract = ["dep:omni-extract", "omni-extract/stub"]
-pro = ["dep:omni-extract", "omni-extract/pro", "dep:omni-pro"]
+ce-extract = ["dep:omni-core", "dep:omni-extract", "omni-extract/stub"]
+pro = ["dep:omni-core", "dep:omni-extract", "omni-extract/pro", "dep:omni-pro"]
 
 [dependencies]
 omni-fs-search = { path = "../omni-fs-search" }
+omni-core = { path = "../omni-core", optional = true }
 omni-extract = { path = "../omni-extract", default-features = false, optional = true }
 omni-pro = { path = "../../omni-pro", package = "omni-pro", optional = true }
 anyhow = { workspace = true }

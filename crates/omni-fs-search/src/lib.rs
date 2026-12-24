@@ -253,11 +253,47 @@ fn num_threads() -> usize {
         .unwrap_or(4)
 }
 
-/// 统一双轨搜索入口（Windows 优先探测 Everything IPC，不可用时限频告警并无缝降轨至 fast_walk）
+/// 统一双轨搜索入口（Windows 优先通过 Everything IPC WM_COPYDATA QUERY2W 检索，不可用或空结果时限频告警并无缝降轨至 fast_walk）
 pub fn search_fs(dir: &str, keyword: &str, limit: usize) -> FsSearchResponse {
+    let start = Instant::now();
+    let limit = limit.clamp(1, 2000);
+    let root = Path::new(dir);
+
+    if dir.trim().is_empty() || !root.exists() {
+        return FsSearchResponse {
+            items: Vec::new(),
+            total: 0,
+            returned: 0,
+            duration_ms: start.elapsed().as_millis() as u64,
+            source: "fast_walk".to_string(),
+            error: Some(format!("搜索目录不存在: {dir}")),
+        };
+    }
+
     #[cfg(windows)]
     {
-        if !is_everything_window_present() {
+        if is_everything_available() {
+            match query_everything_ipc(dir, keyword, limit) {
+                Some(items) if !items.is_empty() => {
+                    let returned = items.len();
+                    return FsSearchResponse {
+                        items,
+                        total: returned,
+                        returned,
+                        duration_ms: start.elapsed().as_millis() as u64,
+                        source: "everything".to_string(),
+                        error: None,
+                    };
+                }
+                Some(_) => {
+                    // 空结果时仍降轨 fast_walk，避免目录未被 Everything 索引时漏检
+                    warn_everything_fallback_rate_limited("everything_ipc_empty_result");
+                }
+                None => {
+                    warn_everything_fallback_rate_limited("everything_ipc_failed_or_timeout");
+                }
+            }
+        } else {
             warn_everything_fallback_rate_limited("everything_window_not_found");
         }
     }
@@ -269,15 +305,447 @@ pub fn search_fs(dir: &str, keyword: &str, limit: usize) -> FsSearchResponse {
     search_fast_walk(dir, keyword, limit)
 }
 
+/// 探测本地 Windows 环境中 Everything 进程是否正处于运行状态
+pub fn is_everything_available() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
+        let class_name: Vec<u16> = "EVERYTHING_TASKBAR_NOTIFICATION\0"
+            .encode_utf16()
+            .collect();
+        // SAFETY: 静态 NUL 结尾 UTF-16 类名，只读探测窗口句柄，无特权需求
+        let hwnd = unsafe { FindWindowW(class_name.as_ptr(), std::ptr::null()) };
+        !hwnd.is_null()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Windows Everything IPC 查询（WM_COPYDATA QUERY2W）；非 Windows 或失败返回 None
+pub fn query_everything_ipc(
+    search_dir: &str,
+    keyword: &str,
+    limit: usize,
+) -> Option<Vec<FsSearchItem>> {
+    #[cfg(windows)]
+    {
+        everything_ipc::query(search_dir, keyword, limit)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (search_dir, keyword, limit);
+        None
+    }
+}
+
+/// Everything IPC 协议实现（仅 Windows）
+/// 常量与结构布局严格对齐 voidtools Everything-SDK everything_ipc.h
 #[cfg(windows)]
-fn is_everything_window_present() -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
-    let class_name: Vec<u16> = "EVERYTHING_TASKBAR_NOTIFICATION\0"
-        .encode_utf16()
-        .collect();
-    // SAFETY: 静态 NUL 结尾 UTF-16 类名，只读探测窗口句柄，无特权需求
-    let hwnd = unsafe { FindWindowW(class_name.as_ptr(), std::ptr::null()) };
-    !hwnd.is_null()
+pub mod everything_ipc {
+    use super::{build_everything_search, path_is_under_dir, FsSearchItem};
+    use std::ffi::c_void;
+    use std::path::Path;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use windows_sys::Win32::Foundation::{HWND, LRESULT, WPARAM};
+    use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW,
+        PostQuitMessage, RegisterClassExW, SendMessageW, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
+        CW_USEDEFAULT, MSG, WM_COPYDATA, WM_DESTROY, WM_USER, WNDCLASSEXW,
+    };
+
+    const EVERYTHING_IPC_WNDCLASS: &[u16] = &[
+        b'E' as u16, b'V' as u16, b'E' as u16, b'R' as u16, b'Y' as u16, b'T' as u16,
+        b'H' as u16, b'I' as u16, b'N' as u16, b'G' as u16, b'_' as u16, b'T' as u16,
+        b'A' as u16, b'S' as u16, b'K' as u16, b'B' as u16, b'A' as u16, b'R' as u16,
+        b'_' as u16, b'N' as u16, b'O' as u16, b'T' as u16, b'I' as u16, b'F' as u16,
+        b'I' as u16, b'C' as u16, b'A' as u16, b'T' as u16, b'I' as u16, b'O' as u16,
+        b'N' as u16, 0,
+    ];
+
+    const EVERYTHING_WM_IPC: u32 = WM_USER;
+    const EVERYTHING_IPC_COPYDATA_QUERY2W: usize = 18;
+    const REQ_NAME: u32 = 0x0000_0001;
+    const REQ_PATH: u32 = 0x0000_0002;
+    const REQ_SIZE: u32 = 0x0000_0010;
+    const REQ_DATE_MODIFIED: u32 = 0x0000_0040;
+    const SORT_NAME_ASC: u32 = 1;
+    const ITEM_FOLDER: u32 = 0x0000_0001;
+    const REPLY_COPYDATA_ID: u32 = 0x0FF1_CE01;
+    const IPC_TIMEOUT: Duration = Duration::from_millis(1500);
+
+    const REPLY_CLASS_NAME: &[u16] = &[
+        b'F' as u16, b'i' as u16, b'r' as u16, b'e' as u16, b'f' as u16, b'l' as u16,
+        b'y' as u16, b'O' as u16, b'm' as u16, b'n' as u16, b'i' as u16, b'R' as u16,
+        b'e' as u16, b'p' as u16, b'l' as u16, b'y' as u16, 0,
+    ];
+
+    struct ReplyState {
+        items: Vec<FsSearchItem>,
+        dir: String,
+        keyword: String,
+        limit: usize,
+        done: bool,
+    }
+
+    pub fn query(search_dir: &str, keyword: &str, limit: usize) -> Option<Vec<FsSearchItem>> {
+        let (tx, rx) = mpsc::channel::<Option<Vec<FsSearchItem>>>();
+        let dir = search_dir.to_string();
+        let kw = keyword.to_string();
+
+        let handle = std::thread::spawn(move || {
+            let result = run_ipc_query(&dir, &kw, limit);
+            let _ = tx.send(result);
+        });
+
+        match rx.recv_timeout(IPC_TIMEOUT) {
+            Ok(items) => {
+                let _ = handle.join();
+                items
+            }
+            Err(_) => None,
+        }
+    }
+
+    unsafe extern "system" fn reply_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: isize,
+    ) -> LRESULT {
+        if msg == WM_COPYDATA {
+            let cds = lparam as *const COPYDATASTRUCT;
+            if !cds.is_null() {
+                let cds = &*cds;
+                if cds.dwData as u32 == REPLY_COPYDATA_ID
+                    && !cds.lpData.is_null()
+                    && cds.cbData > 0
+                {
+                    let state_ptr = THREAD_STATE.with(|s| s.get());
+                    if !state_ptr.is_null() {
+                        let state = &mut *state_ptr;
+                        parse_everything_list2(
+                            cds.lpData as *const u8,
+                            cds.cbData as usize,
+                            &state.dir,
+                            &state.keyword,
+                            state.limit,
+                            &mut state.items,
+                        );
+                        state.done = true;
+                        PostQuitMessage(0);
+                        return 1;
+                    }
+                }
+            }
+            return 1;
+        }
+        if msg == WM_DESTROY {
+            PostQuitMessage(0);
+            return 0;
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    thread_local! {
+        static THREAD_STATE: std::cell::Cell<*mut ReplyState> =
+            const { std::cell::Cell::new(std::ptr::null_mut()) };
+    }
+
+    fn run_ipc_query(search_dir: &str, keyword: &str, limit: usize) -> Option<Vec<FsSearchItem>> {
+        let everything_hwnd =
+            unsafe { FindWindowW(EVERYTHING_IPC_WNDCLASS.as_ptr(), std::ptr::null()) };
+        if everything_hwnd.is_null() {
+            return None;
+        }
+
+        let db_loaded = unsafe { SendMessageW(everything_hwnd, EVERYTHING_WM_IPC, 401, 0) };
+        if db_loaded == 0 {
+            return None;
+        }
+
+        let mut state = Box::new(ReplyState {
+            items: Vec::new(),
+            dir: search_dir.to_string(),
+            keyword: keyword.to_string(),
+            limit,
+            done: false,
+        });
+        let state_ptr: *mut ReplyState = &mut *state;
+
+        unsafe {
+            THREAD_STATE.with(|s| s.set(state_ptr));
+
+            let hinstance = GetModuleHandleW(std::ptr::null());
+            let wnd_class = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(reply_wnd_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinstance,
+                hIcon: std::ptr::null_mut(),
+                hCursor: std::ptr::null_mut(),
+                hbrBackground: std::ptr::null_mut(),
+                lpszMenuName: std::ptr::null(),
+                lpszClassName: REPLY_CLASS_NAME.as_ptr(),
+                hIconSm: std::ptr::null_mut(),
+            };
+            let _ = RegisterClassExW(&wnd_class);
+
+            let reply_hwnd = CreateWindowExW(
+                0,
+                REPLY_CLASS_NAME.as_ptr(),
+                REPLY_CLASS_NAME.as_ptr(),
+                0,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                hinstance,
+                std::ptr::null_mut(),
+            );
+            if reply_hwnd.is_null() {
+                THREAD_STATE.with(|s| s.set(std::ptr::null_mut()));
+                return None;
+            }
+
+            let search = build_everything_search(search_dir, keyword);
+            let search_utf16: Vec<u16> = search.encode_utf16().chain(std::iter::once(0)).collect();
+            let header_len = 28usize;
+            let total_len = header_len + search_utf16.len() * 2;
+            let mut payload: Vec<u8> = vec![0u8; total_len];
+
+            let reply_hwnd_u32 = reply_hwnd as u32;
+            write_u32_le(&mut payload[0..4], reply_hwnd_u32);
+            write_u32_le(&mut payload[4..8], REPLY_COPYDATA_ID);
+            write_u32_le(&mut payload[8..12], 0);
+            write_u32_le(&mut payload[12..16], 0);
+            write_u32_le(&mut payload[16..20], limit as u32);
+            write_u32_le(
+                &mut payload[20..24],
+                REQ_NAME | REQ_PATH | REQ_SIZE | REQ_DATE_MODIFIED,
+            );
+            write_u32_le(&mut payload[24..28], SORT_NAME_ASC);
+            for (i, unit) in search_utf16.iter().enumerate() {
+                let off = header_len + i * 2;
+                payload[off] = (*unit & 0xFF) as u8;
+                payload[off + 1] = (*unit >> 8) as u8;
+            }
+
+            let cds = COPYDATASTRUCT {
+                dwData: EVERYTHING_IPC_COPYDATA_QUERY2W,
+                cbData: payload.len() as u32,
+                lpData: payload.as_mut_ptr() as *mut c_void,
+            };
+
+            let sent = SendMessageW(
+                everything_hwnd,
+                WM_COPYDATA,
+                reply_hwnd as WPARAM,
+                &cds as *const COPYDATASTRUCT as isize,
+            );
+            if sent == 0 {
+                DestroyWindow(reply_hwnd);
+                THREAD_STATE.with(|s| s.set(std::ptr::null_mut()));
+                return None;
+            }
+
+            let mut msg: MSG = std::mem::zeroed();
+            loop {
+                let ret = GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0);
+                if ret == 0 || ret == -1 {
+                    break;
+                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+                if state.done {
+                    break;
+                }
+            }
+
+            DestroyWindow(reply_hwnd);
+            THREAD_STATE.with(|s| s.set(std::ptr::null_mut()));
+        }
+
+        Some(state.items)
+    }
+
+    fn write_u32_le(buf: &mut [u8], v: u32) {
+        buf[0] = (v & 0xFF) as u8;
+        buf[1] = ((v >> 8) & 0xFF) as u8;
+        buf[2] = ((v >> 16) & 0xFF) as u8;
+        buf[3] = ((v >> 24) & 0xFF) as u8;
+    }
+
+    fn read_u32_le(buf: &[u8], off: usize) -> Option<u32> {
+        if off + 4 > buf.len() {
+            return None;
+        }
+        Some(u32::from_le_bytes([
+            buf[off],
+            buf[off + 1],
+            buf[off + 2],
+            buf[off + 3],
+        ]))
+    }
+
+    fn read_u64_le(buf: &[u8], off: usize) -> Option<u64> {
+        if off + 8 > buf.len() {
+            return None;
+        }
+        Some(u64::from_le_bytes([
+            buf[off],
+            buf[off + 1],
+            buf[off + 2],
+            buf[off + 3],
+            buf[off + 4],
+            buf[off + 5],
+            buf[off + 6],
+            buf[off + 7],
+        ]))
+    }
+
+    pub fn parse_everything_list2(
+        data: *const u8,
+        len: usize,
+        dir: &str,
+        keyword: &str,
+        limit: usize,
+        out: &mut Vec<FsSearchItem>,
+    ) {
+        if data.is_null() || len < 20 {
+            return;
+        }
+        let buf = unsafe { std::slice::from_raw_parts(data, len) };
+        let numitems = read_u32_le(buf, 4).unwrap_or(0) as usize;
+        let request_flags = read_u32_le(buf, 12).unwrap_or(0);
+        if numitems == 0 {
+            return;
+        }
+
+        let kw_lower = keyword.to_lowercase();
+        let mut cursor = 20usize;
+
+        for _ in 0..numitems {
+            if cursor + 8 > buf.len() {
+                break;
+            }
+            let item_flags = read_u32_le(buf, cursor).unwrap_or(0);
+            let data_offset = read_u32_le(buf, cursor + 4).unwrap_or(0) as usize;
+            cursor += 8;
+
+            if data_offset >= buf.len() {
+                continue;
+            }
+
+            let mut p = data_offset;
+            let mut name = String::new();
+            let mut path = String::new();
+            let mut size = 0u64;
+            let mut mtime = None;
+
+            if request_flags & REQ_NAME != 0 {
+                if let Some((s, next)) = read_ipc_wstring(buf, p) {
+                    name = s;
+                    p = next;
+                }
+            }
+            if request_flags & REQ_PATH != 0 {
+                if let Some((s, next)) = read_ipc_wstring(buf, p) {
+                    path = s;
+                    p = next;
+                }
+            }
+            if request_flags & REQ_SIZE != 0 {
+                size = read_u64_le(buf, p).unwrap_or(0);
+                p += 8;
+            }
+            if request_flags & REQ_DATE_MODIFIED != 0 {
+                if let Some(ft) = read_u64_le(buf, p) {
+                    mtime = filetime_to_unix_secs(ft);
+                }
+            }
+
+            let full = if !path.is_empty() && !name.is_empty() {
+                let sep = if path.ends_with('\\') || path.ends_with('/') {
+                    String::new()
+                } else {
+                    "\\".to_string()
+                };
+                format!("{path}{sep}{name}")
+            } else if !path.is_empty() {
+                path.clone()
+            } else {
+                name.clone()
+            };
+
+            if full.is_empty() || name.is_empty() {
+                continue;
+            }
+            if !kw_lower.is_empty() && !name.to_lowercase().contains(&kw_lower) {
+                continue;
+            }
+            if !path_is_under_dir(&full, dir) {
+                continue;
+            }
+
+            let is_directory = item_flags & ITEM_FOLDER != 0;
+            let extension = if is_directory {
+                None
+            } else {
+                Path::new(&name)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_lowercase())
+            };
+
+            out.push(FsSearchItem {
+                name,
+                path: full,
+                size: if is_directory { 0 } else { size },
+                is_directory,
+                extension,
+                mtime,
+            });
+
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+
+    fn read_ipc_wstring(buf: &[u8], off: usize) -> Option<(String, usize)> {
+        let char_len = read_u32_le(buf, off)? as usize;
+        let text_start = off + 4;
+        let byte_len = (char_len + 1) * 2;
+        if text_start + byte_len > buf.len() {
+            return None;
+        }
+        let units: Vec<u16> = (0..char_len)
+            .map(|i| {
+                let o = text_start + i * 2;
+                u16::from_le_bytes([buf[o], buf[o + 1]])
+            })
+            .collect();
+        let s = String::from_utf16_lossy(&units);
+        Some((s, text_start + byte_len))
+    }
+
+    fn filetime_to_unix_secs(ft: u64) -> Option<u64> {
+        if ft == 0 {
+            return None;
+        }
+        const EPOCH_DIFF: u64 = 11_644_473_600;
+        Some((ft / 10_000_000).saturating_sub(EPOCH_DIFF))
+    }
 }
 
 #[cfg(test)]
