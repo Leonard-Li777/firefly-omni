@@ -42,6 +42,7 @@ use omni_pro::{
     UnmappedStats,
 };
 
+pub mod cluster_prewarm_session;
 pub mod cpu_engine;
 pub mod routes;
 pub mod service_discovery;
@@ -355,6 +356,22 @@ pub fn create_app_router(state: AppState) -> Router {
             .route("/api/search/index", post(search_index_handler))
             .route("/api/search/hybrid", post(search_hybrid_handler))
             .route("/api/search/cluster", post(search_cluster_handler))
+            .route(
+                "/api/search/cluster/session/create",
+                post(cluster_prewarm_session::cluster_session_create_handler),
+            )
+            .route(
+                "/api/search/cluster/session/append",
+                post(cluster_prewarm_session::cluster_session_append_handler),
+            )
+            .route(
+                "/api/search/cluster/session/run",
+                post(cluster_prewarm_session::cluster_session_run_handler),
+            )
+            .route(
+                "/api/search/cluster/session/:id",
+                axum::routing::delete(cluster_prewarm_session::cluster_session_delete_handler),
+            )
             .route("/api/taxonomy/resolve-parent", post(taxonomy_resolve_parent_handler))
             .route("/api/reconnect", post(reconnect_omw_handler))
             .route("/api/v1/omw/lookup", post(omw_lookup_handler))
@@ -8690,7 +8707,7 @@ pub(crate) fn fit_embedding_to_dim(mut vector: Vec<f32>, target_dim: usize) -> O
     Some(vector)
 }
 
-fn normalize_embedding_dim(profile: &str, requested: Option<usize>, configured_mrl: usize) -> usize {
+pub(crate) fn normalize_embedding_dim(profile: &str, requested: Option<usize>, configured_mrl: usize) -> usize {
     let is_gemma = profile.contains("gemma");
     if !is_gemma {
         if let Some(dim) = requested {
@@ -8728,7 +8745,7 @@ pub struct JitProgress {
     pub remaining: usize,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchClusterResponse {
     pub success: bool,
@@ -9475,14 +9492,8 @@ async fn search_cluster_handler(
             // 文件（如 工具.lnk）会把标题向量混入混合检索候选池，以高余弦污染语义排序。
 
             // JIT 即时向量补全自愈 (ADR-0056):
-            // 优先用富文本（主题词优先，缺词时为剥掉模板骨架的文件名），其次主题词，最后指纹兜底
-            let text_to_embed = if let Some(text) = embedding_text {
-                text.to_string()
-            } else if !doc.keywords.is_empty() {
-                doc.keywords.join(" ")
-            } else {
-                doc.fingerprint.clone()
-            };
+            // 复用 cluster_prewarm_session::derive_jit_text 作为 Rust 端唯一 JIT 文本派生函数
+            let text_to_embed = cluster_prewarm_session::derive_jit_text(&doc);
             let cache_key = make_jit_cache_key(&cache_profile, target_dim, &text_to_embed);
             jit_candidates.push((slot_idx, doc, text_to_embed, cache_key));
         }
