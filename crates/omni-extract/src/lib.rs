@@ -31,7 +31,7 @@ pub fn build_magika_metadata_value(detected: &omni_core::FileTypeDetection) -> s
     let trimmed_group = detected.group.trim();
     let mime_lower = detected.mime_type.trim().to_ascii_lowercase();
     let group = if !trimmed_group.is_empty() && !trimmed_group.eq_ignore_ascii_case("unknown") {
-        trimmed_group.to_string()
+        trimmed_group.to_ascii_lowercase()
     } else {
         determine_file_group("", &mime_lower).to_string()
     };
