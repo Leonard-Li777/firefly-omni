@@ -8,8 +8,8 @@ license.workspace = true
 base64 = "0.22"
 omni-core = { path = "../omni-core" }
 omni-fs-search = { path = "../omni-fs-search" }
-omni-extract = { path = "../omni-extract", features = ["pro"] }
-omni-pro = { path = "../../omni-pro", package = "omni-pro" }
+omni-extract = { path = "../omni-extract", features = ["stub"] }
+omni-pro = { path = "../omni-pro-stub", package = "omni-pro-stub" }
 axum.workspace = true
 tower-http.workspace = true
 tokio.workspace = true
