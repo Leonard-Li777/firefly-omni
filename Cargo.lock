@@ -5047,7 +5047,7 @@ dependencies = [
  "omni-core",
  "omni-extract",
  "omni-fs-search",
- "omni-pro-stub",
+ "omni-pro",
  "ort",
  "rand 0.8.8",
  "roaring",
