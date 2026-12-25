@@ -21,6 +21,83 @@ pub mod design_tier0;
 pub use omni_pro::fact_tags::*;
 
 
+/// 统一构造 `metadata["magika"]` 的单一事实源（SSOT）纯函数（严格单参，严禁传入磁盘 `ext`）。
+///
+/// - `group` 优先级：优先保留 `detected.group`（非空且非 `"unknown"`）；仅为空或 `"unknown"` 时
+///   回退调用 `determine_file_group("", &detected.mime_type)`（显式传空 `ext`，防伪装后缀覆写大类）。
+/// - `extensions` 归一化：`trim` → 去前导 `.` → 小写化 → 过滤空串 → 保序去重。
+// @pitfall: 必须以 detect_file_type 真实结果为唯一真源，严禁用磁盘 ext 或 0.995 覆写
+pub fn build_magika_metadata_value(detected: &omni_core::FileTypeDetection) -> serde_json::Value {
+    let trimmed_group = detected.group.trim();
+    let mime_lower = detected.mime_type.trim().to_ascii_lowercase();
+    let group = if !trimmed_group.is_empty() && !trimmed_group.eq_ignore_ascii_case("unknown") {
+        trimmed_group.to_string()
+    } else {
+        determine_file_group("", &mime_lower).to_string()
+    };
+
+    let mut normalized_extensions: Vec<String> = Vec::with_capacity(detected.extensions.len());
+    for raw in &detected.extensions {
+        let cleaned = raw
+            .trim()
+            .trim_start_matches('.')
+            .trim()
+            .to_ascii_lowercase();
+        if !cleaned.is_empty() && !normalized_extensions.iter().any(|e| e == &cleaned) {
+            normalized_extensions.push(cleaned);
+        }
+    }
+
+    serde_json::json!({
+        "label": detected.label,
+        "mime_type": detected.mime_type,
+        "group": group,
+        "name": detected.description,
+        "score": detected.score,
+        "description": detected.description,
+        "extensions": normalized_extensions,
+        "source": detected.source
+    })
+}
+
+/// 基于 `FileTypeDetection` 与磁盘扩展名判定 `(is_image, is_video, is_audio)` 媒体分支。
+///
+/// 高置信真实 MIME（`score >= 0.8` 且 `mime_type` 非空且非 `application/octet-stream`）时，
+/// 严格以 `detected.mime_type` 为准（杜绝伪装 `.png` 的纯文本误入 `is_image`，同时保证伪装 `.txt` 的 PNG 命中 `is_image`）；
+/// 仅当 MIME 未知或低置信时才回退结合磁盘 `ext` 判断。
+// @pitfall: 必须以 detect_file_type 真实结果为唯一真源，严禁用磁盘 ext 或 0.995 覆写
+pub fn resolve_media_routing(
+    detected: &omni_core::FileTypeDetection,
+    disk_ext: &str,
+) -> (bool, bool, bool) {
+    let mime_lower = detected.mime_type.trim().to_ascii_lowercase();
+    let high_conf_mime = detected.score >= 0.8
+        && !mime_lower.is_empty()
+        && mime_lower != "application/octet-stream";
+
+    if high_conf_mime {
+        (
+            mime_lower.starts_with("image/"),
+            mime_lower.starts_with("video/"),
+            mime_lower.starts_with("audio/"),
+        )
+    } else {
+        let ext = disk_ext
+            .trim()
+            .trim_start_matches('.')
+            .trim()
+            .to_ascii_lowercase();
+        let is_image = mime_lower.starts_with("image/")
+            || matches!(
+                ext.as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tiff"
+            );
+        let is_video = mime_lower.starts_with("video/") || omni_core::is_video_ext(&ext);
+        let is_audio = mime_lower.starts_with("audio/") || omni_core::is_audio_ext(&ext);
+        (is_image, is_video, is_audio)
+    }
+}
+
 /// 文档与元数据全量提取引擎 (完全对齐 Node.js 端全功能 Pipeline)
 pub struct OmniExtractor;
 
@@ -30,18 +107,53 @@ impl OmniExtractor {
     }
 
     pub async fn extract<P: AsRef<Path>>(path: P, config: &OmniConfig) -> Result<OmniExtractionResult> {
+        Self::extract_with_detection(path, config, None).await
+    }
+
+    /// 复用前置 `FileTypeDetection` 的文档与元数据提取入口：
+    /// 当 `pre_detected` 为 `Some(detected)` 时，严禁再次调用 `detect_file_type` 或触发第二次 ONNX 推理。
+    // @pitfall: 必须以 detect_file_type 真实结果为唯一真源，严禁用磁盘 ext 或 0.995 覆写
+    pub async fn extract_with_detection<P: AsRef<Path>>(
+        path: P,
+        config: &OmniConfig,
+        pre_detected: Option<omni_core::FileTypeDetection>,
+    ) -> Result<OmniExtractionResult> {
+        Self::extract_with_detector(path, config, pre_detected, |p| {
+            OmniVisionEngine::detect_file_type(p)
+        })
+        .await
+    }
+
+    async fn extract_with_detector<P, F>(
+        path: P,
+        config: &OmniConfig,
+        pre_detected: Option<omni_core::FileTypeDetection>,
+        detect_fn: F,
+    ) -> Result<OmniExtractionResult>
+    where
+        P: AsRef<Path>,
+        F: FnOnce(&Path) -> omni_core::FileTypeDetection,
+    {
         let t_extract_start = std::time::Instant::now();
         let p = path.as_ref();
         let path_str = to_native_path_str(p);
         let metadata = std::fs::metadata(p)?;
         let file_size = metadata.len();
 
-        // 识别真实 MIME 类型与扩展名（Pro: Magika ONNX / 魔数快判；CE: 确定性魔数头，严禁伪造 固定高置信度）
-        let t_magika_start = std::time::Instant::now();
-        let detected = OmniVisionEngine::detect_file_type(p);
+        // 识别真实 MIME 类型与扩展名（Pro: Magika ONNX / 魔数快判；CE: 确定性魔数头，严禁伪造固定高置信度）
+        // 当上游已透传 pre_detected（Some）时直接复用，确保全链路 1× 类型探测 / 1× ONNX 推理。
+        // @pitfall: 必须以 detect_file_type 真实结果为唯一真源，严禁用磁盘 ext 或 0.995 覆写
+        let (detected, magika_duration_ms) = match pre_detected {
+            Some(d) => (d, 0u64),
+            None => {
+                let t_magika_start = std::time::Instant::now();
+                let d = detect_fn(p);
+                let ms = t_magika_start.elapsed().as_millis() as u64;
+                (d, ms)
+            }
+        };
         let mime_type = detected.mime_type.clone();
         let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
-        let magika_duration_ms = t_magika_start.elapsed().as_millis() as u64;
 
         let mut result = OmniExtractionResult {
             file_path: path_str.clone(),
@@ -49,20 +161,7 @@ impl OmniExtractor {
             file_size,
             markdown_content: String::new(),
             metadata: serde_json::json!({
-                "magika": {
-                    "label": detected.label,
-                    "mime_type": detected.mime_type,
-                    "group": if detected.group == "unknown" {
-                        determine_file_group(&ext, &mime_type).to_string()
-                    } else {
-                        detected.group
-                    },
-                    "name": detected.description,
-                    "score": detected.score,
-                    "description": detected.description,
-                    "extensions": detected.extensions,
-                    "source": detected.source
-                }
+                "magika": build_magika_metadata_value(&detected)
             }),
             phash: None,
             is_corrupted: file_size == 0,
@@ -97,9 +196,7 @@ impl OmniExtractor {
                 })
                 .unwrap_or(false);
         let is_pdf = ext == "pdf" || mime_type == "application/pdf" || is_ai_pdf;
-        let is_image = mime_type.starts_with("image/") || matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tiff");
-        let is_audio = mime_type.starts_with("audio/") || matches!(ext.as_str(), "mp3" | "flac" | "wav" | "aac" | "ogg" | "m4a");
-        let is_video = mime_type.starts_with("video/") || matches!(ext.as_str(), "mp4" | "mkv" | "mov" | "avi");
+        let (is_image, is_video, is_audio) = resolve_media_routing(&detected, &ext);
         let is_office = matches!(ext.as_str(), "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "odt" | "ods" | "odp" | "numbers" | "rtf" | "epub" | "fb2" | "mobi");
         let is_unknown_raw = !is_image && !is_audio && !is_video && !is_pdf && !is_office;
         let is_text_or_code = is_plain_text_or_code_ext(&ext) || mime_type.starts_with("text/") || mime_type.contains("json") || mime_type.contains("xml") || is_unknown_raw;
@@ -3119,5 +3216,165 @@ mod structural_fidelity_tests {
                 .expect("Windows verbatim path should normalize");
             assert_eq!(norm, r"D:\assets\sample_photo.afphoto");
         }
+    }
+
+    #[test]
+    fn test_build_magika_metadata_value_group_priority_and_extensions_normalization() {
+        // 1) detected.group 非空且非 unknown 时严格保留（绝不被外部磁盘后缀污染）
+        let detected_img = omni_core::FileTypeDetection {
+            label: "png".to_string(),
+            mime_type: "image/png".to_string(),
+            group: "image".to_string(),
+            description: "PNG image data".to_string(),
+            score: 1.0,
+            extensions: vec![
+                " .PNG ".to_string(),
+                "png".to_string(),
+                "".to_string(),
+                "   ".to_string(),
+                "..APNG".to_string(),
+                ".Png".to_string(),
+            ],
+            source: "magic_header".to_string(),
+        };
+        let val = build_magika_metadata_value(&detected_img);
+        assert_eq!(val["label"], "png");
+        assert_eq!(val["mime_type"], "image/png");
+        assert_eq!(val["group"], "image");
+        assert_eq!(val["score"], 1.0);
+        assert_ne!(val["score"].as_f64().unwrap(), 0.995);
+        assert_eq!(val["source"], "magic_header");
+        assert_eq!(val["extensions"], serde_json::json!(["png", "apng"]));
+
+        // 2) detected.group 为 "unknown" 或空串时，仅按 MIME 回退（显式传空 ext）
+        let detected_unknown_group = omni_core::FileTypeDetection {
+            label: "pdf".to_string(),
+            mime_type: "application/pdf".to_string(),
+            group: "unknown".to_string(),
+            description: "PDF document".to_string(),
+            score: 0.98,
+            extensions: vec![".PDF".to_string()],
+            source: "magika_onnx".to_string(),
+        };
+        let val_pdf = build_magika_metadata_value(&detected_unknown_group);
+        assert_eq!(val_pdf["group"], "document");
+        assert_eq!(val_pdf["extensions"], serde_json::json!(["pdf"]));
+
+        let detected_empty_group = omni_core::FileTypeDetection {
+            label: "txt".to_string(),
+            mime_type: "text/plain".to_string(),
+            group: "   ".to_string(),
+            description: "Plain text".to_string(),
+            score: 0.92,
+            extensions: vec!["txt".to_string()],
+            source: "magika_onnx".to_string(),
+        };
+        let val_txt = build_magika_metadata_value(&detected_empty_group);
+        assert_eq!(val_txt["group"], "text");
+    }
+
+    #[test]
+    fn test_resolve_media_routing_high_confidence_mime_beats_disguised_ext() {
+        // AC-1: 伪装 .png 的纯文本（高置信 text/plain）不进入 is_image
+        let fake_png_text = omni_core::FileTypeDetection {
+            label: "txt".to_string(),
+            mime_type: "text/plain".to_string(),
+            group: "text".to_string(),
+            description: "Plain text".to_string(),
+            score: 0.96,
+            extensions: vec!["txt".to_string()],
+            source: "magika_onnx".to_string(),
+        };
+        assert_eq!(resolve_media_routing(&fake_png_text, "png"), (false, false, false));
+
+        // AC-1: 伪装 .txt 的真实 PNG（高置信 image/png）正确进入 is_image
+        let fake_txt_png = omni_core::FileTypeDetection {
+            label: "png".to_string(),
+            mime_type: "image/png".to_string(),
+            group: "image".to_string(),
+            description: "PNG image data".to_string(),
+            score: 1.0,
+            extensions: vec!["png".to_string()],
+            source: "magic_header".to_string(),
+        };
+        assert_eq!(resolve_media_routing(&fake_txt_png, "txt"), (true, false, false));
+
+        // 伪装 .mp3 的纯文本不进入 is_audio
+        assert_eq!(resolve_media_routing(&fake_png_text, "mp3"), (false, false, false));
+
+        // 低置信度或 application/octet-stream 时回退磁盘 ext
+        let low_conf = omni_core::FileTypeDetection {
+            label: "unknown".to_string(),
+            mime_type: "application/octet-stream".to_string(),
+            group: "unknown".to_string(),
+            description: "Unknown".to_string(),
+            score: 0.5,
+            extensions: vec![],
+            source: "extension_policy".to_string(),
+        };
+        assert_eq!(resolve_media_routing(&low_conf, "png"), (true, false, false));
+        assert_eq!(resolve_media_routing(&low_conf, "mp4"), (false, true, false));
+        assert_eq!(resolve_media_routing(&low_conf, "mp3"), (false, false, true));
+    }
+
+    #[tokio::test]
+    async fn test_extract_with_detection_skips_second_detect_and_keeps_magika_ssot() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 构造伪装为 .png 的纯文本文件（使用 pid + 纳秒时间戳防并行测试竞态）
+        let unique_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let temp_path = std::env::temp_dir().join(format!(
+            "omni_test_disguised_text_{}_{}.png",
+            std::process::id(),
+            unique_ns
+        ));
+        {
+            let mut file = File::create(&temp_path).unwrap();
+            writeln!(file, "这是一段伪装为 png 后缀的纯文本内容 Hello Magika SSOT").unwrap();
+        }
+
+        let detect_calls = AtomicUsize::new(0);
+        // 模拟上游 /api/perceive 第 1 步仅调用 1 次 detect_file_type
+        let pre_detected = {
+            detect_calls.fetch_add(1, Ordering::SeqCst);
+            omni_core::FileTypeDetection {
+                label: "txt".to_string(),
+                mime_type: "text/plain".to_string(),
+                group: "text".to_string(),
+                description: "Plain text".to_string(),
+                score: 0.94,
+                extensions: vec![".TXT".to_string(), "txt".to_string()],
+                source: "magika_onnx".to_string(),
+            }
+        };
+
+        let mut config = OmniConfig::default();
+        config.enable_image_ocr = false;
+
+        let res = OmniExtractor::extract_with_detector(
+            &temp_path,
+            &config,
+            Some(pre_detected),
+            |_| {
+                detect_calls.fetch_add(1, Ordering::SeqCst);
+                panic!("pre_detected 为 Some 时严禁触发第二次 detect_file_type");
+            },
+        )
+        .await
+        .expect("extract_with_detection should succeed");
+
+        let _ = std::fs::remove_file(&temp_path);
+
+        // AC-2: detect_file_type 全链路总调用次数严格 === 1
+        assert_eq!(detect_calls.load(Ordering::SeqCst), 1);
+        // AC-1: 伪装 .png 纯文本不入 is_image（无 image 元数据，成功提取纯文本正文）
+        assert!(res.metadata.get("image").is_none());
+        assert!(res.markdown_content.contains("Hello Magika SSOT"));
+        assert_eq!(res.metadata["magika"]["group"], "text");
+        assert_eq!(res.metadata["magika"]["extensions"], serde_json::json!(["txt"]));
+        assert_ne!(res.metadata["magika"]["score"].as_f64().unwrap(), 0.995);
     }
 }

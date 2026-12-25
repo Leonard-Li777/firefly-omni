@@ -4112,6 +4112,94 @@ fn nsfw_rating_rank(rating: Option<&str>) -> u8 {
     }
 }
 
+/// 统一保证 `metadata["magika"]` 在所有成功返回分支非空且来自 `detect_file_type` 真源。
+// @pitfall: 必须以 detect_file_type 真实结果为唯一真源，严禁用磁盘 ext 或 0.995 覆写
+fn ensure_perceive_magika_metadata(
+    metadata: &mut serde_json::Value,
+    detected: &omni_core::FileTypeDetection,
+) {
+    let magika_value = omni_extract::build_magika_metadata_value(detected);
+    if let Some(obj) = metadata.as_object_mut() {
+        let missing_or_empty = match obj.get("magika") {
+            None => true,
+            Some(v) => v.is_null() || v.as_object().map(|m| m.is_empty()).unwrap_or(false),
+        };
+        if missing_or_empty {
+            obj.insert("magika".to_string(), magika_value);
+        }
+    } else {
+        *metadata = serde_json::json!({ "magika": magika_value });
+    }
+}
+
+/// `/api/perceive` 非图片分支正文提取分派（复用正文 / `extract_with_detection` / `Err` 降级）。
+/// 所有返回分支均通过 `build_magika_metadata_value` 保障非空 `metadata["magika"]`，
+/// 且底层提取调用固定透传 `Some(detected)` 保证零二次识别。
+// @pitfall: 必须以 detect_file_type 真实结果为唯一真源，严禁用磁盘 ext 或 0.995 覆写
+async fn resolve_non_image_extraction_for_perceive<F, Fut>(
+    file_path: &str,
+    mime_type: &str,
+    file_size: u64,
+    skip_content_extraction: bool,
+    is_video: bool,
+    is_audio: bool,
+    pre_extracted_content: Option<&str>,
+    detected: &omni_core::FileTypeDetection,
+    extract_fn: F,
+) -> OmniExtractionResult
+where
+    F: FnOnce(String, omni_core::FileTypeDetection) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<OmniExtractionResult>>,
+{
+    if skip_content_extraction && !is_video && !is_audio {
+        if let Some(reused) = pre_extracted_content {
+            tracing::debug!(
+                "[OmniServer] 复用已有正文，跳过文件内容萃取: file={}, reused_len={}",
+                file_path,
+                reused.len()
+            );
+            return OmniExtractionResult {
+                file_path: file_path.to_string(),
+                mime_type: mime_type.to_string(),
+                file_size,
+                markdown_content: reused.to_string(),
+                metadata: serde_json::json!({
+                    "magika": omni_extract::build_magika_metadata_value(detected)
+                }),
+                phash: None,
+                is_corrupted: false,
+                benchmark: None,
+            };
+        }
+    }
+
+    match extract_fn(file_path.to_string(), detected.clone()).await {
+        Ok(mut res) => {
+            ensure_perceive_magika_metadata(&mut res.metadata, detected);
+            res
+        }
+        Err(err) => {
+            tracing::warn!(
+                "[OmniServer] 感知基础提取失败: file={}, err={}",
+                file_path,
+                err
+            );
+            OmniExtractionResult {
+                file_path: file_path.to_string(),
+                mime_type: mime_type.to_string(),
+                file_size,
+                markdown_content: String::new(),
+                metadata: serde_json::json!({
+                    "magika": omni_extract::build_magika_metadata_value(detected)
+                }),
+                phash: None,
+                is_corrupted: true,
+                benchmark: None,
+            }
+        }
+    }
+}
+
 /// 处理全量原生多模态感知请求: POST /api/perceive
 /// 单次 I/O 汇聚元数据提取、NTFS ADS 来源直查、频域水印/打码检测、离线逆地理编码与物理事实
 async fn perceive_file_handler(
@@ -4165,8 +4253,9 @@ async fn perceive_file_handler(
     let is_pro = omni_pro::is_pro_enabled();
 
     // 1. 前置步骤 1: 文件元数据 + 单 fd 版本指纹 + Magika 文件类型精准识别（迁入 spawn_blocking，严禁在 Tokio worker 同步盘查）
+    // @pitfall: 必须以 detect_file_type 真实结果为唯一真源，严禁用磁盘 ext 或 0.995 覆写
     let fp_probe = file_path.clone();
-    let (file_meta, computed_file_fingerprint, mime_type, magika_ms) = tokio::task::spawn_blocking(move || {
+    let (file_meta, computed_file_fingerprint, detected_file_type, magika_ms) = tokio::task::spawn_blocking(move || {
         let p = std::path::Path::new(&fp_probe);
         let (file_meta, computed_fp) = match std::fs::File::open(p) {
             Ok(f) => {
@@ -4177,23 +4266,41 @@ async fn perceive_file_handler(
             Err(_) => (std::fs::metadata(p).ok(), None),
         };
         let t_magika = std::time::Instant::now();
-        let mime_type = omni_pro::OmniVisionEngine::detect_mime_type(p)
-            .unwrap_or_else(|_| "application/octet-stream".to_string());
+        let detected = omni_pro::OmniVisionEngine::detect_file_type(p);
         let magika_ms = t_magika.elapsed().as_millis() as u64;
-        (file_meta, computed_fp, mime_type, magika_ms)
+        (file_meta, computed_fp, detected, magika_ms)
     })
     .await
-    .unwrap_or_else(|_| (None, None, "application/octet-stream".to_string(), 0));
+    .unwrap_or_else(|_| {
+        (
+            None,
+            None,
+            omni_core::FileTypeDetection {
+                label: "unknown".to_string(),
+                mime_type: "application/octet-stream".to_string(),
+                group: "unknown".to_string(),
+                description: "Unknown binary data".to_string(),
+                score: 0.0,
+                extensions: Vec::new(),
+                source: "extension_policy".to_string(),
+            },
+            0,
+        )
+    });
+    let mime_type = if detected_file_type.mime_type.trim().is_empty() {
+        "application/octet-stream".to_string()
+    } else {
+        detected_file_type.mime_type.clone()
+    };
     let p = std::path::Path::new(&file_path);
     let file_size = file_meta.as_ref().map(|m| m.len()).unwrap_or(0);
     let is_corrupted = file_size == 0;
     let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
     benchmark.record("magika_ms", magika_ms);
 
-    // 2. 根据 MIME 类型与扩展名判定大类分支
-    let is_image = mime_type.starts_with("image/") || matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tiff");
-    let is_video = mime_type.starts_with("video/") || omni_core::is_video_ext(&ext);
-    let is_audio = mime_type.starts_with("audio/") || omni_core::is_audio_ext(&ext);
+    // 2. 根据高置信真实 MIME 类型与扩展名判定大类分支
+    // @pitfall: 必须以 detect_file_type 真实结果为唯一真源，严禁用磁盘 ext 或 0.995 覆写
+    let (is_image, is_video, is_audio) = omni_extract::resolve_media_routing(&detected_file_type, &ext);
 
     let nsfw_slot_active = cfg.enable_nsfw_perception;
     let nsfw_visual_ready = if is_pro {
@@ -4357,16 +4464,12 @@ async fn perceive_file_handler(
             .unwrap_or((None, None));
 
             // 步骤 A5: 组装图片元数据
+            // @pitfall: 必须以 detect_file_type 真实结果为唯一真源，严禁用磁盘 ext 或 0.995 覆写
             let mut metadata_obj = serde_json::Map::new();
-            metadata_obj.insert("magika".into(), serde_json::json!({
-                "label": if ext.is_empty() { "bin" } else { &ext },
-                "mime_type": mime_type.clone(),
-                "group": "image",
-                "name": format!("Magika Identified Format ({})", mime_type),
-                "score": 0.995,
-                "description": format!("Magika Neural Network Classification for {}", mime_type),
-                "extensions": if ext.is_empty() { vec![] } else { vec![ext.clone()] }
-            }));
+            metadata_obj.insert(
+                "magika".into(),
+                omni_extract::build_magika_metadata_value(&detected_file_type),
+            );
             if !exiftool_map.is_empty() {
                 metadata_obj.insert("exiftool".into(), serde_json::Value::Object(exiftool_map.clone()));
             }
@@ -4448,48 +4551,24 @@ async fn perceive_file_handler(
         let f_non_img = async {
             let skip_content_extraction = req.skip_content_extraction == Some(true);
             let t_extract = std::time::Instant::now();
-            let mut ext_res = if skip_content_extraction
-                && !is_video
-                && !is_audio
-                && req.pre_extracted_content.is_some()
-            {
-                tracing::debug!(
-                    "[OmniServer] 复用已有正文，跳过文件内容萃取: file={}, reused_len={}",
-                    file_path,
-                    req.pre_extracted_content.as_ref().map(|s| s.len()).unwrap_or(0)
-                );
-                OmniExtractionResult {
-                    file_path: file_path.clone(),
-                    mime_type: mime_type.clone(),
-                    file_size,
-                    markdown_content: req.pre_extracted_content.clone().unwrap_or_default(),
-                    metadata: serde_json::json!({}),
-                    phash: None,
-                    is_corrupted: false,
-                    benchmark: None,
-                }
-            } else {
-                match OmniExtractor::extract(&file_path, &cfg).await {
-                    Ok(res) => res,
-                    Err(err) => {
-                        tracing::warn!("[OmniServer] 感知基础提取失败: file={}, err={}", file_path, err);
-                        OmniExtractionResult {
-                            file_path: file_path.clone(),
-                            mime_type: mime_type.clone(),
-                            file_size,
-                            markdown_content: String::new(),
-                            metadata: serde_json::json!({}),
-                            phash: None,
-                            is_corrupted: true,
-                            benchmark: None,
-                        }
-                    }
-                }
-            };
+            let cfg_ref = &cfg;
+            let mut ext_res = resolve_non_image_extraction_for_perceive(
+                &file_path,
+                &mime_type,
+                file_size,
+                skip_content_extraction,
+                is_video,
+                is_audio,
+                req.pre_extracted_content.as_deref(),
+                &detected_file_type,
+                |fp, pre_detected| async move {
+                    OmniExtractor::extract_with_detection(&fp, cfg_ref, Some(pre_detected)).await
+                },
+            )
+            .await;
             let extract_ms = t_extract.elapsed().as_millis() as u64;
 
-            // 音视频判定与 ASR 准入前移至视觉/音频分支分叉点之前，使单视频视觉与伴音 ASR 可在 tokio::join! 中真并行。
-            let is_audio = mime_type.starts_with("audio/") || omni_core::is_audio_ext(&ext);
+            // 音视频判定沿用前置高置信 MIME 路由结果，严禁在局部作用域以磁盘 ext 二次覆写 is_audio。
             let is_audio_or_video = is_audio || is_video;
             // 纯乐谱格式（mid/midi）无语音波形且缺乏音色库，显式排除在 ASR 之外
             let is_not_pure_midi = !matches!(ext.as_str(), "mid" | "midi");
@@ -5379,6 +5458,9 @@ async fn perceive_file_handler(
 
         (ads_res, (ext_res.metadata, ext_res.markdown_content, ext_res.phash, ext_res.is_corrupted, v, video_rep_ocr, video_chunks, Some(video_timings), video_cover_webp_base64, audio_cov))
     };
+
+    // 全成功分支统一后置保障：确保 metadata["magika"] 恒非空且来自 detect_file_type 真实探测结果
+    ensure_perceive_magika_metadata(&mut metadata, &detected_file_type);
 
     benchmark.ads_ms = ads_ms;
 
@@ -13468,5 +13550,160 @@ mod jit_cache_and_partial_timeout_tests {
             |_| unreachable!("cancelled before encoding"),
         );
         assert!(matches!(cancel_outcome, JitPhaseOutcome::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn test_perceive_magika_ssot_routing_and_all_branches() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1) AC-1: 伪装 .png 的纯文本不进入 is_image，且 metadata.magika 来自真实检测结果（非 0.995 与 ["png"]）
+        let fake_png_text = omni_core::FileTypeDetection {
+            label: "txt".to_string(),
+            mime_type: "text/plain".to_string(),
+            group: "text".to_string(),
+            description: "Plain text".to_string(),
+            score: 0.93,
+            extensions: vec!["txt".to_string()],
+            source: "magika_onnx".to_string(),
+        };
+        let (is_img_fake_png, is_vid_fake_png, is_aud_fake_png) =
+            omni_extract::resolve_media_routing(&fake_png_text, "png");
+        assert!(!is_img_fake_png);
+        assert!(!is_vid_fake_png);
+        assert!(!is_aud_fake_png);
+        let magika_fake_png = omni_extract::build_magika_metadata_value(&fake_png_text);
+        assert_eq!(magika_fake_png["group"], "text");
+        assert_eq!(magika_fake_png["extensions"], serde_json::json!(["txt"]));
+        assert_ne!(magika_fake_png["score"].as_f64().unwrap(), 0.995);
+
+        // 2) AC-1: 伪装 .txt 的真实 PNG 正确进入 is_image，extensions 含 "png" 且不含 "txt"，score 落在高置信区间且 != 0.995
+        let unique_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let temp_fake_txt_png = std::env::temp_dir().join(format!(
+            "omni_server_test_real_png_{}_{}.txt",
+            std::process::id(),
+            unique_ns
+        ));
+        // 写入标准 PNG 魔数头
+        std::fs::write(&temp_fake_txt_png, b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").unwrap();
+        let detected_png = omni_pro::OmniVisionEngine::detect_file_type(&temp_fake_txt_png);
+        let _ = std::fs::remove_file(&temp_fake_txt_png);
+
+        let (is_img_fake_txt, _, _) = omni_extract::resolve_media_routing(&detected_png, "txt");
+        assert!(is_img_fake_txt, "伪装 .txt 的真实 PNG 必须进入 is_image 分支");
+        let mut img_meta = serde_json::json!({});
+        ensure_perceive_magika_metadata(&mut img_meta, &detected_png);
+        let png_exts: Vec<&str> = img_meta["magika"]["extensions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(png_exts.contains(&"png"));
+        assert!(!png_exts.contains(&"txt"));
+        let png_score = img_meta["magika"]["score"].as_f64().unwrap();
+        assert!((0.8..=1.0).contains(&png_score) && png_score != 0.995);
+        assert!(!img_meta["magika"]["source"].as_str().unwrap_or("").is_empty());
+
+        // 3) AC-1: skip_content_extraction + pre_extracted_content 分支返回非空 metadata.magika 且跳过提取
+        let fake_txt_pdf = omni_core::FileTypeDetection {
+            label: "pdf".to_string(),
+            mime_type: "application/pdf".to_string(),
+            group: "document".to_string(),
+            description: "PDF document".to_string(),
+            score: 1.0,
+            extensions: vec![".PDF".to_string()],
+            source: "magic_header".to_string(),
+        };
+        let extract_calls_skip = AtomicUsize::new(0);
+        let reused_res = resolve_non_image_extraction_for_perceive(
+            "fake_pdf.txt",
+            "application/pdf",
+            2048,
+            true,
+            false,
+            false,
+            Some("已复用正文内容"),
+            &fake_txt_pdf,
+            |_, _| async {
+                extract_calls_skip.fetch_add(1, Ordering::SeqCst);
+                unreachable!("skip_content_extraction 命中复用正文时不应调用提取器");
+            },
+        )
+        .await;
+        assert_eq!(extract_calls_skip.load(Ordering::SeqCst), 0);
+        assert_eq!(reused_res.markdown_content, "已复用正文内容");
+        assert!(!reused_res.metadata["magika"].is_null());
+        assert_eq!(reused_res.metadata["magika"]["label"], "pdf");
+        assert_eq!(reused_res.metadata["magika"]["group"], "document");
+        assert_eq!(
+            reused_res.metadata["magika"]["extensions"],
+            serde_json::json!(["pdf"])
+        );
+
+        // 4) AC-1: extract_with_detection 返回 Err 的降级分支仍返回非空 metadata.magika
+        let err_res = resolve_non_image_extraction_for_perceive(
+            "broken_doc.txt",
+            "application/pdf",
+            128,
+            false,
+            false,
+            false,
+            None,
+            &fake_txt_pdf,
+            |_, _| async { Err(anyhow::anyhow!("simulated extract failure")) },
+        )
+        .await;
+        assert!(err_res.is_corrupted);
+        assert!(!err_res.metadata["magika"].is_null());
+        assert_eq!(err_res.metadata["magika"]["label"], "pdf");
+        assert_eq!(
+            err_res.metadata["magika"]["extensions"],
+            serde_json::json!(["pdf"])
+        );
+
+        // 5) AC-2: 正常非图片路径透传 pre_detected 且保证 detect_file_type 全链路仅 1 次
+        let passed_pre_detected = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let passed_clone = std::sync::Arc::clone(&passed_pre_detected);
+        let ok_res = resolve_non_image_extraction_for_perceive(
+            "video_sample.mp4",
+            "video/mp4",
+            4096,
+            false,
+            true,
+            false,
+            None,
+            &omni_core::FileTypeDetection {
+                label: "mp4".to_string(),
+                mime_type: "video/mp4".to_string(),
+                group: "video".to_string(),
+                description: "MP4 video".to_string(),
+                score: 1.0,
+                extensions: vec!["mp4".to_string()],
+                source: "magic_header".to_string(),
+            },
+            |fp, pre_detected| async move {
+                *passed_clone.lock().unwrap() = Some(pre_detected.clone());
+                Ok(OmniExtractionResult {
+                    file_path: fp,
+                    mime_type: pre_detected.mime_type,
+                    file_size: 4096,
+                    markdown_content: String::new(),
+                    metadata: serde_json::json!({}),
+                    phash: None,
+                    is_corrupted: false,
+                    benchmark: None,
+                })
+            },
+        )
+        .await;
+        assert!(passed_pre_detected.lock().unwrap().is_some());
+        assert_eq!(ok_res.metadata["magika"]["group"], "video");
+        assert_eq!(
+            ok_res.metadata["magika"]["extensions"],
+            serde_json::json!(["mp4"])
+        );
     }
 }
