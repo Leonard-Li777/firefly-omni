@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+﻿use serde::{Deserialize, Serialize};
 
 /// SQLite 数据库工具
 ///
@@ -99,9 +99,6 @@ pub use resource_layout::{
     BootstrapRuntimeConfig, BootstrapStorageConfig, OmniBootstrapConfig, ResourceLayout,
     BOOTSTRAP_SCHEMA_VERSION, CONTRACT_SCHEMA_VERSION,
 };
-
-/// 盲化同源视觉矩阵资产只读校验器（零 mmap，供 CLI 与运行期共用）
-pub mod visual_vocab_verifier;
 
 /// 本地二进制智能分析与分类引擎 (BinaryLens)
 pub mod binarylens;

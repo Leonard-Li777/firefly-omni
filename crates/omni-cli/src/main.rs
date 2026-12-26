@@ -1,6 +1,4 @@
-mod preflight_batch;
-
-use clap::{Parser, Subcommand};
+﻿use clap::{Parser, Subcommand};
 use std::io::IsTerminal;
 use std::net::SocketAddr;
 
@@ -106,7 +104,7 @@ fn handle_fast_diagnostic_command(cli: &Cli) -> Option<i32> {
 
 fn main() -> anyhow::Result<()> {
     // Spec v1.9 §3.4：main() 首行短路处理 --preflight-batch（零 Tokio / HTTP / SQLite / ORT / 单实例锁）
-    if let Some(exit_code) = preflight_batch::try_run_from_env_args() {
+    if let Some(exit_code) = omni_server::try_run_preflight_batch_from_env_args() {
         std::process::exit(exit_code);
     }
 
