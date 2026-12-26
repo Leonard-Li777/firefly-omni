@@ -7,6 +7,10 @@ pub fn is_pro_enabled() -> bool {
     false
 }
 
+pub fn try_run_preflight_batch_from_env_args() -> Option<i32> {
+    None
+}
+
 pub mod geo {
     use super::*;
 
