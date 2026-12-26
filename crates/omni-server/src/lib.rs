@@ -32,8 +32,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use tracing::{debug, info};
 
 pub use omni_pro::{
-    encoder_id, try_run_decode_worker_from_env_args, OmwDb, SemanticPackLoader, VectorEngine,
-    VectorMatch, VECTOR_DIM, VECTOR_DIM_512, VECTOR_DIM_384, VECTOR_DIM_DENSE,
+    encoder_id, try_run_decode_worker_from_env_args, try_run_preflight_batch_from_env_args,
+    OmwDb, SemanticPackLoader, VectorEngine, VectorMatch, VECTOR_DIM, VECTOR_DIM_512,
+    VECTOR_DIM_384, VECTOR_DIM_DENSE,
 };
 use omni_pro::omw_query;
 use omni_pro::{
