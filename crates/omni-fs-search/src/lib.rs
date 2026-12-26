@@ -11,7 +11,13 @@ use serde::{Deserialize, Serialize};
 use std::path::{Component, Path};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub mod profile;
+pub use profile::{
+    profile_directory, profile_fast_walk, FsProfileCandidateFile, FsProfileOptions,
+    FsProfileResponse,
+};
 
 /// 命中文件条目契约
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -329,13 +335,23 @@ pub fn query_everything_ipc(
     keyword: &str,
     limit: usize,
 ) -> Option<Vec<FsSearchItem>> {
+    query_everything_ipc_with_timeout(search_dir, keyword, limit, Duration::from_millis(1500))
+}
+
+/// Windows Everything IPC 带自定义超时的查询（WM_COPYDATA QUERY2W）；非 Windows 或失败返回 None
+pub fn query_everything_ipc_with_timeout(
+    search_dir: &str,
+    keyword: &str,
+    limit: usize,
+    timeout: Duration,
+) -> Option<Vec<FsSearchItem>> {
     #[cfg(windows)]
     {
-        everything_ipc::query(search_dir, keyword, limit)
+        everything_ipc::query_with_timeout(search_dir, keyword, limit, timeout)
     }
     #[cfg(not(windows))]
     {
-        let _ = (search_dir, keyword, limit);
+        let _ = (search_dir, keyword, limit, timeout);
         None
     }
 }
@@ -355,8 +371,9 @@ pub mod everything_ipc {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW,
-        PostQuitMessage, RegisterClassExW, SendMessageW, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
-        CW_USEDEFAULT, MSG, WM_COPYDATA, WM_DESTROY, WM_USER, WNDCLASSEXW,
+        KillTimer, PostQuitMessage, RegisterClassExW, SendMessageTimeoutW, SetTimer,
+        TranslateMessage, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, MSG, SMTO_ABORTIFHUNG,
+        WM_COPYDATA, WM_DESTROY, WM_TIMER, WM_USER, WNDCLASSEXW,
     };
 
     const EVERYTHING_IPC_WNDCLASS: &[u16] = &[
@@ -377,6 +394,7 @@ pub mod everything_ipc {
     const SORT_NAME_ASC: u32 = 1;
     const ITEM_FOLDER: u32 = 0x0000_0001;
     const REPLY_COPYDATA_ID: u32 = 0x0FF1_CE01;
+    const REPLY_TIMER_ID: usize = 0x0FF1_CE02;
     const IPC_TIMEOUT: Duration = Duration::from_millis(1500);
 
     const REPLY_CLASS_NAME: &[u16] = &[
@@ -394,16 +412,27 @@ pub mod everything_ipc {
     }
 
     pub fn query(search_dir: &str, keyword: &str, limit: usize) -> Option<Vec<FsSearchItem>> {
+        query_with_timeout(search_dir, keyword, limit, IPC_TIMEOUT)
+    }
+
+    pub fn query_with_timeout(
+        search_dir: &str,
+        keyword: &str,
+        limit: usize,
+        timeout: Duration,
+    ) -> Option<Vec<FsSearchItem>> {
         let (tx, rx) = mpsc::channel::<Option<Vec<FsSearchItem>>>();
         let dir = search_dir.to_string();
         let kw = keyword.to_string();
 
         let handle = std::thread::spawn(move || {
-            let result = run_ipc_query(&dir, &kw, limit);
+            let result = run_ipc_query(&dir, &kw, limit, timeout);
             let _ = tx.send(result);
         });
 
-        match rx.recv_timeout(IPC_TIMEOUT) {
+        // 子线程内部已由 SendMessageTimeoutW + SetTimer 严格限定自退出时间，
+        // 留 100ms 缓冲等待线程完成 DestroyWindow 后再回收 JoinHandle，杜绝 HWND/线程泄漏。
+        match rx.recv_timeout(timeout + Duration::from_millis(100)) {
             Ok(items) => {
                 let _ = handle.join();
                 items
@@ -445,7 +474,7 @@ pub mod everything_ipc {
             }
             return 1;
         }
-        if msg == WM_DESTROY {
+        if msg == WM_TIMER || msg == WM_DESTROY {
             PostQuitMessage(0);
             return 0;
         }
@@ -457,15 +486,34 @@ pub mod everything_ipc {
             const { std::cell::Cell::new(std::ptr::null_mut()) };
     }
 
-    fn run_ipc_query(search_dir: &str, keyword: &str, limit: usize) -> Option<Vec<FsSearchItem>> {
+    fn run_ipc_query(
+        search_dir: &str,
+        keyword: &str,
+        limit: usize,
+        timeout: Duration,
+    ) -> Option<Vec<FsSearchItem>> {
+        let start = std::time::Instant::now();
+        let timeout_ms = timeout.as_millis().clamp(20, u32::MAX as u128) as u32;
+
         let everything_hwnd =
             unsafe { FindWindowW(EVERYTHING_IPC_WNDCLASS.as_ptr(), std::ptr::null()) };
         if everything_hwnd.is_null() {
             return None;
         }
 
-        let db_loaded = unsafe { SendMessageW(everything_hwnd, EVERYTHING_WM_IPC, 401, 0) };
-        if db_loaded == 0 {
+        let mut db_loaded: usize = 0;
+        let db_ok = unsafe {
+            SendMessageTimeoutW(
+                everything_hwnd,
+                EVERYTHING_WM_IPC,
+                401,
+                0,
+                SMTO_ABORTIFHUNG,
+                timeout_ms.min(200),
+                &mut db_loaded,
+            )
+        };
+        if db_ok == 0 || db_loaded == 0 {
             return None;
         }
 
@@ -546,17 +594,31 @@ pub mod everything_ipc {
                 lpData: payload.as_mut_ptr() as *mut c_void,
             };
 
-            let sent = SendMessageW(
+            let remaining_ms = timeout
+                .saturating_sub(start.elapsed())
+                .as_millis()
+                .clamp(10, u32::MAX as u128) as u32;
+            let mut sent_result: usize = 0;
+            let sent = SendMessageTimeoutW(
                 everything_hwnd,
                 WM_COPYDATA,
                 reply_hwnd as WPARAM,
                 &cds as *const COPYDATASTRUCT as isize,
+                SMTO_ABORTIFHUNG,
+                remaining_ms,
+                &mut sent_result,
             );
-            if sent == 0 {
+            if sent == 0 || sent_result == 0 {
                 DestroyWindow(reply_hwnd);
                 THREAD_STATE.with(|s| s.set(std::ptr::null_mut()));
                 return None;
             }
+
+            let wait_ms = timeout
+                .saturating_sub(start.elapsed())
+                .as_millis()
+                .clamp(10, u32::MAX as u128) as u32;
+            let timer_id = SetTimer(reply_hwnd, REPLY_TIMER_ID, wait_ms, None);
 
             let mut msg: MSG = std::mem::zeroed();
             loop {
@@ -571,11 +633,18 @@ pub mod everything_ipc {
                 }
             }
 
+            if timer_id != 0 {
+                let _ = KillTimer(reply_hwnd, REPLY_TIMER_ID);
+            }
             DestroyWindow(reply_hwnd);
             THREAD_STATE.with(|s| s.set(std::ptr::null_mut()));
         }
 
-        Some(state.items)
+        if state.done {
+            Some(state.items)
+        } else {
+            None
+        }
     }
 
     fn write_u32_le(buf: &mut [u8], v: u32) {
