@@ -402,8 +402,9 @@ pub fn create_app_router(state: AppState) -> Router {
                 axum::routing::delete(routes::vector::vector_delete_handler)
                     .post(routes::vector::vector_delete_handler),
             )
-            // ADR-0039 / Ticket 1: 高速未分析文件秒搜与密集向量段落对齐
+            // ADR-0039 / Ticket 1: 高速未分析文件秒搜、目录画像双轨采样与密集向量段落对齐
             .route("/api/v1/search/fs", get(routes::fs_search::fs_search_handler))
+            .route("/api/v1/fs/profile", post(routes::fs_search::fs_profile_handler))
             .route("/api/v1/vector/match-passages", post(routes::vector::match_passages_handler))
             // 批量整理双底座文本特征向量批量抽取 (batch-organize-hybrid-vector-classification-spec.md)
             .route("/api/v1/vector/batch-embed-text", post(routes::vector::batch_embed_text_handler))
