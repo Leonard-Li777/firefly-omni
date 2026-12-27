@@ -30,6 +30,73 @@ pub fn load_decision_model_dir(
     DECISION_MANAGER.load_model_dir(model_dir, override_calibration_dir)
 }
 
+/// 按环境变量 `OMNI_DECISION_MODEL_PATH`（及可选 `OMNI_DECISION_CALIBRATION_PATH`）
+/// 在服务启动期自动加载决策模型。失败仅记日志并优雅降级 Tier 3，绝不阻断服务启动。
+/// 仅应在启动路径调用，严禁在 evaluate 中隐式调用以免破坏 `/api/v1/decision/unload` 语义。
+pub fn load_decision_model_from_env() -> bool {
+    let model_env = std::env::var("OMNI_DECISION_MODEL_PATH").ok();
+    let cal_env = std::env::var("OMNI_DECISION_CALIBRATION_PATH").ok();
+    load_decision_model_from_env_values(
+        &DECISION_MANAGER,
+        model_env.as_deref(),
+        cal_env.as_deref(),
+    )
+}
+
+fn load_decision_model_from_env_values(
+    mgr: &DecisionRuntimeManager,
+    model_env: Option<&str>,
+    cal_env: Option<&str>,
+) -> bool {
+    let Some(raw_model_dir) = model_env.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let model_dir = std::path::Path::new(raw_model_dir);
+    if !model_dir.is_dir() {
+        tracing::warn!(
+            "[DecisionRuntime] OMNI_DECISION_MODEL_PATH 指向的路径不存在或非目录 ({})，跳过加载并降级 Tier 3",
+            model_dir.display()
+        );
+        return false;
+    }
+
+    let cal_path = cal_env
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(std::path::Path::new);
+    let effective_cal = match cal_path {
+        Some(p) if p.is_dir() => Some(p),
+        Some(p) => {
+            tracing::warn!(
+                "[DecisionRuntime] OMNI_DECISION_CALIBRATION_PATH 指向的路径不存在或非目录 ({})，忽略覆盖",
+                p.display()
+            );
+            None
+        }
+        None => None,
+    };
+
+    match mgr.load_model_dir(model_dir, effective_cal) {
+        Ok(()) => {
+            tracing::info!(
+                "[DecisionRuntime] 已从环境变量自动加载决策模型 (model_dir={}, calibration_dir={:?})",
+                model_dir.display(),
+                effective_cal
+            );
+            true
+        }
+        Err(err) => {
+            tracing::warn!(
+                "[DecisionRuntime] 自动加载决策模型失败 (model_dir={}, calibration_dir={:?}): {}，优雅降级 Tier 3",
+                model_dir.display(),
+                effective_cal,
+                err
+            );
+            false
+        }
+    }
+}
+
 /// 基于 `tokenizers::Tokenizer` 的分段编码适配器
 pub struct TokenizersAdapter {
     inner: tokenizers::Tokenizer,
@@ -225,5 +292,18 @@ mod tests {
             eval_json2.degrade_chain[0].reason,
             DecisionDegradeReason::ModelNotInstalled
         );
+    }
+
+    #[test]
+    fn env_autoload_degrades_gracefully_on_missing_or_invalid_dir() {
+        let mgr = DecisionRuntimeManager::new(DecisionRuntimeConfig::default());
+        assert!(!load_decision_model_from_env_values(&mgr, None, None));
+        assert!(!load_decision_model_from_env_values(&mgr, Some("   "), None));
+        assert!(!load_decision_model_from_env_values(
+            &mgr,
+            Some("Z:\\nonexistent_decision_model_dir_12345"),
+            Some("Z:\\nonexistent_cal_dir_12345"),
+        ));
+        assert!(!mgr.is_loaded());
     }
 }

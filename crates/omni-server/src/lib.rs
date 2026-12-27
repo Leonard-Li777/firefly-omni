@@ -1688,6 +1688,8 @@ async fn start_server_inner(
             "DirectML 禁用标志已置位（桌面端检测到 DirectML 原生崩溃后强制 CPU 兜底）",
         );
     }
+    // 启动期按环境变量尝试自动加载 Track A 决策模型（失败仅记日志并优雅降级 Tier 3，绝不阻断启动）
+    routes::decision::load_decision_model_from_env();
     let mut initial_config = load_config_from_disk();
     if let Some(profile) = embedding_profile {
         initial_config.embedding_profile = profile;
