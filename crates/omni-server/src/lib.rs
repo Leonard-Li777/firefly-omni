@@ -318,6 +318,29 @@ pub fn create_app_router(state: AppState) -> Router {
         .route(
             "/api/v1/decision/unload",
             post(routes::decision::decision_unload_handler),
+        )
+        // Slice 3: OmniSessionVault 运行时内存观测与权威代际驱逐端点（叠加本地 Origin/Host 安全门禁）
+        .merge(
+            Router::new()
+                .route(
+                    "/v1/runtime/memory",
+                    get(routes::runtime::get_runtime_memory_handler),
+                )
+                .route(
+                    "/api/v1/runtime/memory",
+                    get(routes::runtime::get_runtime_memory_handler),
+                )
+                .route(
+                    "/v1/runtime/evict",
+                    post(routes::runtime::post_runtime_evict_handler),
+                )
+                .route(
+                    "/api/v1/runtime/evict",
+                    post(routes::runtime::post_runtime_evict_handler),
+                )
+                .layer(axum::middleware::from_fn(
+                    routes::design_middleware::enforce_local_origin_host,
+                )),
         );
 
     // 2. 闭源专业版专享接口 (Closed-Source Pro Endpoints 🔒: 一次开发闭源优先)

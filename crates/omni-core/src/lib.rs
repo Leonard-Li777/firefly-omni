@@ -79,6 +79,15 @@ pub mod ort_runtime;
 pub use ort_runtime::*;
 pub use ort;
 
+/// Deep Module 2: 跨槽位会话托管仓库与真实 OS 物理内存采样/驱逐底座 (Slice 3)
+pub mod session_vault;
+pub use session_vault::{
+    global_session_vault, measure_process_memory_bytes, reclaim_os_memory, ClosureVaultSlot,
+    EvictSlotResult, EvictSlotStatus, OmniSessionVault, ProcessMemorySnapshot,
+    RuntimeMemorySnapshot, VaultSlot, VaultSlotAdapter, VaultSlotSnapshot, VaultSlotState,
+    WatchdogArcVaultBridge, WatchdogVaultBridge,
+};
+
 /// Track A 轻量决策模型运行时（编译期 CpuOnly、资产校验、分段编码、联合校准与卸载管理）
 pub mod decision_runtime;
 pub use ffp_crypto;
