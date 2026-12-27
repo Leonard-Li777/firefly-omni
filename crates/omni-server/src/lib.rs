@@ -346,6 +346,7 @@ pub fn create_app_router(state: AppState) -> Router {
     // 2. 闭源专业版专享接口 (Closed-Source Pro Endpoints 🔒: 一次开发闭源优先)
     // 依据项目架构准则：除以上四个基础接口外，其余全部归属 Pro 闭源优先体系
     if omni_pro::is_pro_enabled() {
+        omni_pro::register_all_vault_slots();
         let protected_perception_routes = Router::new()
             .route("/api/perceive", post(perceive_file_handler))
             .route("/api/cover", get(cover_handler))

@@ -736,6 +736,8 @@ pub struct OmniSessionVault {
     slots: RwLock<HashMap<String, Arc<dyn VaultSlotAdapter>>>,
     sample_epoch: AtomicU64,
     in_flight_requests: AtomicU64,
+    /** 按 slot_id 分槽串行化驱逐临界区：不同目标互不阻塞，同槽查缓存→校验 epoch→驱逐→自增 epoch→写缓存原子一致 */
+    slot_evict_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     idempotency_cache: Mutex<(HashMap<String, EvictSlotResult>, VecDeque<String>)>,
 }
 
@@ -745,8 +747,19 @@ impl OmniSessionVault {
             slots: RwLock::new(HashMap::new()),
             sample_epoch: AtomicU64::new(1),
             in_flight_requests: AtomicU64::new(0),
+            slot_evict_locks: Mutex::new(HashMap::new()),
             idempotency_cache: Mutex::new((HashMap::new(), VecDeque::new())),
         }
+    }
+
+    fn slot_lock(&self, slot_id: &str) -> Arc<Mutex<()>> {
+        let mut map = self
+            .slot_evict_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.entry(slot_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
     /// 注册或覆盖槽位适配器
@@ -812,8 +825,11 @@ impl OmniSessionVault {
         expected_epoch: u64,
         request_id: Option<&str>,
     ) -> EvictSlotResult {
+        let slot_mutex = self.slot_lock(slot_id);
+        let _evict_guard = slot_mutex.lock().unwrap_or_else(|e| e.into_inner());
+
         if let Some(req_id) = request_id {
-            let cache_key = format!("{}:{}", req_id, slot_id);
+            let cache_key = format!("{}:{}:{}", req_id, slot_id, expected_epoch);
             let cache = self.idempotency_cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(cached) = cache.0.get(&cache_key) {
                 return cached.clone();
@@ -861,7 +877,7 @@ impl OmniSessionVault {
         };
 
         if let Some(req_id) = request_id {
-            let cache_key = format!("{}:{}", req_id, slot_id);
+            let cache_key = format!("{}:{}:{}", req_id, slot_id, expected_epoch);
             let mut cache = self.idempotency_cache.lock().unwrap_or_else(|e| e.into_inner());
             if !cache.0.contains_key(&cache_key) {
                 if cache.1.len() >= MAX_IDEMPOTENCY_CACHE {

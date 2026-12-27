@@ -3242,14 +3242,14 @@ impl<T: Send + Sync + 'static> GenericWatchdog<T> {
 impl<T> Drop for GenericWatchdog<T> {
     fn drop(&mut self) {
         let (lock, cvar) = &*self.stop_signal;
-        if let Ok(mut stopped) = lock.lock() {
+        {
+            let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
             *stopped = true;
             cvar.notify_all();
         }
-        if let Ok(mut handle_guard) = self.watchdog_thread.lock() {
-            if let Some(handle) = handle_guard.take() {
-                let _ = handle.join();
-            }
+        let mut handle_guard = self.watchdog_thread.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(handle) = handle_guard.take() {
+            let _ = handle.join();
         }
     }
 }

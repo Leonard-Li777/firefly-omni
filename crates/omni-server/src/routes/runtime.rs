@@ -29,10 +29,37 @@ struct RuntimeErrorBody {
     message: String,
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 fn check_omni_token(headers: &HeaderMap) -> Result<(), (StatusCode, Json<RuntimeErrorBody>)> {
     let expected = match std::env::var("FIREFLY_OMNI_TOKEN") {
         Ok(v) if !v.trim().is_empty() => v,
-        _ => return Ok(()),
+        _ => {
+            // 仅测试态或显式设置本地免鉴权开发开关时放行；生产态默认 fail-closed
+            let allow_unauth = cfg!(test)
+                || std::env::var("FIREFLY_OMNI_ALLOW_UNAUTHENTICATED_LOCAL")
+                    .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                    .unwrap_or(false);
+            if allow_unauth {
+                return Ok(());
+            }
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                Json(RuntimeErrorBody {
+                    error_code: "UNAUTHORIZED_OMNI_TOKEN",
+                    message: "FIREFLY_OMNI_TOKEN is not configured".to_string(),
+                }),
+            ));
+        }
     };
     let provided = headers
         .get("x-omni-token")
@@ -46,7 +73,11 @@ fn check_omni_token(headers: &HeaderMap) -> Result<(), (StatusCode, Json<Runtime
                 .map(|s| s.trim().to_string())
         });
 
-    if provided.as_deref() == Some(expected.as_str()) {
+    if provided
+        .as_deref()
+        .map(|p| constant_time_eq(p.as_bytes(), expected.as_bytes()))
+        .unwrap_or(false)
+    {
         Ok(())
     } else {
         Err((
@@ -95,27 +126,27 @@ pub async fn post_runtime_evict_handler(
 
     let expected_epoch = req.expected_epoch;
     let request_id = req.request_id.clone();
-    let result = tokio::task::spawn_blocking(move || {
+    let result = match tokio::task::spawn_blocking(move || {
         global_session_vault().evict_slot(&trimmed_slot, expected_epoch, request_id.as_deref())
     })
     .await
-    .unwrap_or_else(|e| omni_core::EvictSlotResult {
-        slot_id: req.slot_id,
-        status: EvictSlotStatus::NotFound,
-        prev_epoch: 0,
-        new_epoch: 0,
-        before_rss_bytes: 0,
-        after_rss_bytes: 0,
-        released_bytes: 0,
-        sample_epoch: 0,
-        reason: format!("spawn_blocking join error: {e}"),
-    });
+    {
+        Ok(res) => res,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(RuntimeErrorBody {
+                    error_code: "EVICT_TASK_JOIN_ERROR",
+                    message: format!("spawn_blocking join error: {e}"),
+                }),
+            )
+                .into_response();
+        }
+    };
 
     let status_code = match result.status {
-        EvictSlotStatus::Evicted
-        | EvictSlotStatus::AlreadyAbsent
-        | EvictSlotStatus::SkippedBusy => StatusCode::OK,
-        EvictSlotStatus::EpochMismatch => StatusCode::CONFLICT,
+        EvictSlotStatus::Evicted | EvictSlotStatus::AlreadyAbsent => StatusCode::OK,
+        EvictSlotStatus::SkippedBusy | EvictSlotStatus::EpochMismatch => StatusCode::CONFLICT,
         EvictSlotStatus::NotFound => StatusCode::NOT_FOUND,
     };
 
