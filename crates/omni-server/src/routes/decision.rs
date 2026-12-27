@@ -161,8 +161,18 @@ pub struct DecisionUnloadRequest {
 pub async fn decision_evaluate_handler(
     Json(req): Json<DecisionEvaluateRequest>,
 ) -> Json<DecisionBatchResult> {
+    let started = std::time::Instant::now();
+    let questions = req.questions.len();
     let cancel = Arc::new(AtomicBool::new(req.cancelled));
     let result = DECISION_MANAGER.evaluate(req, cancel).await;
+    let degraded = !result.degrade_chain.is_empty();
+    tracing::info!(
+        questions,
+        elapsed_ms = started.elapsed().as_millis(),
+        tier = ?result.tier,
+        degraded,
+        "[DecisionRuntime] evaluate completed"
+    );
     Json(result)
 }
 
