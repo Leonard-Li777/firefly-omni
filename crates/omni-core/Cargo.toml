@@ -18,6 +18,7 @@ sha2.workspace = true
 hex.workspace = true
 unicode-normalization.workspace = true
 ort.workspace = true
+tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"] }
 pelite.workspace = true
 goblin.workspace = true
 # 先探后绑（工单 04）：libloading 做纯内存 DLL 符号/API 契约预探。

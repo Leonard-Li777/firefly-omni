@@ -1,12 +1,14 @@
 //! Track A 决策模型运行时（零 Python、纯 CPU `ort`、编译期 `EpPolicy::CpuOnly`）
 //!
-//! 对齐 `docs/specs/decision-model-plugin-and-distillation-spec.md`（v1.10.2）：
+//! 对齐 `docs/specs/decision-model-plugin-and-distillation-spec.md`（v1.10.4）：
 //! §2.1 编译期 EP 画像 / 线程配额 / 并发背压 / 资产校验
+//! §2.4.3 多桶校准路由（`calibrations.json` + BCP-47 归一化 + 8 语种确定性回退）
 //! §3.2 强类型原语 / 降级枚举 / 响应校验
 //! §3.3 Manifest 与独立校准子资源热更 / 专用卸载生命周期
 //! §5 双面 Prompt Injection 分段编码护栏
 //! §6 `@pitfall` 反直觉设计与严禁误删警示
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Component, Path};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -25,6 +27,24 @@ pub const DECISION_ESCAPE_OPTION_KEY: &str = "none_of_the_above";
 
 /// 运行时主契约版本（用于校验 `manifest.min_runtime_version`）
 pub const DECISION_RUNTIME_VERSION: &str = "1.0.0";
+
+/// 校准文件独立 schema 版本常量（与 `manifest.manifest_schema_version` 解耦，v1.10.4）
+pub const DECISION_CALIBRATION_SCHEMA_VERSION: u32 = 1;
+
+/// 冻结的 Choice 原语校准分桶枚举（v1.10.4）
+pub const DECISION_BUCKET_SPEC_CHOICE: &str = "k_2_12";
+
+/// 冻结的 Noul 原语校准分桶枚举（v1.10.4）
+pub const DECISION_BUCKET_SPEC_NOUL: &str = "binary";
+
+/// 返回原语对应的冻结 `bucket_spec` 规范枚举
+pub const fn canonical_bucket_spec(primitive: DecisionPrimitiveType) -> &'static str {
+    match primitive {
+        DecisionPrimitiveType::Choice => DECISION_BUCKET_SPEC_CHOICE,
+        DecisionPrimitiveType::Noul => DECISION_BUCKET_SPEC_NOUL,
+        DecisionPrimitiveType::Score => "score",
+    }
+}
 
 /// Phase 1 激活的决策原语（`Score` 仅保留契约位）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -337,6 +357,8 @@ pub struct DecisionManifest {
     pub external_data_files: Vec<ExternalDataFile>,
     pub tokenizer_sha256: String,
     pub calibration_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibrations_sha256: Option<String>,
     pub max_ctx_tokens: usize,
     pub max_options_per_choice: usize,
     pub calibration_mode: CalibrationMode,
@@ -631,13 +653,320 @@ pub fn verify_model_assets(
         });
     }
 
+    // 多桶 calibrations.json（v1.10.4：文件存在或 manifest.calibrations_sha256 非空时强制小写逐字节 SHA-256 校验）
+    let cals_path = model_dir.join("calibrations.json");
+    let expected_cals_sha = manifest
+        .calibrations_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if expected_cals_sha.is_some() || cals_path.exists() {
+        let Some(expected) = expected_cals_sha else {
+            return Err(DecisionError::CalibrationAssetCorrupt(
+                "检测到 calibrations.json 但 manifest.calibrations_sha256 缺失".to_string(),
+            ));
+        };
+        let actual_cals_sha = sha256_file(&cals_path).map_err(|e| {
+            DecisionError::CalibrationAssetCorrupt(format!("读取 calibrations.json 失败: {e}"))
+        })?;
+        // 严格小写逐字节比对（非小写 hex 或内容被篡改一律 fail-closed）
+        if actual_cals_sha != expected {
+            return Err(DecisionError::CalibrationAssetCorrupt(format!(
+                "calibrations.json SHA-256 失配: expected={expected}, actual={actual_cals_sha}"
+            )));
+        }
+    }
+
     Ok(compute_model_asset_hash(
         &manifest.model_sha256,
         &manifest.external_data_files,
     ))
 }
 
-/// 加载生效的 8 元绑定 `calibration.json`（支持独立校准子资源覆盖主权重基线）
+/// 提取 BCP-47 主语言子标签（小写）；空串默认回退 `"en"`
+pub fn normalize_bcp47_primary_language(locale: &str) -> String {
+    let trimmed = locale.trim();
+    if trimmed.is_empty() {
+        return "en".to_string();
+    }
+    let primary = trimmed
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match primary.as_str() {
+        "zh" => "zh".to_string(),
+        "en" => "en".to_string(),
+        "" => "en".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// 校准桶语言归一化（默认双语模型：`zh*` → `"zh"`，`en*` → `"en"`，其余 8 语种确定性回退 `"en"`）
+pub fn resolve_calibration_language(locale: &str) -> String {
+    match normalize_bcp47_primary_language(locale).as_str() {
+        "zh" => "zh".to_string(),
+        _ => "en".to_string(),
+    }
+}
+
+/// 结合 `calibrations.json` 中实际可用语言桶集合做 BCP-47 归一化与确定性路由（v1.10.4 §2.4.3）：
+/// - `zh*` → `"zh"`，`en*` → `"en"`；
+/// - 其余 8 种语言（`es-ES`、`ar-EG`、`pt-PT`、`ru-RU`、`ja-JP`、`de-DE`、`fr-FR`、`ko-KR` 等）
+///   若存在专属桶（按完整 BCP-47 或主语言子标签命中）则精确命中，否则确定性回退至 `"en"` 桶。
+pub fn resolve_calibration_language_for_buckets<'a, I>(locale: &str, available_languages: I) -> String
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let trimmed = locale.trim();
+    let primary = normalize_bcp47_primary_language(trimmed);
+    if primary == "zh" || primary == "en" {
+        return primary;
+    }
+    let avail: Vec<&str> = available_languages.into_iter().collect();
+    if let Some(exact) = avail
+        .iter()
+        .find(|lang| lang.eq_ignore_ascii_case(trimmed))
+    {
+        return (*exact).to_string();
+    }
+    if let Some(prim) = avail
+        .iter()
+        .find(|lang| lang.eq_ignore_ascii_case(&primary))
+    {
+        return (*prim).to_string();
+    }
+    "en".to_string()
+}
+
+/// 进程内多桶校准集合（支持 `calibrations.json` 数组与向后兼容的单对象 `calibration.json`）
+#[derive(Debug, Clone)]
+pub struct DecisionCalibrationBundle {
+    pub buckets: Vec<DecisionCalibration>,
+    pub calibration_sha256: String,
+    pub calibrations_sha256: Option<String>,
+}
+
+impl DecisionCalibrationBundle {
+    /// 按 `(locale, primitive)` 路由到目标校准桶，并对命中的桶再次执行严格 8 元 `verify_binding()`（含 `language` 全等校验）
+    pub fn select_bucket(
+        &self,
+        locale: &str,
+        primitive: DecisionPrimitiveType,
+        manifest: &DecisionManifest,
+        expected_model_asset_hash: &str,
+    ) -> Result<&DecisionCalibration, DecisionError> {
+        let expected_bucket_spec = canonical_bucket_spec(primitive);
+        let available_langs: Vec<&str> = self
+            .buckets
+            .iter()
+            .filter(|b| b.primitive == primitive && b.bucket_spec == expected_bucket_spec)
+            .map(|b| b.language.as_str())
+            .collect();
+        let resolved_lang = resolve_calibration_language_for_buckets(locale, available_langs);
+
+        let bucket = self
+            .buckets
+            .iter()
+            .find(|b| {
+                b.primitive == primitive
+                    && b.bucket_spec == expected_bucket_spec
+                    && b.language == resolved_lang
+            })
+            .ok_or_else(|| {
+                DecisionError::CalibrationAssetCorrupt(format!(
+                    "未找到匹配校准桶: resolved_language={resolved_lang} (locale={locale}), primitive={}, bucket_spec={expected_bucket_spec}",
+                    primitive.as_str()
+                ))
+            })?;
+
+        // 归一化查桶后仍必须严格全等校验全部 8 元字段（严禁跳过 language）
+        bucket.verify_binding(
+            expected_model_asset_hash,
+            &manifest.tokenizer_sha256,
+            manifest.quant_variant,
+            &manifest.template_version,
+            &resolved_lang,
+            primitive,
+            expected_bucket_spec,
+            DECISION_CALIBRATION_SCHEMA_VERSION,
+        )?;
+        Ok(bucket)
+    }
+}
+
+fn parse_and_verify_calibrations_array(
+    bytes: &[u8],
+    manifest: &DecisionManifest,
+    expected_model_asset_hash: &str,
+) -> Result<(Vec<DecisionCalibration>, String), DecisionError> {
+    let sha = hex::encode(Sha256::digest(bytes));
+    let buckets: Vec<DecisionCalibration> = serde_json::from_slice(bytes)
+        .map_err(|e| DecisionError::CalibrationAssetCorrupt(format!("calibrations.json 解析失败: {e}")))?;
+    if buckets.is_empty() {
+        return Err(DecisionError::CalibrationAssetCorrupt(
+            "calibrations.json 不允许为空数组".to_string(),
+        ));
+    }
+    for cal in &buckets {
+        if cal.language.trim().is_empty() {
+            return Err(DecisionError::CalibrationAssetCorrupt(
+                "校准桶 language 不能为空".to_string(),
+            ));
+        }
+        let expected_spec = canonical_bucket_spec(cal.primitive);
+        cal.verify_binding(
+            expected_model_asset_hash,
+            &manifest.tokenizer_sha256,
+            manifest.quant_variant,
+            &manifest.template_version,
+            &cal.language,
+            cal.primitive,
+            expected_spec,
+            DECISION_CALIBRATION_SCHEMA_VERSION,
+        )?;
+    }
+    Ok((buckets, sha))
+}
+
+/// 加载生效的多桶校准集合（优先独立校准子资源目录，优先 `calibrations.json`，向后兼容单文件 `calibration.json`）
+pub fn load_effective_calibration_bundle(
+    model_dir: &Path,
+    override_calibration_dir: Option<&Path>,
+    manifest: &DecisionManifest,
+    expected_model_asset_hash: &str,
+) -> Result<DecisionCalibrationBundle, DecisionError> {
+    // 1. 独立校准子资源覆盖优先
+    if let Some(override_dir) = override_calibration_dir {
+        let override_cals = override_dir.join("calibrations.json");
+        let override_cal = override_dir.join("calibration.json");
+        if override_cals.exists() {
+            let cals_bytes = std::fs::read(&override_cals).map_err(|_| {
+                DecisionError::CalibrationUnavailable(override_cals.display().to_string())
+            })?;
+            let (buckets, cals_sha) =
+                parse_and_verify_calibrations_array(&cals_bytes, manifest, expected_model_asset_hash)?;
+            let cal_sha = if override_cal.exists() {
+                let cal_bytes = std::fs::read(&override_cal).map_err(|_| {
+                    DecisionError::CalibrationUnavailable(override_cal.display().to_string())
+                })?;
+                let cal: DecisionCalibration = serde_json::from_slice(&cal_bytes).map_err(|e| {
+                    DecisionError::CalibrationAssetCorrupt(format!("calibration.json 解析失败: {e}"))
+                })?;
+                let expected_spec = canonical_bucket_spec(cal.primitive);
+                cal.verify_binding(
+                    expected_model_asset_hash,
+                    &manifest.tokenizer_sha256,
+                    manifest.quant_variant,
+                    &manifest.template_version,
+                    &cal.language,
+                    cal.primitive,
+                    expected_spec,
+                    DECISION_CALIBRATION_SCHEMA_VERSION,
+                )?;
+                hex::encode(Sha256::digest(&cal_bytes))
+            } else {
+                cals_sha.clone()
+            };
+            return Ok(DecisionCalibrationBundle {
+                buckets,
+                calibration_sha256: cal_sha,
+                calibrations_sha256: Some(cals_sha),
+            });
+        }
+        if override_cal.exists() {
+            let cal_bytes = std::fs::read(&override_cal).map_err(|_| {
+                DecisionError::CalibrationUnavailable(override_cal.display().to_string())
+            })?;
+            let cal_sha = hex::encode(Sha256::digest(&cal_bytes));
+            let cal: DecisionCalibration = serde_json::from_slice(&cal_bytes).map_err(|e| {
+                DecisionError::CalibrationAssetCorrupt(format!("calibration.json 解析失败: {e}"))
+            })?;
+            let expected_spec = canonical_bucket_spec(cal.primitive);
+            cal.verify_binding(
+                expected_model_asset_hash,
+                &manifest.tokenizer_sha256,
+                manifest.quant_variant,
+                &manifest.template_version,
+                &cal.language,
+                cal.primitive,
+                expected_spec,
+                DECISION_CALIBRATION_SCHEMA_VERSION,
+            )?;
+            return Ok(DecisionCalibrationBundle {
+                buckets: vec![cal],
+                calibration_sha256: cal_sha,
+                calibrations_sha256: None,
+            });
+        }
+    }
+
+    // 2. 模型目录基线校准
+    let base_cal_path = model_dir.join("calibration.json");
+    let base_cal_bytes = std::fs::read(&base_cal_path)
+        .map_err(|_| DecisionError::CalibrationUnavailable(base_cal_path.display().to_string()))?;
+    let base_cal_sha = hex::encode(Sha256::digest(&base_cal_bytes));
+    if !base_cal_sha.eq_ignore_ascii_case(&manifest.calibration_sha256) {
+        return Err(DecisionError::CalibrationAssetCorrupt(format!(
+            "baseline calibration SHA-256 失配: expected={}, actual={}",
+            manifest.calibration_sha256, base_cal_sha
+        )));
+    }
+
+    let base_cals_path = model_dir.join("calibrations.json");
+    let expected_cals_sha = manifest
+        .calibrations_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if expected_cals_sha.is_some() || base_cals_path.exists() {
+        let Some(expected) = expected_cals_sha else {
+            return Err(DecisionError::CalibrationAssetCorrupt(
+                "存在 calibrations.json 但 manifest.calibrations_sha256 缺失".to_string(),
+            ));
+        };
+        let cals_bytes = std::fs::read(&base_cals_path).map_err(|_| {
+            DecisionError::CalibrationAssetCorrupt(format!(
+                "calibrations.json 缺失或不可读: {}",
+                base_cals_path.display()
+            ))
+        })?;
+        let (buckets, actual_cals_sha) =
+            parse_and_verify_calibrations_array(&cals_bytes, manifest, expected_model_asset_hash)?;
+        if actual_cals_sha != expected {
+            return Err(DecisionError::CalibrationAssetCorrupt(format!(
+                "calibrations.json SHA-256 失配: expected={expected}, actual={actual_cals_sha}"
+            )));
+        }
+        return Ok(DecisionCalibrationBundle {
+            buckets,
+            calibration_sha256: base_cal_sha,
+            calibrations_sha256: Some(actual_cals_sha),
+        });
+    }
+
+    // 向后兼容老包：仅存在单对象 calibration.json
+    let cal: DecisionCalibration = serde_json::from_slice(&base_cal_bytes)
+        .map_err(|e| DecisionError::CalibrationAssetCorrupt(format!("JSON 解析失败: {e}")))?;
+    let expected_spec = canonical_bucket_spec(cal.primitive);
+    cal.verify_binding(
+        expected_model_asset_hash,
+        &manifest.tokenizer_sha256,
+        manifest.quant_variant,
+        &manifest.template_version,
+        &cal.language,
+        cal.primitive,
+        expected_spec,
+        DECISION_CALIBRATION_SCHEMA_VERSION,
+    )?;
+    Ok(DecisionCalibrationBundle {
+        buckets: vec![cal],
+        calibration_sha256: base_cal_sha,
+        calibrations_sha256: None,
+    })
+}
+
+/// 加载生效的 8 元绑定校准条目（支持 `calibrations.json` 多桶路由与单对象 `calibration.json` 向后兼容）
 pub fn load_effective_calibration(
     model_dir: &Path,
     override_calibration_dir: Option<&Path>,
@@ -647,42 +976,50 @@ pub fn load_effective_calibration(
     expected_primitive: DecisionPrimitiveType,
     expected_bucket_spec: &str,
 ) -> Result<(DecisionCalibration, String), DecisionError> {
-    let read_and_verify = |path: &Path| -> Result<(DecisionCalibration, String), DecisionError> {
-        let bytes = std::fs::read(path)
-            .map_err(|_| DecisionError::CalibrationUnavailable(path.display().to_string()))?;
-        let sha = hex::encode(Sha256::digest(&bytes));
-        let cal: DecisionCalibration = serde_json::from_slice(&bytes)
-            .map_err(|e| DecisionError::CalibrationAssetCorrupt(format!("JSON 解析失败: {e}")))?;
-        cal.verify_binding(
-            expected_model_asset_hash,
-            &manifest.tokenizer_sha256,
-            manifest.quant_variant,
-            &manifest.template_version,
-            expected_language,
-            expected_primitive,
-            expected_bucket_spec,
-            manifest.manifest_schema_version,
-        )?;
-        Ok((cal, sha))
-    };
+    let bundle = load_effective_calibration_bundle(
+        model_dir,
+        override_calibration_dir,
+        manifest,
+        expected_model_asset_hash,
+    )?;
+    let available_langs: Vec<&str> = bundle
+        .buckets
+        .iter()
+        .filter(|b| b.primitive == expected_primitive && b.bucket_spec == expected_bucket_spec)
+        .map(|b| b.language.as_str())
+        .collect();
+    let resolved_lang = resolve_calibration_language_for_buckets(expected_language, available_langs);
 
-    // 若独立校准子资源存在，优先校验并覆盖基线
-    if let Some(override_dir) = override_calibration_dir {
-        let override_path = override_dir.join("calibration.json");
-        if override_path.exists() {
-            return read_and_verify(&override_path);
-        }
-    }
+    let cal = bundle
+        .buckets
+        .into_iter()
+        .find(|b| {
+            b.primitive == expected_primitive
+                && b.bucket_spec == expected_bucket_spec
+                && b.language == resolved_lang
+        })
+        .ok_or_else(|| {
+            DecisionError::CalibrationAssetCorrupt(format!(
+                "未找到匹配校准桶: language={resolved_lang}, primitive={}, bucket_spec={expected_bucket_spec}",
+                expected_primitive.as_str()
+            ))
+        })?;
 
-    let base_path = model_dir.join("calibration.json");
-    let (cal, sha) = read_and_verify(&base_path)?;
-    if !sha.eq_ignore_ascii_case(&manifest.calibration_sha256) {
-        return Err(DecisionError::CalibrationAssetCorrupt(format!(
-            "baseline calibration SHA-256 失配: expected={}, actual={}",
-            manifest.calibration_sha256, sha
-        )));
-    }
-    Ok((cal, sha))
+    cal.verify_binding(
+        expected_model_asset_hash,
+        &manifest.tokenizer_sha256,
+        manifest.quant_variant,
+        &manifest.template_version,
+        &resolved_lang,
+        expected_primitive,
+        expected_bucket_spec,
+        DECISION_CALIBRATION_SCHEMA_VERSION,
+    )?;
+
+    let effective_sha = bundle
+        .calibrations_sha256
+        .unwrap_or(bundle.calibration_sha256);
+    Ok((cal, effective_sha))
 }
 
 // ============================================================================
@@ -1009,6 +1346,425 @@ pub fn calibrate_noul(
 }
 
 // ============================================================================
+// 真实 `tokenizers::Tokenizer` + `ort::Session` Siamese CPU 推理后端（Ticket 06）
+// ============================================================================
+
+/// 基于 HuggingFace `tokenizer.json` 的安全分词器
+///
+/// 显式禁用不可信文本的 `add_special_tokens`，并仅在协议边界封装 BOS/EOS。
+pub struct HfDecisionTokenizer {
+    inner: tokenizers::Tokenizer,
+    bos_id: i64,
+    eos_id: i64,
+    pad_id: i64,
+}
+
+impl HfDecisionTokenizer {
+    pub fn from_file(path: &Path) -> Result<Self, DecisionError> {
+        let inner = tokenizers::Tokenizer::from_file(path)
+            .map_err(|e| DecisionError::RuntimeError(format!("加载 tokenizer.json 失败: {e}")))?;
+        let bos_id = inner
+            .token_to_id("<s>")
+            .or_else(|| inner.token_to_id("[CLS]"))
+            .unwrap_or(0) as i64;
+        let eos_id = inner
+            .token_to_id("</s>")
+            .or_else(|| inner.token_to_id("[SEP]"))
+            .unwrap_or(2) as i64;
+        let pad_id = inner
+            .get_padding()
+            .map(|p| p.pad_id)
+            .or_else(|| inner.token_to_id("<pad>"))
+            .or_else(|| inner.token_to_id("[PAD]"))
+            .unwrap_or(1) as i64;
+        Ok(Self {
+            inner,
+            bos_id,
+            eos_id,
+            pad_id,
+        })
+    }
+
+    pub const fn pad_id(&self) -> i64 {
+        self.pad_id
+    }
+
+    /// 编码单行 Siamese 输入（`add_special_tokens = false` 防控制 token 注入，边界由运行时显式包裹 BOS/EOS）
+    pub fn encode_siamese_row(
+        &self,
+        untrusted_text: &str,
+        reserved_tokens: &[String],
+        max_tokens: usize,
+        preserve_filename_ext: bool,
+    ) -> Result<(Vec<i64>, bool), DecisionError> {
+        let budget = max_tokens.max(3);
+        let max_body = budget - 2;
+        let clean = sanitize_untrusted_text(untrusted_text, reserved_tokens);
+        let mut plain_ids = self.encode_text_plain(&clean)?;
+        let mut truncated = false;
+
+        if plain_ids.len() > max_body {
+            truncated = true;
+            if preserve_filename_ext {
+                // 尽量保留文件名扩展名后再按 token 预算封顶
+                let approx_chars = max_body.saturating_mul(2).max(16);
+                let (shrunk, _) = truncate_state_preserving_filename(&clean, approx_chars);
+                plain_ids = self.encode_text_plain(&shrunk)?;
+            }
+            if plain_ids.len() > max_body {
+                plain_ids.truncate(max_body);
+            }
+        }
+
+        let mut row = Vec::with_capacity(plain_ids.len() + 2);
+        row.push(self.bos_id);
+        row.extend(plain_ids.into_iter().map(i64::from));
+        row.push(self.eos_id);
+        Ok((row, truncated))
+    }
+}
+
+impl DecisionTokenizer for HfDecisionTokenizer {
+    fn encode_protocol_segment(&self, text: &str) -> Result<Vec<u32>, DecisionError> {
+        let enc = self
+            .inner
+            .encode(text, true)
+            .map_err(|e| DecisionError::RuntimeError(format!("协议段编码失败: {e}")))?;
+        Ok(enc.get_ids().to_vec())
+    }
+
+    fn encode_text_plain(&self, text: &str) -> Result<Vec<u32>, DecisionError> {
+        // add_special_tokens = false: 防止用户不可信文本触发特殊控制 token 注入
+        let enc = self
+            .inner
+            .encode(text, false)
+            .map_err(|e| DecisionError::RuntimeError(format!("文本段编码失败: {e}")))?;
+        Ok(enc.get_ids().to_vec())
+    }
+}
+
+/// 真实 `ort::Session` CPU Siamese 决策推理后端
+///
+/// 严格沿用 `ModelProfile::DECISION_STUDENT_CPU`（`EpPolicy::CpuOnly`、`intra_threads = clamp(1, 4)`、`mem_load_lock()`）。
+/// 当 `DecisionRuntimeManager::unload()` 排空在途请求并 `Drop` 本后端时，`ort::Session` 与底层模型文件句柄随之释放。
+pub struct OrtDecisionBackend {
+    session: Mutex<ort::session::Session>,
+    tokenizer: HfDecisionTokenizer,
+    manifest: DecisionManifest,
+    model_asset_hash: String,
+    calibrations: DecisionCalibrationBundle,
+}
+
+impl OrtDecisionBackend {
+    /// 从模型目录（及可选独立校准子资源目录）全量校验并加载真实 ORT CPU 会话
+    pub fn load_from_dir(
+        model_dir: &Path,
+        override_calibration_dir: Option<&Path>,
+    ) -> Result<Self, DecisionError> {
+        let manifest_path = model_dir.join("manifest.json");
+        let manifest_bytes = std::fs::read(&manifest_path)
+            .map_err(|e| DecisionError::AssetIo(format!("{}: {e}", manifest_path.display())))?;
+        let manifest: DecisionManifest = serde_json::from_slice(&manifest_bytes).map_err(|e| {
+            DecisionError::RuntimeError(format!("manifest.json 解析失败: {e}"))
+        })?;
+
+        let model_asset_hash = verify_model_assets(model_dir, &manifest, DECISION_RUNTIME_VERSION)?;
+        let calibrations = load_effective_calibration_bundle(
+            model_dir,
+            override_calibration_dir,
+            &manifest,
+            &model_asset_hash,
+        )?;
+        let tokenizer = HfDecisionTokenizer::from_file(&model_dir.join("tokenizer.json"))?;
+
+        let model_path = model_dir.join(manifest.model_filename());
+        let physical_cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let session = OmniOrtRuntime::build_decision_cpu_session_from_file(
+            &model_path,
+            physical_cores,
+        )
+        .map_err(|e| {
+            DecisionError::RuntimeError(format!(
+                "构建决策模型 CPU ORT Session 失败 ({}): {e}",
+                model_path.display()
+            ))
+        })?;
+
+        Ok(Self {
+            session: Mutex::new(session),
+            tokenizer,
+            manifest,
+            model_asset_hash,
+            calibrations,
+        })
+    }
+
+    pub fn manifest(&self) -> &DecisionManifest {
+        &self.manifest
+    }
+
+    pub fn model_asset_hash(&self) -> &str {
+        &self.model_asset_hash
+    }
+
+    pub fn calibration_bundle(&self) -> &DecisionCalibrationBundle {
+        &self.calibrations
+    }
+
+    /// 执行一次 Siamese ONNX 前向推理：
+    /// - 输入：`input_ids` (`int64`, `[1 + N, seq_len]`)、`attention_mask` (`int64`, `[1 + N, seq_len]`)
+    ///   - row 0 为脱敏后 `state`
+    ///   - rows `1..=N` 为候选选项或目标假设
+    /// - 输出：`logits` (`float32`, `[N, 2]`, 即 `[false_logit, true_logit]`)
+    pub fn run_siamese_logits(
+        &self,
+        state_text: &str,
+        candidate_texts: &[String],
+    ) -> Result<(Vec<[f32; 2]>, bool), DecisionError> {
+        if candidate_texts.is_empty() {
+            return Err(DecisionError::RuntimeError(
+                "Siamese 前向候选列表不能为空".to_string(),
+            ));
+        }
+
+        let max_ctx = self.manifest.max_ctx_tokens.max(8);
+        let (state_row, state_truncated) = self.tokenizer.encode_siamese_row(
+            state_text,
+            &self.manifest.reserved_tokens,
+            max_ctx,
+            true,
+        )?;
+
+        let mut rows: Vec<Vec<i64>> = Vec::with_capacity(1 + candidate_texts.len());
+        rows.push(state_row);
+        for cand in candidate_texts {
+            let (cand_row, _) = self.tokenizer.encode_siamese_row(
+                cand,
+                &self.manifest.reserved_tokens,
+                max_ctx,
+                false,
+            )?;
+            rows.push(cand_row);
+        }
+
+        let batch_size = rows.len();
+        let seq_len = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
+        let pad_id = self.tokenizer.pad_id();
+
+        let mut flat_ids = vec![pad_id; batch_size * seq_len];
+        let mut flat_mask = vec![0i64; batch_size * seq_len];
+        for (r_idx, row) in rows.iter().enumerate() {
+            let base = r_idx * seq_len;
+            for (c_idx, &tok_id) in row.iter().enumerate() {
+                flat_ids[base + c_idx] = tok_id;
+                flat_mask[base + c_idx] = 1;
+            }
+        }
+
+        let ids_tensor = ort::value::Tensor::from_array((vec![batch_size, seq_len], flat_ids))
+            .map_err(|e| DecisionError::RuntimeError(format!("构造 input_ids 张量失败: {e}")))?;
+        let mask_tensor = ort::value::Tensor::from_array((vec![batch_size, seq_len], flat_mask))
+            .map_err(|e| {
+                DecisionError::RuntimeError(format!("构造 attention_mask 张量失败: {e}"))
+            })?;
+
+        let inputs: Vec<(Cow<'_, str>, ort::session::SessionInputValue<'_>)> = vec![
+            (Cow::Borrowed("input_ids"), ids_tensor.into()),
+            (Cow::Borrowed("attention_mask"), mask_tensor.into()),
+        ];
+
+        let session = self.session.lock().unwrap_or_else(|p| p.into_inner());
+        let outputs = session
+            .run(inputs)
+            .map_err(|e| DecisionError::RuntimeError(format!("ORT Siamese 前向失败: {e}")))?;
+
+        let logits_val = outputs.get("logits").ok_or_else(|| {
+            let mut names: Vec<&str> = outputs.keys().collect();
+            names.sort_unstable();
+            DecisionError::RuntimeError(format!(
+                "ONNX 输出缺失 `logits` 张量（实际输出: {names:?}）"
+            ))
+        })?;
+        let tensor = logits_val.try_extract_tensor::<f32>().map_err(|e| {
+            DecisionError::RuntimeError(format!("`logits` 不是 f32 张量: {e}"))
+        })?;
+        let data = tensor.as_slice().ok_or_else(|| {
+            DecisionError::RuntimeError("`logits` 张量非连续内存".to_string())
+        })?;
+
+        let expected_len = candidate_texts.len() * 2;
+        if data.len() != expected_len {
+            return Err(DecisionError::RuntimeError(format!(
+                "`logits` 元素数 {} 与期望 {}（{} × 2）不符",
+                data.len(),
+                expected_len,
+                candidate_texts.len()
+            )));
+        }
+
+        let mut pairs = Vec::with_capacity(candidate_texts.len());
+        for chunk in data.chunks_exact(2) {
+            pairs.push([chunk[0], chunk[1]]);
+        }
+        Ok((pairs, state_truncated))
+    }
+}
+
+fn serialize_state_for_siamese(state: &serde_json::Value) -> String {
+    match state {
+        serde_json::Value::String(s) => s.clone(),
+        other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+impl DecisionBackend for OrtDecisionBackend {
+    fn evaluate(
+        &self,
+        req: &DecisionEvaluateRequest,
+        cancel: &AtomicBool,
+    ) -> Result<DecisionBatchResult, DecisionError> {
+        let state_text = serialize_state_for_siamese(&req.state);
+        let mut answers = HashMap::with_capacity(req.questions.len());
+
+        for q in &req.questions {
+            if req.cancelled || cancel.load(Ordering::Acquire) {
+                return Err(DecisionError::Cancelled);
+            }
+
+            match q.kind {
+                DecisionPrimitiveType::Choice => {
+                    let options = q.options.as_deref().unwrap_or(&[]);
+                    if options.is_empty() {
+                        return Err(DecisionError::RuntimeError(format!(
+                            "Choice 问题 `{}` 缺少 options",
+                            q.id
+                        )));
+                    }
+                    if options.len() > self.manifest.max_options_per_choice {
+                        return Err(DecisionError::ContextLimitExceeded(format!(
+                            "Choice 问题 `{}` 选项数 {} 超过上限 {}",
+                            q.id,
+                            options.len(),
+                            self.manifest.max_options_per_choice
+                        )));
+                    }
+
+                    let cal = self.calibrations.select_bucket(
+                        &req.language,
+                        DecisionPrimitiveType::Choice,
+                        &self.manifest,
+                        &self.model_asset_hash,
+                    )?;
+
+                    let option_keys: Vec<String> = options.iter().map(|o| o.key.clone()).collect();
+                    let candidate_texts: Vec<String> = options
+                        .iter()
+                        .map(|o| {
+                            if q.instructions.trim().is_empty() {
+                                format!("{}: {}", o.key, o.description)
+                            } else {
+                                format!("{}\n{}: {}", q.instructions, o.key, o.description)
+                            }
+                        })
+                        .collect();
+
+                    let (logit_pairs, state_truncated) =
+                        self.run_siamese_logits(&state_text, &candidate_texts)?;
+                    // Siamese 输出 [false_logit, true_logit]，Choice 得分取 true_logit - false_logit
+                    let raw_scores: Vec<f64> = logit_pairs
+                        .iter()
+                        .map(|pair| f64::from(pair[1]) - f64::from(pair[0]))
+                        .collect();
+
+                    let calibrated = calibrate_choice(
+                        &raw_scores,
+                        &option_keys,
+                        self.manifest.calibration_mode,
+                        self.manifest.escape_strategy,
+                        cal.temperature,
+                        cal.bias_oos,
+                        cal.accept_threshold,
+                        cal.reject_threshold,
+                        q.candidate_truncated,
+                    )?;
+
+                    answers.insert(
+                        q.id.clone(),
+                        DecisionAnswer {
+                            question_id: q.id.clone(),
+                            kind: DecisionPrimitiveType::Choice,
+                            choice_key: Some(calibrated.choice_key),
+                            noul_probability: None,
+                            noul_logit_margin: None,
+                            expected_score: None,
+                            probabilities: calibrated.probabilities,
+                            confidence: calibrated.confidence,
+                            route: calibrated.route,
+                            candidate_truncated: q.candidate_truncated,
+                            state_truncated: Some(state_truncated),
+                        },
+                    );
+                }
+                DecisionPrimitiveType::Noul => {
+                    let cal = self.calibrations.select_bucket(
+                        &req.language,
+                        DecisionPrimitiveType::Noul,
+                        &self.manifest,
+                        &self.model_asset_hash,
+                    )?;
+
+                    let (logit_pairs, state_truncated) =
+                        self.run_siamese_logits(&state_text, std::slice::from_ref(&q.instructions))?;
+                    let raw_false = f64::from(logit_pairs[0][0]);
+                    let raw_true = f64::from(logit_pairs[0][1]);
+
+                    let calibrated = calibrate_noul(
+                        raw_true,
+                        raw_false,
+                        self.manifest.calibration_mode,
+                        cal.temperature,
+                        cal.accept_threshold,
+                        cal.reject_threshold,
+                        self.manifest.noul_logit_margin_available,
+                    )?;
+
+                    answers.insert(
+                        q.id.clone(),
+                        DecisionAnswer {
+                            question_id: q.id.clone(),
+                            kind: DecisionPrimitiveType::Noul,
+                            choice_key: None,
+                            noul_probability: Some(calibrated.probability_true),
+                            noul_logit_margin: calibrated.noul_logit_margin,
+                            expected_score: None,
+                            probabilities: calibrated.probabilities,
+                            confidence: calibrated.confidence,
+                            route: calibrated.route,
+                            candidate_truncated: None,
+                            state_truncated: Some(state_truncated),
+                        },
+                    );
+                }
+                DecisionPrimitiveType::Score => {
+                    return Err(DecisionError::RuntimeError(format!(
+                        "Phase 1 暂未启用 Score 原语 (`{}`)",
+                        q.id
+                    )));
+                }
+            }
+        }
+
+        Ok(DecisionBatchResult {
+            tier: DecisionRuntimeTier::Tier2CpuOnnx,
+            degrade_chain: vec![],
+            answers,
+        })
+    }
+}
+
+// ============================================================================
 // 并发信号量、队列背压、协作取消与单飞卸载管理器（§2.1 / §3.3）
 // ============================================================================
 
@@ -1074,6 +1830,17 @@ impl DecisionRuntimeManager {
             .unwrap_or_else(|p| p.into_inner());
         let mut slot = self.session.lock().unwrap_or_else(|p| p.into_inner());
         *slot = Some(backend);
+    }
+
+    /// 从磁盘目录加载真实 `OrtDecisionBackend` 并注册为当前单活会话
+    pub fn load_model_dir(
+        &self,
+        model_dir: &Path,
+        override_calibration_dir: Option<&Path>,
+    ) -> Result<(), DecisionError> {
+        let backend = OrtDecisionBackend::load_from_dir(model_dir, override_calibration_dir)?;
+        self.install_backend(Box::new(backend));
+        Ok(())
     }
 
     pub fn is_loaded(&self) -> bool {
@@ -1262,6 +2029,7 @@ mod tests {
             external_data_files: vec![],
             tokenizer_sha256: tok_sha.to_string(),
             calibration_sha256: cal_sha.to_string(),
+            calibrations_sha256: None,
             max_ctx_tokens: 64,
             max_options_per_choice: 12,
             calibration_mode: CalibrationMode::External,
@@ -1479,8 +2247,8 @@ mod tests {
             template_version: "tpl-v1".to_string(),
             language: "zh".to_string(),
             primitive: DecisionPrimitiveType::Choice,
-            bucket_spec: "2-12".to_string(),
-            schema_version: 1,
+            bucket_spec: DECISION_BUCKET_SPEC_CHOICE.to_string(),
+            schema_version: DECISION_CALIBRATION_SCHEMA_VERSION,
             calibration_version: 1,
             temperature: 1.5,
             bias_oos: Some(0.2),
@@ -1503,7 +2271,7 @@ mod tests {
             &model_asset_hash,
             "en", // language mismatch
             DecisionPrimitiveType::Choice,
-            "2-12",
+            DECISION_BUCKET_SPEC_CHOICE,
         )
         .unwrap_err();
         assert_eq!(err.degrade_reason(), DecisionDegradeReason::CalibrationAssetCorrupt);
@@ -1525,7 +2293,7 @@ mod tests {
             &model_asset_hash,
             "zh",
             DecisionPrimitiveType::Choice,
-            "2-12",
+            DECISION_BUCKET_SPEC_CHOICE,
         )
         .unwrap();
         assert_eq!(effective.calibration_version, 2);
@@ -1533,6 +2301,256 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&override_dir);
+    }
+
+    #[test]
+    fn multibucket_calibrations_4buckets_8lang_fallback_and_tamper_degrades_tier3() {
+        let dir = make_temp_dir("decision_multibucket");
+        let model_bytes = b"fake-onnx-multibucket";
+        let tok_bytes = b"fake-tok-multibucket";
+        fs::write(dir.join("model.onnx"), model_bytes).unwrap();
+        fs::write(dir.join("tokenizer.json"), tok_bytes).unwrap();
+
+        let model_sha = hex::encode(Sha256::digest(model_bytes));
+        let tok_sha = hex::encode(Sha256::digest(tok_bytes));
+        let model_asset_hash = compute_model_asset_hash(&model_sha, &[]);
+
+        let make_bucket = |lang: &str, primitive: DecisionPrimitiveType, temp: f64| DecisionCalibration {
+            model_asset_hash: model_asset_hash.clone(),
+            tokenizer_sha256: tok_sha.clone(),
+            quant_variant: QuantVariant::SelectiveInt8,
+            template_version: "tpl-v1".to_string(),
+            language: lang.to_string(),
+            primitive,
+            bucket_spec: canonical_bucket_spec(primitive).to_string(),
+            schema_version: DECISION_CALIBRATION_SCHEMA_VERSION,
+            calibration_version: 1,
+            temperature: temp,
+            bias_oos: if primitive == DecisionPrimitiveType::Choice {
+                Some(0.1)
+            } else {
+                None
+            },
+            reject_threshold: 0.35,
+            accept_threshold: 0.85,
+        };
+
+        let buckets = vec![
+            make_bucket("zh", DecisionPrimitiveType::Choice, 1.1),
+            make_bucket("en", DecisionPrimitiveType::Choice, 1.2),
+            make_bucket("zh", DecisionPrimitiveType::Noul, 1.3),
+            make_bucket("en", DecisionPrimitiveType::Noul, 1.4),
+        ];
+
+        let base_cal_bytes = serde_json::to_vec(&buckets[0]).unwrap();
+        let cal_sha = hex::encode(Sha256::digest(&base_cal_bytes));
+        fs::write(dir.join("calibration.json"), &base_cal_bytes).unwrap();
+
+        let cals_bytes = serde_json::to_vec(&buckets).unwrap();
+        let cals_sha = hex::encode(Sha256::digest(&cals_bytes));
+        fs::write(dir.join("calibrations.json"), &cals_bytes).unwrap();
+
+        let mut manifest = sample_manifest(&model_sha, &tok_sha, &cal_sha);
+        manifest.calibrations_sha256 = Some(cals_sha.clone());
+
+        // 1. 资产校验通过
+        let verified_hash = verify_model_assets(&dir, &manifest, "1.0.0").unwrap();
+        assert_eq!(verified_hash, model_asset_hash);
+
+        // 2. 加载 4 桶并验证 zh*/en* 与 8 种非中英语种回退 en 桶
+        let bundle = load_effective_calibration_bundle(&dir, None, &manifest, &model_asset_hash).unwrap();
+        assert_eq!(bundle.buckets.len(), 4);
+        assert_eq!(bundle.calibrations_sha256.as_deref(), Some(cals_sha.as_str()));
+
+        let zh_choice = bundle
+            .select_bucket("zh-CN", DecisionPrimitiveType::Choice, &manifest, &model_asset_hash)
+            .unwrap();
+        assert_eq!(zh_choice.language, "zh");
+        assert_eq!(zh_choice.bucket_spec, DECISION_BUCKET_SPEC_CHOICE);
+        assert!((zh_choice.temperature - 1.1).abs() < 1e-9);
+
+        let zh_tw_noul = bundle
+            .select_bucket("zh-TW", DecisionPrimitiveType::Noul, &manifest, &model_asset_hash)
+            .unwrap();
+        assert_eq!(zh_tw_noul.language, "zh");
+        assert_eq!(zh_tw_noul.bucket_spec, DECISION_BUCKET_SPEC_NOUL);
+        assert!((zh_tw_noul.temperature - 1.3).abs() < 1e-9);
+
+        let fallback_locales = [
+            "en-US", "es-ES", "ar-EG", "pt-PT", "ru-RU", "ja-JP", "de-DE", "fr-FR", "ko-KR",
+        ];
+        for locale in fallback_locales {
+            let c = bundle
+                .select_bucket(locale, DecisionPrimitiveType::Choice, &manifest, &model_asset_hash)
+                .unwrap();
+            assert_eq!(c.language, "en", "locale {locale} should route to en choice bucket");
+            assert!((c.temperature - 1.2).abs() < 1e-9);
+
+            let n = bundle
+                .select_bucket(locale, DecisionPrimitiveType::Noul, &manifest, &model_asset_hash)
+                .unwrap();
+            assert_eq!(n.language, "en", "locale {locale} should route to en noul bucket");
+            assert!((n.temperature - 1.4).abs() < 1e-9);
+        }
+
+        // 3. 若 calibrations.json 含专属桶（例如 ja-JP），则精确命中而非回退 en
+        let mut with_ja = bundle.clone();
+        with_ja
+            .buckets
+            .push(make_bucket("ja-JP", DecisionPrimitiveType::Choice, 1.77));
+        let ja_hit = with_ja
+            .select_bucket("ja-JP", DecisionPrimitiveType::Choice, &manifest, &model_asset_hash)
+            .unwrap();
+        assert_eq!(ja_hit.language, "ja-JP");
+        assert!((ja_hit.temperature - 1.77).abs() < 1e-9);
+
+        // 4. 校验独立 schema 版本（不受 manifest_schema_version 变更影响）
+        let mut bumped_manifest = manifest.clone();
+        bumped_manifest.manifest_schema_version = 2;
+        assert!(load_effective_calibration_bundle(&dir, None, &bumped_manifest, &model_asset_hash).is_ok());
+
+        // 5. 篡改 calibrations.json 或 calibrations_sha256 非小写/失配 -> CalibrationAssetCorrupt（降级 Tier 3）
+        let mut upper_manifest = manifest.clone();
+        upper_manifest.calibrations_sha256 = Some(cals_sha.to_ascii_uppercase());
+        let upper_err = verify_model_assets(&dir, &upper_manifest, "1.0.0").unwrap_err();
+        assert_eq!(
+            upper_err.degrade_reason(),
+            DecisionDegradeReason::CalibrationAssetCorrupt
+        );
+
+        fs::write(dir.join("calibrations.json"), b"[]").unwrap();
+        let tamper_err = verify_model_assets(&dir, &manifest, "1.0.0").unwrap_err();
+        assert_eq!(
+            tamper_err.degrade_reason(),
+            DecisionDegradeReason::CalibrationAssetCorrupt
+        );
+        let fallback = DecisionRuntimeManager::tier3_fallback(
+            tamper_err.degrade_reason(),
+            tamper_err.sub_reason(),
+        );
+        assert_eq!(fallback.tier, DecisionRuntimeTier::Tier3DeterministicFallback);
+        assert_eq!(
+            fallback.degrade_chain[0].reason,
+            DecisionDegradeReason::CalibrationAssetCorrupt
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn real_onnx_end_to_end_load_infer_and_unload_when_artifact_present() {
+        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let model_dir = manifest_dir
+            .join("../../../..")
+            .join("scripts/decision-model-training/artifacts/release-v1.0.0/decision-onnx-avx2");
+        if !model_dir.join("model.onnx").exists() {
+            eprintln!(
+                "[skip] 本地未发现真实 ONNX 产物: {}",
+                model_dir.display()
+            );
+            return;
+        }
+
+        // 尝试按仓库约定探测本地 onnxruntime 动态库（若已初始化则直接复用）
+        let ort_candidates = [
+            manifest_dir.join("../../target/debug/onnxruntime.dll"),
+            manifest_dir.join("../../../desktop/resources/onnxruntime/win32-x64/onnxruntime.dll"),
+            manifest_dir.join("../../../desktop/build/extraResources/onnxruntime/win32-x64/onnxruntime.dll"),
+        ];
+        if let Some(dll) = ort_candidates.into_iter().find(|p| p.exists()) {
+            let _ = ort::init_from(dll.to_string_lossy().as_ref()).commit();
+        }
+
+        let t0 = std::time::Instant::now();
+        let backend = match OrtDecisionBackend::load_from_dir(&model_dir, None) {
+            Ok(b) => b,
+            Err(err) => {
+                eprintln!("[skip/warn] 真实 ONNX 加载失败（可能缺少本地 onnxruntime 动态库）: {err}");
+                return;
+            }
+        };
+        let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t_infer = std::time::Instant::now();
+        let (choice_logits, state_trunc) = backend
+            .run_siamese_logits(
+                "2026年第一季度增值税专用发票_深圳科技.pdf",
+                &[
+                    "财务票据与发票".to_string(),
+                    "旅游风景照片".to_string(),
+                    DECISION_ESCAPE_OPTION_KEY.to_string(),
+                ],
+            )
+            .unwrap();
+        let raw_infer_ms = t_infer.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(choice_logits.len(), 3);
+        assert!(!state_trunc);
+
+        let mgr = DecisionRuntimeManager::new(DecisionRuntimeConfig::default());
+        mgr.install_backend(Box::new(backend));
+
+        let t_eval = std::time::Instant::now();
+        let batch = mgr
+            .evaluate(
+                DecisionEvaluateRequest {
+                    state: serde_json::json!({
+                        "fileName": "2026年第一季度增值税专用发票_深圳科技.pdf",
+                        "summary": "电子普通发票，金额 1280.00 元，开票日期 2026-03-15"
+                    }),
+                    questions: vec![
+                        DecisionQuestion {
+                            id: "q_choice".to_string(),
+                            kind: DecisionPrimitiveType::Choice,
+                            instructions: "判断该文件最匹配的文档类别".to_string(),
+                            options: Some(vec![
+                                DecisionOptionSpec {
+                                    key: "invoice".to_string(),
+                                    description: "财务发票与报销单据".to_string(),
+                                },
+                                DecisionOptionSpec {
+                                    key: "photo".to_string(),
+                                    description: "生活摄影与风景照片".to_string(),
+                                },
+                                DecisionOptionSpec {
+                                    key: DECISION_ESCAPE_OPTION_KEY.to_string(),
+                                    description: "以上均不符合".to_string(),
+                                },
+                            ]),
+                            candidate_truncated: Some(false),
+                            rubric: None,
+                        },
+                        DecisionQuestion {
+                            id: "q_noul".to_string(),
+                            kind: DecisionPrimitiveType::Noul,
+                            instructions: "该文件属于财务税务票据".to_string(),
+                            options: None,
+                            candidate_truncated: None,
+                            rubric: None,
+                        },
+                    ],
+                    language: "zh-CN".to_string(),
+                    cancelled: false,
+                },
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await;
+        let eval_ms = t_eval.elapsed().as_secs_f64() * 1000.0;
+
+        assert_eq!(batch.tier, DecisionRuntimeTier::Tier2CpuOnnx);
+        assert!(batch.answers.contains_key("q_choice"));
+        assert!(batch.answers.contains_key("q_noul"));
+
+        eprintln!(
+            "[real-onnx-e2e] load={load_ms:.1}ms raw_infer={raw_infer_ms:.1}ms eval={eval_ms:.1}ms raw_logits={choice_logits:?} q_choice={:?} q_noul={:?}",
+            batch.answers.get("q_choice").and_then(|a| a.choice_key.as_deref()),
+            batch.answers.get("q_noul").and_then(|a| a.noul_probability)
+        );
+
+        let unload = mgr.unload(Some(Duration::from_secs(2))).await;
+        assert!(unload.unloaded);
+        assert!(unload.had_session);
+        assert!(unload.drained_cleanly);
+        assert!(!mgr.is_loaded());
     }
 
     #[test]

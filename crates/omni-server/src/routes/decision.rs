@@ -22,6 +22,14 @@ pub fn decision_manager() -> Arc<DecisionRuntimeManager> {
     Arc::clone(&DECISION_MANAGER)
 }
 
+/// 从磁盘模型目录加载真实 `OrtDecisionBackend` 到进程级单活决策运行时（支持可选独立校准子资源目录）
+pub fn load_decision_model_dir(
+    model_dir: &std::path::Path,
+    override_calibration_dir: Option<&std::path::Path>,
+) -> Result<(), DecisionError> {
+    DECISION_MANAGER.load_model_dir(model_dir, override_calibration_dir)
+}
+
 /// 基于 `tokenizers::Tokenizer` 的分段编码适配器
 pub struct TokenizersAdapter {
     inner: tokenizers::Tokenizer,
