@@ -30,12 +30,30 @@ pub fn load_decision_model_dir(
     DECISION_MANAGER.load_model_dir(model_dir, override_calibration_dir)
 }
 
-/// 按环境变量 `OMNI_DECISION_MODEL_PATH`（及可选 `OMNI_DECISION_CALIBRATION_PATH`）
-/// 在服务启动期自动加载决策模型。失败仅记日志并优雅降级 Tier 3，绝不阻断服务启动。
+/// 按单轨挂载清单 `active-mounts-*.json`（优先）或环境变量 `OMNI_DECISION_MODEL_PATH`
+/// （及可选 `OMNI_DECISION_CALIBRATION_PATH`）在服务启动期自动加载决策模型。
+/// 失败仅记日志并优雅降级 Tier 3，绝不阻断服务启动。
 /// 仅应在启动路径调用，严禁在 evaluate 中隐式调用以免破坏 `/api/v1/decision/unload` 语义。
 pub fn load_decision_model_from_env() -> bool {
-    let model_env = std::env::var("OMNI_DECISION_MODEL_PATH").ok();
-    let cal_env = std::env::var("OMNI_DECISION_CALIBRATION_PATH").ok();
+    let mounted_model = [
+        "decision-model-cpu-onnx-vnni",
+        "decision-model-cpu-onnx-avx2",
+        "decision-model-cpu-onnx-arm64",
+    ]
+    .iter()
+    .find_map(|rid| {
+        omni_core::plugin_dir::resolve_mounted_dir(rid)
+            .ok()
+            .flatten()
+            .map(|p| p.to_string_lossy().into_owned())
+    });
+    let mounted_cal = omni_core::plugin_dir::resolve_mounted_dir("decision-calibration-cpu-onnx")
+        .ok()
+        .flatten()
+        .map(|p| p.to_string_lossy().into_owned());
+
+    let model_env = mounted_model.or_else(|| std::env::var("OMNI_DECISION_MODEL_PATH").ok());
+    let cal_env = mounted_cal.or_else(|| std::env::var("OMNI_DECISION_CALIBRATION_PATH").ok());
     load_decision_model_from_env_values(
         &DECISION_MANAGER,
         model_env.as_deref(),
