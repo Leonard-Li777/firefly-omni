@@ -78,6 +78,9 @@ pub use design::*;
 pub mod ort_runtime;
 pub use ort_runtime::*;
 pub use ort;
+
+/// Track A 轻量决策模型运行时（编译期 CpuOnly、资产校验、分段编码、联合校准与卸载管理）
+pub mod decision_runtime;
 pub use ffp_crypto;
 
 /// 全系统模型目录解析与激活挂载清单单轨门禁 (SSOT Mount Guard)

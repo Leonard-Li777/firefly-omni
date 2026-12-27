@@ -290,6 +290,8 @@ pub enum ModelId {
     MagikaDetector,
     /// Pocket CPU 文本生成引擎（全平台纯 CPU）
     PocketCpuGenerator,
+    /// Track A 轻量决策模型学生（全平台纯 CPU，compile-time 锁定 EpPolicy::CpuOnly）
+    DecisionStudentCpu,
     /// 通用纯 CPU 模型（历史 `build_session` 入口及未单独建档的纯 CPU 模型）
     GenericCpuOnly,
 }
@@ -396,6 +398,14 @@ impl ModelProfile {
     pub const POCKET_CPU_GENERATOR: Self = Self {
         id: ModelId::PocketCpuGenerator,
         canonical_name: "pocket.cpu_generator",
+        default_policy: EpPolicy::CpuOnly,
+        hw_allowed_platforms: &[],
+    };
+
+    // @pitfall: 决策模型 EpPolicy 必须编译期静态声明，严禁由运行时 manifest.json 覆盖
+    pub const DECISION_STUDENT_CPU: Self = Self {
+        id: ModelId::DecisionStudentCpu,
+        canonical_name: "decision.student_cpu",
         default_policy: EpPolicy::CpuOnly,
         hw_allowed_platforms: &[],
     };
@@ -1572,6 +1582,25 @@ impl OmniOrtRuntime {
         )
     }
 
+    /// 决策模型专用 CPU intra_threads 上限：严格限制在 `[1, 4]`。
+    ///
+    /// // @pitfall: 决策会话严禁复用 recommended_intra_threads()（其 clamp(2, 8) 会突破决策配额），
+    /// 必须显式传入 physical_cores.clamp(1, 4)。
+    pub const MAX_DECISION_INTRA_THREADS: usize = 4;
+
+    /// 按物理核数计算决策会话 intra_threads 配额：`physical_cores.clamp(1, 4)`
+    pub fn decision_intra_threads_for_cores(physical_cores: usize) -> usize {
+        physical_cores.clamp(1, Self::MAX_DECISION_INTRA_THREADS)
+    }
+
+    /// 决策会话推荐线程数（未接入外部物理核探测时保守使用 `available_parallelism` 钳制至 `[1, 4]`）
+    pub fn recommended_decision_intra_threads() -> usize {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        Self::decision_intra_threads_for_cores(cores)
+    }
+
     /// 按宿主机逻辑核数穷举计算 ASR (sherpa-onnx) 线程配额（Spec §2.3 / §3.2）：
     /// - 0..=1 核 → 1（防止单核超配）
     /// - 2..=6 核 → 2（低核笔记本为视觉前处理与 FFmpeg 留出空闲核）
@@ -1901,9 +1930,29 @@ impl OmniOrtRuntime {
     }
 
     /// 内存加载互斥锁：防止多模型并发从内存构建 Session 触发轻薄本 OOM 崩溃
-    fn mem_load_lock() -> &'static Mutex<()> {
+    pub fn mem_load_lock() -> &'static Mutex<()> {
         static MEM_LOAD_LOCK: Mutex<()> = Mutex::new(());
         &MEM_LOAD_LOCK
+    }
+
+    /// 构建 Track A 决策模型纯 CPU Session（强制编译期 `ModelProfile::DECISION_STUDENT_CPU` + `mem_load_lock`）。
+    ///
+    /// // @pitfall: 决策模型 EpPolicy 必须编译期静态声明，严禁由运行时 manifest.json 覆盖
+    pub fn build_decision_cpu_session_from_file(
+        model_path: &Path,
+        physical_cores: usize,
+    ) -> Result<ort::session::Session, ort::Error> {
+        const PROFILE: ModelProfile = ModelProfile::DECISION_STUDENT_CPU;
+        debug_assert_eq!(PROFILE.default_policy, EpPolicy::CpuOnly);
+        debug_assert!(PROFILE.hw_allowed_platforms.is_empty());
+
+        Self::ensure_bound_for_session()?;
+        let intra_threads = Self::decision_intra_threads_for_cores(physical_cores);
+        let _guard = Self::mem_load_lock().lock().unwrap_or_else(|p| p.into_inner());
+        let decision = Self::sample_ep_decision_normalized(TargetPlatform::current(), PROFILE.default_policy);
+        debug_assert_eq!(decision.policy, EpPolicy::CpuOnly);
+        debug_assert!(decision.candidates == vec![EpKind::Cpu]);
+        Self::build_cpu_session(model_path, intra_threads)
     }
 
     fn build_with_policy(

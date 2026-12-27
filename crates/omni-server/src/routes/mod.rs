@@ -9,3 +9,4 @@ pub mod nsfw;
 pub mod design_middleware;
 pub mod vision_pure;
 pub mod asr_cues;
+pub mod decision;
