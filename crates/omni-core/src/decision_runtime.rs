@@ -25,6 +25,58 @@ use crate::ort_runtime::{EpPolicy, ModelProfile, OmniOrtRuntime};
 /// 协议层临时逃生键（严禁裸串落库，持久化须映射为 `SENTINEL_NAMES.UNCLASSIFIED`）
 pub const DECISION_ESCAPE_OPTION_KEY: &str = "none_of_the_above";
 
+/// 离线训练同源逃生选项规范文本（与 `scripts/decision-model-training/distill_and_export_onnx.py` 100% 一致）
+///
+/// // @pitfall: Siamese 左右塔必须严守单锚点纯卡片与 ESCAPE_CANONICAL_TEXT/targetText 训推同构，同锚点多 Noul 走 [1+M] 单次前向
+pub const ESCAPE_CANONICAL_TEXT: &str = "none_of_the_above | 无匹配选项 | out of scope";
+
+/// `optionPriorLogits` 允许的最大绝对偏置幅度（`τ_prior <= 1.0`）
+pub const PRIOR_LOGIT_MAX_ABS: f64 = 1.0;
+
+/// `optionPriorLogits` 与 TS 侧共享的定点量化精度缩放因子（4 位小数，单位 1e-4）
+pub const PRIOR_LOGIT_FIXED_SCALE: f64 = 10_000.0;
+
+/// 将 `optionPriorLogits` 值按与 TS `T3` 完全一致的规则进行有限性检查、钳制与定点整数化：
+/// - 非有限值（`NaN`/`±Inf`）返回 `None`
+/// - 钳制至 `[-tau_max, +tau_max]`（默认 `tau_max = 1.0`）
+/// - 使用 `floor(x * 10000 + 0.5)`（与 JS `Math.floor(x * 10000 + 0.5)` 严格同构），消除 `-0.0` 与 `1e-12` 浮点抖动
+pub fn quantize_prior_logit_units(value: f64, tau_max: f64) -> Option<i64> {
+    if !value.is_finite() || !tau_max.is_finite() || tau_max <= 0.0 {
+        return None;
+    }
+    let limit = tau_max.min(PRIOR_LOGIT_MAX_ABS);
+    let clamped = value.clamp(-limit, limit);
+    let scaled = clamped * PRIOR_LOGIT_FIXED_SCALE;
+    let units = (scaled + 0.5).floor() as i64;
+    Some(units)
+}
+
+/// 返回定点量化后的 `f64` 偏置值（保证无 `-0.0`）
+pub fn quantize_prior_logit(value: f64, tau_max: f64) -> Option<f64> {
+    let units = quantize_prior_logit_units(value, tau_max)?;
+    if units == 0 {
+        Some(0.0)
+    } else {
+        Some((units as f64) / PRIOR_LOGIT_FIXED_SCALE)
+    }
+}
+
+/// 无歧义转义编码批内全局唯一 `question.id`（防止 `item_id` 含 `:` 时键冲突覆写）
+pub fn encode_batch_question_id(item_id: &str, local_q_id: &str) -> String {
+    fn escape_part(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        for ch in s.chars() {
+            match ch {
+                '%' => out.push_str("%25"),
+                ':' => out.push_str("%3A"),
+                _ => out.push(ch),
+            }
+        }
+        out
+    }
+    format!("{}:{}", escape_part(item_id), escape_part(local_q_id))
+}
+
 /// 运行时主契约版本（用于校验 `manifest.min_runtime_version`）
 pub const DECISION_RUNTIME_VERSION: &str = "1.0.0";
 
@@ -174,6 +226,7 @@ pub struct DecisionQuestion {
     pub id: String,
     #[serde(rename = "type")]
     pub kind: DecisionPrimitiveType,
+    #[serde(default)]
     pub instructions: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options: Option<Vec<DecisionOptionSpec>>,
@@ -182,6 +235,12 @@ pub struct DecisionQuestion {
     pub candidate_truncated: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rubric: Option<Vec<String>>,
+    /// Noul 对偶右塔纯文本（搜索候选卡 / 右簇卡片 / 受控标签规范别名）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_text: Option<String>,
+    /// S2+ 个性化有界先验偏置（post-temperature `scaled` 空间与 `bias_oos` 同量纲单点叠加）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub option_prior_logits: Option<HashMap<String, f64>>,
 }
 
 /// 单个决策答案
@@ -206,6 +265,16 @@ pub struct DecisionAnswer {
     pub candidate_truncated: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_truncated: Option<bool>,
+    /// 单题级错误隔离通道（如 `CONTEXT_LIMIT_EXCEEDED`），保证同批其余合法题零连坐
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub degraded_reason: Option<DecisionDegradeReason>,
+    /// Choice 叠加 `optionPriorLogits` 前的双路基准输出（零额外前向，严禁 TS 侧减法重构）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_selected_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_route: Option<DecisionRouteAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_probability: Option<f64>,
 }
 
 /// 降级链步骤
@@ -229,16 +298,98 @@ pub struct DecisionBatchResult {
     pub answers: HashMap<String, DecisionAnswer>,
 }
 
+/// 单锚点批处理项（每文件独立左塔 `stateText`，严禁多文件混塞单一 `state`）
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DecisionBatchEvalItem {
+    pub item_id: String,
+    pub state_text: String,
+    pub questions: Vec<DecisionQuestion>,
+}
+
 /// `POST /api/v1/decision/evaluate` 请求体
+///
+/// 支持新版 `batchItems`（`alias = "batch_items"`）与旧版顶层 `state` + `questions` 向后兼容归一化；
+/// 若同时提供或为空批次，拒绝并返回 `schema_invalid`。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DecisionEvaluateRequest {
+    #[serde(default)]
     pub state: serde_json::Value,
+    #[serde(default)]
     pub questions: Vec<DecisionQuestion>,
+    #[serde(default, alias = "batch_items", skip_serializing_if = "Vec::is_empty")]
+    pub batch_items: Vec<DecisionBatchEvalItem>,
     #[serde(default = "default_language")]
     pub language: String,
     #[serde(default)]
     pub cancelled: bool,
+}
+
+impl DecisionEvaluateRequest {
+    /// 将顶层旧协议或新版 `batchItems` 归一化为标准单锚点批次，并校验冲突、空批与全局 `q.id` 唯一性
+    pub fn normalize_batch_items(&self) -> Result<Vec<DecisionBatchEvalItem>, DecisionError> {
+        let has_legacy = !self.state.is_null() || !self.questions.is_empty();
+        let has_batch = !self.batch_items.is_empty();
+
+        if has_legacy && has_batch {
+            return Err(DecisionError::SchemaInvalid(
+                "顶层 state/questions 与 batchItems 不可同时提供".to_string(),
+            ));
+        }
+
+        let items = if has_batch {
+            if self.batch_items.iter().all(|it| it.questions.is_empty()) {
+                return Err(DecisionError::SchemaInvalid(
+                    "batchItems 不含任何问题".to_string(),
+                ));
+            }
+            self.batch_items.clone()
+        } else if has_legacy {
+            if self.questions.is_empty() {
+                return Err(DecisionError::SchemaInvalid(
+                    "空批次请求：questions 为空".to_string(),
+                ));
+            }
+            vec![DecisionBatchEvalItem {
+                item_id: "__legacy__".to_string(),
+                state_text: serialize_state_for_siamese(&self.state),
+                questions: self.questions.clone(),
+            }]
+        } else {
+            return Err(DecisionError::SchemaInvalid(
+                "空批次请求：缺少 questions 或 batchItems".to_string(),
+            ));
+        };
+
+        let mut seen_ids = std::collections::HashSet::new();
+        for item in &items {
+            for q in &item.questions {
+                if q.id.trim().is_empty() {
+                    return Err(DecisionError::SchemaInvalid(
+                        "存在空 question.id".to_string(),
+                    ));
+                }
+                if !seen_ids.insert(q.id.as_str()) {
+                    return Err(DecisionError::SchemaInvalid(format!(
+                        "批内存在重复的 question.id: `{}`",
+                        q.id
+                    )));
+                }
+            }
+        }
+
+        Ok(items)
+    }
+
+    /// 统计请求中的总问题数（兼容顶层 `questions` 与 `batchItems`）
+    pub fn total_question_count(&self) -> usize {
+        if !self.batch_items.is_empty() {
+            self.batch_items.iter().map(|i| i.questions.len()).sum()
+        } else {
+            self.questions.len()
+        }
+    }
 }
 
 fn default_language() -> String {
@@ -288,6 +439,8 @@ pub enum DecisionError {
     Cancelled,
     #[error("决策会话正在卸载中")]
     Unloading,
+    #[error("请求协议非法: {0}")]
+    SchemaInvalid(String),
     #[error("推理或分词错误: {0}")]
     RuntimeError(String),
 }
@@ -308,6 +461,7 @@ impl DecisionError {
             | Self::QueueBackpressureTimeout
             | Self::Cancelled
             | Self::Unloading
+            | Self::SchemaInvalid(_)
             | Self::RuntimeError(_) => DecisionDegradeReason::RuntimeInferenceError,
         }
     }
@@ -327,6 +481,7 @@ impl DecisionError {
             Self::QueueBackpressureTimeout => "queue_backpressure_timeout",
             Self::Cancelled => "aborted",
             Self::Unloading => "unloading",
+            Self::SchemaInvalid(_) => "schema_invalid",
             Self::RuntimeError(_) => "runtime_error",
         }
     }
@@ -367,6 +522,12 @@ pub struct DecisionManifest {
     pub escape_strategy: EscapeStrategy,
     #[serde(default)]
     pub reserved_tokens: Vec<String>,
+    /// S1+ / S3+ 评分器架构声明（缺省 `None` 视为 `"siamese"`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scorer_architecture: Option<String>,
+    /// S1+ v1.5 `[N+U]` 共享句向量快分支开关（缺省 `false` 走 v1.0 单 `"logits"` 兼容分支）
+    #[serde(default)]
+    pub supports_shared_option_embs: bool,
 }
 
 impl DecisionManifest {
@@ -1170,16 +1331,67 @@ pub fn softmax(logits: &[f64]) -> Vec<f64> {
     exps.into_iter().map(|e| e / sum).collect()
 }
 
-/// 联合校准后的 `Choice` 输出
+/// 联合校准后的 `Choice` 输出（含叠加 `optionPriorLogits` 前的双路基准输出）
 #[derive(Debug, Clone, PartialEq)]
 pub struct CalibratedChoice {
     pub choice_key: String,
     pub probabilities: HashMap<String, f64>,
     pub confidence: f64,
     pub route: DecisionRouteAction,
+    /// 叠加 `optionPriorLogits` 前的基准选中键（零额外前向，严禁 TS 侧减法重构）
+    pub base_selected_id: String,
+    /// 叠加 `optionPriorLogits` 前的基准校准路由
+    pub base_route: DecisionRouteAction,
+    /// 叠加 `optionPriorLogits` 前的基准最高概率
+    pub base_probability: f64,
 }
 
-/// `Choice` 联合校准后处理
+fn route_from_scaled_choice(
+    scaled: &[f64],
+    option_keys: &[String],
+    escape_idx: Option<usize>,
+    escape_strategy: EscapeStrategy,
+    accept_threshold: f64,
+    reject_threshold: f64,
+    candidate_truncated: Option<bool>,
+) -> (String, HashMap<String, f64>, f64, DecisionRouteAction) {
+    let probs = softmax(scaled);
+    let (top_idx, &top_prob) = probs
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .unwrap();
+
+    let mut prob_map = HashMap::with_capacity(option_keys.len());
+    for (k, &p) in option_keys.iter().zip(probs.iter()) {
+        prob_map.insert(k.clone(), p);
+    }
+
+    let choice_key = option_keys[top_idx].clone();
+    let is_escape_top = match escape_strategy {
+        EscapeStrategy::ExplicitOption | EscapeStrategy::BuiltinUnknown => {
+            escape_idx == Some(top_idx)
+        }
+        EscapeStrategy::SoftmaxThreshold => false,
+    };
+
+    let mut route = if is_escape_top || top_prob < reject_threshold {
+        DecisionRouteAction::Abstain
+    } else if top_prob > accept_threshold {
+        DecisionRouteAction::Auto
+    } else {
+        DecisionRouteAction::Review
+    };
+
+    // spec §3.2: candidateTruncated 仅显式 false 才按完整候选集处理，true 或缺失一律降级 review
+    if candidate_truncated != Some(false) && route == DecisionRouteAction::Auto {
+        route = DecisionRouteAction::Review;
+    }
+
+    (choice_key, prob_map, top_prob, route)
+}
+
+/// `Choice` 联合校准后处理（无先验偏置便捷入口）
 ///
 /// // @pitfall: 纯 CPU 禁 FP16/朴素 INT8；门控必须走最终量化件拟合的 calibration.json 联合校准 route 并检查 calibration_mode 防双校
 /// // @pitfall: 按 manifest.escape_strategy 构造拒识，持久化必须映射为 SENTINEL_NAMES.UNCLASSIFIED 并经 normalizeAndAssertPipelineTagInput + ensureTagPath
@@ -1193,6 +1405,34 @@ pub fn calibrate_choice(
     accept_threshold: f64,
     reject_threshold: f64,
     candidate_truncated: Option<bool>,
+) -> Result<CalibratedChoice, DecisionError> {
+    calibrate_choice_with_priors(
+        raw_logits,
+        option_keys,
+        cal_mode,
+        escape_strategy,
+        temperature,
+        bias_oos,
+        accept_threshold,
+        reject_threshold,
+        candidate_truncated,
+        None,
+    )
+}
+
+/// `Choice` 联合校准后处理（支持 post-temperature `scaled` 空间单点叠加 `optionPriorLogits` 与双路基准输出）
+#[allow(clippy::too_many_arguments)]
+pub fn calibrate_choice_with_priors(
+    raw_logits: &[f64],
+    option_keys: &[String],
+    cal_mode: CalibrationMode,
+    escape_strategy: EscapeStrategy,
+    temperature: f64,
+    bias_oos: Option<f64>,
+    accept_threshold: f64,
+    reject_threshold: f64,
+    candidate_truncated: Option<bool>,
+    option_prior_logits: Option<&HashMap<String, f64>>,
 ) -> Result<CalibratedChoice, DecisionError> {
     if raw_logits.is_empty() || raw_logits.len() != option_keys.len() {
         return Err(DecisionError::RuntimeError(
@@ -1235,44 +1475,90 @@ pub fn calibrate_choice(
         }
     }
 
-    let probs = softmax(&scaled);
-    let (top_idx, &top_prob) = probs
-        .iter()
-        .enumerate()
-        .max_by(|a, b| a.1.total_cmp(b.1))
-        .unwrap();
+    // 3. 叠加 optionPriorLogits 前的双路基准输出（零额外前向，严禁 TS 侧减法重构）
+    let (base_selected_id, base_probs, base_probability, base_route) = route_from_scaled_choice(
+        &scaled,
+        option_keys,
+        escape_idx,
+        escape_strategy,
+        accept_threshold,
+        reject_threshold,
+        candidate_truncated,
+    );
 
-    let mut prob_map = HashMap::with_capacity(option_keys.len());
-    for (k, &p) in option_keys.iter().zip(probs.iter()) {
-        prob_map.insert(k.clone(), p);
-    }
-
-    let choice_key = option_keys[top_idx].clone();
-    let is_escape_top = match escape_strategy {
-        EscapeStrategy::ExplicitOption | EscapeStrategy::BuiltinUnknown => {
-            escape_idx == Some(top_idx)
+    // 4. 在 post-temperature scaled 空间（与 bias_oos 同量纲）单点叠加 optionPriorLogits
+    let mut applied_any_prior = false;
+    if let Some(priors) = option_prior_logits {
+        if !priors.is_empty() {
+            let key_to_idx: HashMap<&str, usize> = option_keys
+                .iter()
+                .enumerate()
+                .map(|(i, k)| (k.as_str(), i))
+                .collect();
+            for (k, &raw_prior) in priors {
+                if k == DECISION_ESCAPE_OPTION_KEY || k == "unknown" {
+                    tracing::warn!(
+                        key = %k,
+                        "[DecisionRuntime] optionPriorLogits 禁止作用于逃生键，已告警忽略"
+                    );
+                    continue;
+                }
+                let Some(q_prior) = quantize_prior_logit(raw_prior, PRIOR_LOGIT_MAX_ABS) else {
+                    tracing::warn!(
+                        key = %k,
+                        raw_prior = %raw_prior,
+                        "[DecisionRuntime] optionPriorLogits 含非有限值，已告警忽略"
+                    );
+                    continue;
+                };
+                match key_to_idx.get(k.as_str()) {
+                    Some(&idx) => {
+                        if q_prior != 0.0 {
+                            scaled[idx] += q_prior;
+                            applied_any_prior = true;
+                        }
+                    }
+                    None => {
+                        tracing::warn!(
+                            key = %k,
+                            "[DecisionRuntime] optionPriorLogits 含未知候选键，已按白名单过滤忽略"
+                        );
+                    }
+                }
+            }
         }
-        EscapeStrategy::SoftmaxThreshold => false,
-    };
-
-    let mut route = if is_escape_top || top_prob < reject_threshold {
-        DecisionRouteAction::Abstain
-    } else if top_prob > accept_threshold {
-        DecisionRouteAction::Auto
-    } else {
-        DecisionRouteAction::Review
-    };
-
-    // spec §3.2: candidateTruncated 仅显式 false 才按完整候选集处理，true 或缺失一律降级 review
-    if candidate_truncated != Some(false) && route == DecisionRouteAction::Auto {
-        route = DecisionRouteAction::Review;
     }
+
+    if !applied_any_prior {
+        return Ok(CalibratedChoice {
+            choice_key: base_selected_id.clone(),
+            probabilities: base_probs,
+            confidence: base_probability,
+            route: base_route,
+            base_selected_id,
+            base_route,
+            base_probability,
+        });
+    }
+
+    let (choice_key, probabilities, confidence, route) = route_from_scaled_choice(
+        &scaled,
+        option_keys,
+        escape_idx,
+        escape_strategy,
+        accept_threshold,
+        reject_threshold,
+        candidate_truncated,
+    );
 
     Ok(CalibratedChoice {
         choice_key,
-        probabilities: prob_map,
-        confidence: top_prob,
+        probabilities,
+        confidence,
         route,
+        base_selected_id,
+        base_route,
+        base_probability,
     })
 }
 
@@ -1523,10 +1809,28 @@ impl OrtDecisionBackend {
         state_text: &str,
         candidate_texts: &[String],
     ) -> Result<(Vec<[f32; 2]>, bool), DecisionError> {
+        let mut cache = HashMap::new();
+        let cancel = AtomicBool::new(false);
+        self.run_siamese_logits_with_cache(state_text, candidate_texts, &mut cache, &cancel)
+    }
+
+    /// 带批内候选分词缓存、单次 ORT Run 细粒度锁释放与取消令牌绑定的 Siamese 前向推理
+    ///
+    /// // @pitfall: Siamese 左右塔必须严守单锚点纯卡片与 ESCAPE_CANONICAL_TEXT/targetText 训推同构，同锚点多 Noul 走 [1+M] 单次前向
+    pub fn run_siamese_logits_with_cache(
+        &self,
+        state_text: &str,
+        candidate_texts: &[String],
+        cand_tok_cache: &mut HashMap<String, Vec<i64>>,
+        cancel: &AtomicBool,
+    ) -> Result<(Vec<[f32; 2]>, bool), DecisionError> {
         if candidate_texts.is_empty() {
             return Err(DecisionError::RuntimeError(
                 "Siamese 前向候选列表不能为空".to_string(),
             ));
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err(DecisionError::Cancelled);
         }
 
         let max_ctx = self.manifest.max_ctx_tokens.max(8);
@@ -1540,13 +1844,18 @@ impl OrtDecisionBackend {
         let mut rows: Vec<Vec<i64>> = Vec::with_capacity(1 + candidate_texts.len());
         rows.push(state_row);
         for cand in candidate_texts {
-            let (cand_row, _) = self.tokenizer.encode_siamese_row(
-                cand,
-                &self.manifest.reserved_tokens,
-                max_ctx,
-                false,
-            )?;
-            rows.push(cand_row);
+            if let Some(cached) = cand_tok_cache.get(cand) {
+                rows.push(cached.clone());
+            } else {
+                let (cand_row, _) = self.tokenizer.encode_siamese_row(
+                    cand,
+                    &self.manifest.reserved_tokens,
+                    max_ctx,
+                    false,
+                )?;
+                cand_tok_cache.insert(cand.clone(), cand_row.clone());
+                rows.push(cand_row);
+            }
         }
 
         let batch_size = rows.len();
@@ -1575,39 +1884,62 @@ impl OrtDecisionBackend {
             (Cow::Borrowed("attention_mask"), mask_tensor.into()),
         ];
 
-        let session = self.session.lock().unwrap_or_else(|p| p.into_inner());
-        let outputs = session
-            .run(inputs)
-            .map_err(|e| DecisionError::RuntimeError(format!("ORT Siamese 前向失败: {e}")))?;
-
-        let logits_val = outputs.get("logits").ok_or_else(|| {
-            let mut names: Vec<&str> = outputs.keys().collect();
-            names.sort_unstable();
-            DecisionError::RuntimeError(format!(
-                "ONNX 输出缺失 `logits` 张量（实际输出: {names:?}）"
-            ))
+        let run_options = ort::session::RunOptions::new().map_err(|e| {
+            DecisionError::RuntimeError(format!("创建 ORT RunOptions 失败: {e}"))
         })?;
-        let tensor = logits_val.try_extract_tensor::<f32>().map_err(|e| {
-            DecisionError::RuntimeError(format!("`logits` 不是 f32 张量: {e}"))
-        })?;
-        let data = tensor.as_slice().ok_or_else(|| {
-            DecisionError::RuntimeError("`logits` 张量非连续内存".to_string())
-        })?;
-
-        let expected_len = candidate_texts.len() * 2;
-        if data.len() != expected_len {
-            return Err(DecisionError::RuntimeError(format!(
-                "`logits` 元素数 {} 与期望 {}（{} × 2）不符",
-                data.len(),
-                expected_len,
-                candidate_texts.len()
-            )));
+        if cancel.load(Ordering::Acquire) {
+            let _ = run_options.terminate();
+            return Err(DecisionError::Cancelled);
         }
 
-        let mut pairs = Vec::with_capacity(candidate_texts.len());
-        for chunk in data.chunks_exact(2) {
-            pairs.push([chunk[0], chunk[1]]);
-        }
+        // 后台批处理按单次 ORT Run 获取/立即释放执行槽位，礼让未来 interactive 请求
+        let pairs = {
+            let session = self.session.lock().unwrap_or_else(|p| p.into_inner());
+            if cancel.load(Ordering::Acquire) {
+                let _ = run_options.terminate();
+                return Err(DecisionError::Cancelled);
+            }
+            let outputs = session
+                .run_with_options(inputs, &run_options)
+                .map_err(|e| {
+                    if cancel.load(Ordering::Acquire) {
+                        DecisionError::Cancelled
+                    } else {
+                        DecisionError::RuntimeError(format!("ORT Siamese 前向失败: {e}"))
+                    }
+                })?;
+
+            let logits_val = outputs.get("logits").ok_or_else(|| {
+                let mut names: Vec<&str> = outputs.keys().collect();
+                names.sort_unstable();
+                DecisionError::RuntimeError(format!(
+                    "ONNX 输出缺失 `logits` 张量（实际输出: {names:?}）"
+                ))
+            })?;
+            let tensor = logits_val.try_extract_tensor::<f32>().map_err(|e| {
+                DecisionError::RuntimeError(format!("`logits` 不是 f32 张量: {e}"))
+            })?;
+            let data = tensor.as_slice().ok_or_else(|| {
+                DecisionError::RuntimeError("`logits` 张量非连续内存".to_string())
+            })?;
+
+            let expected_len = candidate_texts.len() * 2;
+            if data.len() != expected_len {
+                return Err(DecisionError::RuntimeError(format!(
+                    "`logits` 元素数 {} 与期望 {}（{} × 2）不符",
+                    data.len(),
+                    expected_len,
+                    candidate_texts.len()
+                )));
+            }
+
+            let mut pairs = Vec::with_capacity(candidate_texts.len());
+            for chunk in data.chunks_exact(2) {
+                pairs.push([chunk[0], chunk[1]]);
+            }
+            pairs
+        };
+
         Ok((pairs, state_truncated))
     }
 }
@@ -1619,16 +1951,89 @@ fn serialize_state_for_siamese(state: &serde_json::Value) -> String {
     }
 }
 
-impl DecisionBackend for OrtDecisionBackend {
-    fn evaluate(
-        &self,
-        req: &DecisionEvaluateRequest,
-        cancel: &AtomicBool,
-    ) -> Result<DecisionBatchResult, DecisionError> {
-        let state_text = serialize_state_for_siamese(&req.state);
-        let mut answers = HashMap::with_capacity(req.questions.len());
+/// 构造 `Choice` 右塔训推同构候选文本：
+/// - 逃生项固定编码离线训练同源常量 `ESCAPE_CANONICAL_TEXT`
+/// - 普通选项仅编码纯净 `o.description`（严禁拼入 `q.instructions` 或机器键 `o.key`）
+pub fn build_siamese_choice_candidate_texts(options: &[DecisionOptionSpec]) -> Vec<String> {
+    options
+        .iter()
+        .map(|o| {
+            if o.key == DECISION_ESCAPE_OPTION_KEY || o.key == "unknown" {
+                ESCAPE_CANONICAL_TEXT.to_string()
+            } else if o.description.trim().is_empty() {
+                o.key.clone()
+            } else {
+                o.description.clone()
+            }
+        })
+        .collect()
+}
 
-        for q in &req.questions {
+/// 构造 `Noul` 右塔训推同构对偶目标文本（优先纯净 `targetText`，向后兼容回退 `instructions`）
+pub fn resolve_siamese_noul_target_text(q: &DecisionQuestion) -> String {
+    q.target_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| q.instructions.trim())
+        .to_string()
+}
+
+/// 构造单题 `CONTEXT_LIMIT_EXCEEDED` 最小合法占位答案（保证同批其余合法题零连坐）
+pub fn make_context_limit_placeholder(q: &DecisionQuestion) -> DecisionAnswer {
+    DecisionAnswer {
+        question_id: q.id.clone(),
+        kind: q.kind,
+        choice_key: None,
+        noul_probability: None,
+        noul_logit_margin: None,
+        expected_score: None,
+        probabilities: HashMap::new(),
+        confidence: 0.0,
+        route: DecisionRouteAction::Review,
+        candidate_truncated: if q.kind == DecisionPrimitiveType::Choice {
+            q.candidate_truncated
+        } else {
+            None
+        },
+        state_truncated: None,
+        degraded_reason: Some(DecisionDegradeReason::ContextLimitExceeded),
+        base_selected_id: None,
+        base_route: None,
+        base_probability: None,
+    }
+}
+
+/// 通用批次求值管线（供 `OrtDecisionBackend` 与无模型单测共用，确保左右塔同构、`[1+M]` Noul 合并与单题超限隔离）
+pub fn evaluate_batch_items_with_scorer<FScore, FTargetLen>(
+    req: &DecisionEvaluateRequest,
+    manifest: &DecisionManifest,
+    calibrations: &DecisionCalibrationBundle,
+    model_asset_hash: &str,
+    cancel: &AtomicBool,
+    mut score_siamese: FScore,
+    mut measure_noul_target_tokens: FTargetLen,
+) -> Result<DecisionBatchResult, DecisionError>
+where
+    FScore: FnMut(&str, &[String]) -> Result<(Vec<[f32; 2]>, bool), DecisionError>,
+    FTargetLen: FnMut(&str) -> Result<usize, DecisionError>,
+{
+    let items = req.normalize_batch_items()?;
+    let total_questions: usize = items.iter().map(|i| i.questions.len()).sum();
+    let mut answers = HashMap::with_capacity(total_questions);
+
+    // 预留 S1+ (T12) `[N+U]` 共享句向量快分支开关；缺省 false 走 v1.0 单 `"logits"` 兼容分支
+    let _use_shared_option_embs = manifest.supports_shared_option_embs;
+    let max_ctx_tokens = manifest.max_ctx_tokens.max(8);
+
+    for item in &items {
+        if req.cancelled || cancel.load(Ordering::Acquire) {
+            return Err(DecisionError::Cancelled);
+        }
+
+        let mut pending_nouls: Vec<(&DecisionQuestion, String)> = Vec::new();
+
+        for q in &item.questions {
             if req.cancelled || cancel.load(Ordering::Acquire) {
                 return Err(DecisionError::Cancelled);
             }
@@ -1637,57 +2042,51 @@ impl DecisionBackend for OrtDecisionBackend {
                 DecisionPrimitiveType::Choice => {
                     let options = q.options.as_deref().unwrap_or(&[]);
                     if options.is_empty() {
-                        return Err(DecisionError::RuntimeError(format!(
+                        return Err(DecisionError::SchemaInvalid(format!(
                             "Choice 问题 `{}` 缺少 options",
                             q.id
                         )));
                     }
-                    if options.len() > self.manifest.max_options_per_choice {
-                        return Err(DecisionError::ContextLimitExceeded(format!(
-                            "Choice 问题 `{}` 选项数 {} 超过上限 {}",
-                            q.id,
-                            options.len(),
-                            self.manifest.max_options_per_choice
-                        )));
+                    if options.len() > manifest.max_options_per_choice {
+                        tracing::warn!(
+                            question_id = %q.id,
+                            option_count = options.len(),
+                            max_options = manifest.max_options_per_choice,
+                            "[DecisionRuntime] Choice 单题选项数超限，返回 CONTEXT_LIMIT_EXCEEDED 占位隔离"
+                        );
+                        answers.insert(q.id.clone(), make_context_limit_placeholder(q));
+                        continue;
                     }
 
-                    let cal = self.calibrations.select_bucket(
+                    let cal = calibrations.select_bucket(
                         &req.language,
                         DecisionPrimitiveType::Choice,
-                        &self.manifest,
-                        &self.model_asset_hash,
+                        manifest,
+                        model_asset_hash,
                     )?;
 
                     let option_keys: Vec<String> = options.iter().map(|o| o.key.clone()).collect();
-                    let candidate_texts: Vec<String> = options
-                        .iter()
-                        .map(|o| {
-                            if q.instructions.trim().is_empty() {
-                                format!("{}: {}", o.key, o.description)
-                            } else {
-                                format!("{}\n{}: {}", q.instructions, o.key, o.description)
-                            }
-                        })
-                        .collect();
+                    let candidate_texts = build_siamese_choice_candidate_texts(options);
 
                     let (logit_pairs, state_truncated) =
-                        self.run_siamese_logits(&state_text, &candidate_texts)?;
+                        score_siamese(&item.state_text, &candidate_texts)?;
                     // Siamese 输出 [false_logit, true_logit]，Choice 得分取 true_logit - false_logit
                     let raw_scores: Vec<f64> = logit_pairs
                         .iter()
                         .map(|pair| f64::from(pair[1]) - f64::from(pair[0]))
                         .collect();
 
-                    let calibrated = calibrate_choice(
+                    let calibrated = calibrate_choice_with_priors(
                         &raw_scores,
                         &option_keys,
-                        self.manifest.calibration_mode,
-                        self.manifest.escape_strategy,
+                        manifest.calibration_mode,
+                        manifest.escape_strategy,
                         cal.temperature,
                         cal.bias_oos,
                         cal.accept_threshold,
                         cal.reject_threshold,
                         q.candidate_truncated,
+                        q.option_prior_logits.as_ref(),
                     )?;
 
                     answers.insert(
@@ -1704,48 +2103,27 @@ impl DecisionBackend for OrtDecisionBackend {
                             route: calibrated.route,
                             candidate_truncated: q.candidate_truncated,
                             state_truncated: Some(state_truncated),
+                            degraded_reason: None,
+                            base_selected_id: Some(calibrated.base_selected_id),
+                            base_route: Some(calibrated.base_route),
+                            base_probability: Some(calibrated.base_probability),
                         },
                     );
                 }
                 DecisionPrimitiveType::Noul => {
-                    let cal = self.calibrations.select_bucket(
-                        &req.language,
-                        DecisionPrimitiveType::Noul,
-                        &self.manifest,
-                        &self.model_asset_hash,
-                    )?;
-
-                    let (logit_pairs, state_truncated) =
-                        self.run_siamese_logits(&state_text, std::slice::from_ref(&q.instructions))?;
-                    let raw_false = f64::from(logit_pairs[0][0]);
-                    let raw_true = f64::from(logit_pairs[0][1]);
-
-                    let calibrated = calibrate_noul(
-                        raw_true,
-                        raw_false,
-                        self.manifest.calibration_mode,
-                        cal.temperature,
-                        cal.accept_threshold,
-                        cal.reject_threshold,
-                        self.manifest.noul_logit_margin_available,
-                    )?;
-
-                    answers.insert(
-                        q.id.clone(),
-                        DecisionAnswer {
-                            question_id: q.id.clone(),
-                            kind: DecisionPrimitiveType::Noul,
-                            choice_key: None,
-                            noul_probability: Some(calibrated.probability_true),
-                            noul_logit_margin: calibrated.noul_logit_margin,
-                            expected_score: None,
-                            probabilities: calibrated.probabilities,
-                            confidence: calibrated.confidence,
-                            route: calibrated.route,
-                            candidate_truncated: None,
-                            state_truncated: Some(state_truncated),
-                        },
-                    );
+                    let target_text = resolve_siamese_noul_target_text(q);
+                    let target_tokens = measure_noul_target_tokens(&target_text)?;
+                    if target_tokens > max_ctx_tokens {
+                        tracing::warn!(
+                            question_id = %q.id,
+                            target_tokens,
+                            max_ctx_tokens,
+                            "[DecisionRuntime] Noul 单题目标上下文超限，返回 CONTEXT_LIMIT_EXCEEDED 占位隔离"
+                        );
+                        answers.insert(q.id.clone(), make_context_limit_placeholder(q));
+                        continue;
+                    }
+                    pending_nouls.push((q, target_text));
                 }
                 DecisionPrimitiveType::Score => {
                     return Err(DecisionError::RuntimeError(format!(
@@ -1756,11 +2134,100 @@ impl DecisionBackend for OrtDecisionBackend {
             }
         }
 
-        Ok(DecisionBatchResult {
-            tier: DecisionRuntimeTier::Tier2CpuOnnx,
-            degrade_chain: vec![],
-            answers,
-        })
+        // 同一 stateText 下包含 M 道 Noul 题时，走原生 [1 + M, seq_len] -> [M, 2] 单次合并前向
+        if !pending_nouls.is_empty() {
+            if req.cancelled || cancel.load(Ordering::Acquire) {
+                return Err(DecisionError::Cancelled);
+            }
+            let cal = calibrations.select_bucket(
+                &req.language,
+                DecisionPrimitiveType::Noul,
+                manifest,
+                model_asset_hash,
+            )?;
+            let target_texts: Vec<String> = pending_nouls
+                .iter()
+                .map(|(_, text)| text.clone())
+                .collect();
+            let (logit_pairs, state_truncated) = score_siamese(&item.state_text, &target_texts)?;
+            if logit_pairs.len() != pending_nouls.len() {
+                return Err(DecisionError::RuntimeError(format!(
+                    "Noul 批前向输出数 {} 与问题数 {} 不符",
+                    logit_pairs.len(),
+                    pending_nouls.len()
+                )));
+            }
+            for ((q, _), pair) in pending_nouls.into_iter().zip(logit_pairs.into_iter()) {
+                let raw_false = f64::from(pair[0]);
+                let raw_true = f64::from(pair[1]);
+                let calibrated = calibrate_noul(
+                    raw_true,
+                    raw_false,
+                    manifest.calibration_mode,
+                    cal.temperature,
+                    cal.accept_threshold,
+                    cal.reject_threshold,
+                    manifest.noul_logit_margin_available,
+                )?;
+                answers.insert(
+                    q.id.clone(),
+                    DecisionAnswer {
+                        question_id: q.id.clone(),
+                        kind: DecisionPrimitiveType::Noul,
+                        choice_key: None,
+                        noul_probability: Some(calibrated.probability_true),
+                        noul_logit_margin: calibrated.noul_logit_margin,
+                        expected_score: None,
+                        probabilities: calibrated.probabilities,
+                        confidence: calibrated.confidence,
+                        route: calibrated.route,
+                        candidate_truncated: None,
+                        state_truncated: Some(state_truncated),
+                        degraded_reason: None,
+                        base_selected_id: None,
+                        base_route: None,
+                        base_probability: None,
+                    },
+                );
+            }
+        }
+    }
+
+    Ok(DecisionBatchResult {
+        tier: DecisionRuntimeTier::Tier2CpuOnnx,
+        degrade_chain: vec![],
+        answers,
+    })
+}
+
+impl DecisionBackend for OrtDecisionBackend {
+    fn evaluate(
+        &self,
+        req: &DecisionEvaluateRequest,
+        cancel: &AtomicBool,
+    ) -> Result<DecisionBatchResult, DecisionError> {
+        let mut cand_tok_cache: HashMap<String, Vec<i64>> = HashMap::new();
+        evaluate_batch_items_with_scorer(
+            req,
+            &self.manifest,
+            &self.calibrations,
+            &self.model_asset_hash,
+            cancel,
+            |state_text, candidate_texts| {
+                self.run_siamese_logits_with_cache(
+                    state_text,
+                    candidate_texts,
+                    &mut cand_tok_cache,
+                    cancel,
+                )
+            },
+            |target_text| {
+                let clean =
+                    sanitize_untrusted_text(target_text, &self.manifest.reserved_tokens);
+                let ids = self.tokenizer.encode_text_plain(&clean)?;
+                Ok(ids.len())
+            },
+        )
     }
 }
 
@@ -1806,7 +2273,7 @@ pub struct DecisionRuntimeManager {
     drain_notify: Arc<Notify>,
     unloading: AtomicBool,
     unload_lock: tokio::sync::Mutex<()>,
-    session: Mutex<Option<Box<dyn DecisionBackend>>>,
+    session: Mutex<Option<Arc<dyn DecisionBackend>>>,
 }
 
 impl DecisionRuntimeManager {
@@ -1829,7 +2296,7 @@ impl DecisionRuntimeManager {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         let mut slot = self.session.lock().unwrap_or_else(|p| p.into_inner());
-        *slot = Some(backend);
+        *slot = Some(Arc::from(backend));
     }
 
     /// 从磁盘目录加载真实 `OrtDecisionBackend` 并注册为当前单活会话
@@ -1939,11 +2406,29 @@ impl DecisionRuntimeManager {
             drain_notify,
         };
 
-        let result = {
+        let backend_opt = {
             let slot = self.session.lock().unwrap_or_else(|p| p.into_inner());
-            match slot.as_ref() {
-                None => Err(DecisionError::ModelNotInstalled),
-                Some(backend) => backend.evaluate(&req, &cancel),
+            slot.as_ref().map(Arc::clone)
+        };
+
+        let result = match backend_opt {
+            None => Err(DecisionError::ModelNotInstalled),
+            Some(backend) => {
+                // 协议归一化前置校验（冲突或空批直接返回 schema_invalid）
+                if let Err(err) = req.normalize_batch_items() {
+                    Err(err)
+                } else {
+                    let cancel_bg = Arc::clone(&cancel);
+                    // 移入 tokio::task::spawn_blocking，绝不阻塞 async runtime 工作线程
+                    match tokio::task::spawn_blocking(move || backend.evaluate(&req, &cancel_bg))
+                        .await
+                    {
+                        Ok(res) => res,
+                        Err(join_err) => Err(DecisionError::RuntimeError(format!(
+                            "spawn_blocking 决策任务异常中止: {join_err}"
+                        ))),
+                    }
+                }
             }
         };
         drop(permit);
@@ -2042,6 +2527,8 @@ mod tests {
                 "<|im_start|>".to_string(),
                 "<|im_end|>".to_string(),
             ],
+            scorer_architecture: None,
+            supports_shared_option_embs: false,
         }
     }
 
@@ -2518,6 +3005,8 @@ mod tests {
                             ]),
                             candidate_truncated: Some(false),
                             rubric: None,
+                            target_text: None,
+                            option_prior_logits: None,
                         },
                         DecisionQuestion {
                             id: "q_noul".to_string(),
@@ -2526,8 +3015,11 @@ mod tests {
                             options: None,
                             candidate_truncated: None,
                             rubric: None,
+                            target_text: None,
+                            option_prior_logits: None,
                         },
                     ],
+                    batch_items: vec![],
                     language: "zh-CN".to_string(),
                     cancelled: false,
                 },
@@ -2671,6 +3163,7 @@ mod tests {
                 DecisionEvaluateRequest {
                     state: serde_json::json!({}),
                     questions: vec![],
+                    batch_items: vec![],
                     language: "zh".to_string(),
                     cancelled: false,
                 },
@@ -2690,5 +3183,426 @@ mod tests {
         assert!(DecisionRuntimeTier::Tier3DeterministicFallback.validate_phase1().is_ok());
         assert!(DecisionRuntimeTier::Tier0GpuHigh.validate_phase1().is_err());
         assert!(DecisionRuntimeTier::Tier1Gpu6gb.validate_phase1().is_err());
+    }
+
+    fn make_test_calibration_bundle(
+        manifest: &DecisionManifest,
+        model_asset_hash: &str,
+        temperature: f64,
+    ) -> DecisionCalibrationBundle {
+        let make_cal = |primitive: DecisionPrimitiveType| DecisionCalibration {
+            model_asset_hash: model_asset_hash.to_string(),
+            tokenizer_sha256: manifest.tokenizer_sha256.clone(),
+            quant_variant: manifest.quant_variant,
+            template_version: manifest.template_version.clone(),
+            language: "zh".to_string(),
+            primitive,
+            bucket_spec: canonical_bucket_spec(primitive).to_string(),
+            schema_version: DECISION_CALIBRATION_SCHEMA_VERSION,
+            calibration_version: 1,
+            temperature,
+            bias_oos: Some(-0.2),
+            accept_threshold: 0.7858,
+            reject_threshold: 0.45,
+        };
+        DecisionCalibrationBundle {
+            buckets: vec![
+                make_cal(DecisionPrimitiveType::Choice),
+                make_cal(DecisionPrimitiveType::Noul),
+            ],
+            calibration_sha256: manifest.calibration_sha256.clone(),
+            calibrations_sha256: Some("test-cal-sha".to_string()),
+        }
+    }
+
+    /// 回归用例 1：12 个异构文件 batchItems 零左塔混叠 + 1 query 对 10 Noul.targetText 仅 1 次 [1+10] 前向
+    #[test]
+    fn t0a_case1_batch_items_zero_aliasing_and_single_forward_noul_batch() {
+        let manifest = sample_manifest("msha", "tsha", "csha");
+        let bundle = make_test_calibration_bundle(&manifest, "mhash", 1.0);
+        let cancel = AtomicBool::new(false);
+
+        // 确定性双塔打分桩：仅依赖 (state_text, cand_text) 字节哈希，若左塔混叠则分数必然漂移
+        let deterministic_score = |state: &str, cands: &[String]| -> Result<(Vec<[f32; 2]>, bool), DecisionError> {
+            let mut out = Vec::with_capacity(cands.len());
+            for cand in cands {
+                let mut h = Sha256::new();
+                h.update(state.as_bytes());
+                h.update(b"|");
+                h.update(cand.as_bytes());
+                let digest = h.finalize();
+                let f0 = (digest[0] as f32) / 64.0 - 2.0;
+                let f1 = (digest[1] as f32) / 64.0 - 2.0;
+                out.push([f0, f1]);
+            }
+            Ok((out, false))
+        };
+
+        // 1) 12 个异构文件 batchItems vs 12 次单文件推理误差 < 1e-5
+        let mut batch_items = Vec::new();
+        let mut single_probs: HashMap<String, HashMap<String, f64>> = HashMap::new();
+        for idx in 0..12 {
+            let item_id = format!("file:{idx}");
+            let qid = encode_batch_question_id(&item_id, "q_cat");
+            let state_text = format!("ext=pdf title=doc_{idx} summary=unique_payload_{idx}");
+            let q = DecisionQuestion {
+                id: qid.clone(),
+                kind: DecisionPrimitiveType::Choice,
+                instructions: "IGNORED_INSTRUCTIONS".to_string(),
+                options: Some(vec![
+                    DecisionOptionSpec {
+                        key: "finance".to_string(),
+                        description: "财务发票与税务".to_string(),
+                    },
+                    DecisionOptionSpec {
+                        key: "design".to_string(),
+                        description: "平面设计源文件".to_string(),
+                    },
+                    DecisionOptionSpec {
+                        key: DECISION_ESCAPE_OPTION_KEY.to_string(),
+                        description: "用户自定义逃生描述".to_string(),
+                    },
+                ]),
+                candidate_truncated: Some(false),
+                rubric: None,
+                target_text: None,
+                option_prior_logits: None,
+            };
+
+            // 单文件推理
+            let single_req = DecisionEvaluateRequest {
+                state: serde_json::Value::Null,
+                questions: vec![],
+                batch_items: vec![DecisionBatchEvalItem {
+                    item_id: item_id.clone(),
+                    state_text: state_text.clone(),
+                    questions: vec![q.clone()],
+                }],
+                language: "zh".to_string(),
+                cancelled: false,
+            };
+            let single_res = evaluate_batch_items_with_scorer(
+                &single_req,
+                &manifest,
+                &bundle,
+                "mhash",
+                &cancel,
+                |s, c| {
+                    // 验证 Choice 右塔 100% 同构：绝不含 instructions/key，逃生项固定 ESCAPE_CANONICAL_TEXT
+                    assert_eq!(c[0], "财务发票与税务");
+                    assert_eq!(c[1], "平面设计源文件");
+                    assert_eq!(c[2], ESCAPE_CANONICAL_TEXT);
+                    deterministic_score(s, c)
+                },
+                |t| Ok(t.split_whitespace().count()),
+            )
+            .unwrap();
+            single_probs.insert(qid, single_res.answers[&q.id].probabilities.clone());
+
+            batch_items.push(DecisionBatchEvalItem {
+                item_id,
+                state_text,
+                questions: vec![q],
+            });
+        }
+
+        let batch_req = DecisionEvaluateRequest {
+            state: serde_json::Value::Null,
+            questions: vec![],
+            batch_items,
+            language: "zh".to_string(),
+            cancelled: false,
+        };
+        let batch_res = evaluate_batch_items_with_scorer(
+            &batch_req,
+            &manifest,
+            &bundle,
+            "mhash",
+            &cancel,
+            deterministic_score,
+            |t| Ok(t.split_whitespace().count()),
+        )
+        .unwrap();
+
+        assert_eq!(batch_res.answers.len(), 12);
+        for (qid, expected_map) in &single_probs {
+            let actual_map = &batch_res.answers[qid].probabilities;
+            for (k, &v_exp) in expected_map {
+                let v_act = actual_map[k];
+                assert!(
+                    (v_act - v_exp).abs() < 1e-5,
+                    "batch item {qid} option {k} drifted: {v_act} vs {v_exp}"
+                );
+            }
+        }
+
+        // 2) 1 个 query 对 10 个 Noul.targetText 仅触发 1 次 [1+10] 前向
+        let mut noul_qs = Vec::new();
+        for idx in 0..10 {
+            noul_qs.push(DecisionQuestion {
+                id: format!("noul_{idx}"),
+                kind: DecisionPrimitiveType::Noul,
+                instructions: "placeholder".to_string(),
+                options: None,
+                candidate_truncated: None,
+                rubric: None,
+                target_text: Some(format!("candidate_doc_{idx} financial report")),
+                option_prior_logits: None,
+            });
+        }
+        let noul_req = DecisionEvaluateRequest {
+            state: serde_json::Value::Null,
+            questions: vec![],
+            batch_items: vec![DecisionBatchEvalItem {
+                item_id: "search_q".to_string(),
+                state_text: "2026 Q1 tax invoice".to_string(),
+                questions: noul_qs,
+            }],
+            language: "zh".to_string(),
+            cancelled: false,
+        };
+        let mut forward_calls = 0usize;
+        let mut last_cand_count = 0usize;
+        let noul_res = evaluate_batch_items_with_scorer(
+            &noul_req,
+            &manifest,
+            &bundle,
+            "mhash",
+            &cancel,
+            |s, c| {
+                forward_calls += 1;
+                last_cand_count = c.len();
+                deterministic_score(s, c)
+            },
+            |t| Ok(t.split_whitespace().count()),
+        )
+        .unwrap();
+
+        assert_eq!(forward_calls, 1, "同锚点 10 道 Noul 必须合并为 1 次前向");
+        assert_eq!(last_cand_count, 10);
+        assert_eq!(noul_res.answers.len(), 10);
+    }
+
+    /// 回归用例 2（Rust 侧）：2 道超限异常题（15 选项 Choice + 上下文超限 Noul）+ 4 道合法题零连坐隔离
+    #[test]
+    fn t0a_case2_per_question_context_limit_isolation_zero_collateral() {
+        let manifest = sample_manifest("msha", "tsha", "csha"); // max_options=12, max_ctx_tokens=64
+        let bundle = make_test_calibration_bundle(&manifest, "mhash", 1.0);
+        let cancel = AtomicBool::new(false);
+
+        let too_many_options: Vec<DecisionOptionSpec> = (0..15)
+            .map(|i| DecisionOptionSpec {
+                key: format!("opt_{i}"),
+                description: format!("候选目录 {i}"),
+            })
+            .collect();
+
+        let q_bad_choice = DecisionQuestion {
+            id: "bad_choice_15".to_string(),
+            kind: DecisionPrimitiveType::Choice,
+            instructions: String::new(),
+            options: Some(too_many_options),
+            candidate_truncated: Some(false),
+            rubric: None,
+            target_text: None,
+            option_prior_logits: None,
+        };
+        let q_bad_noul = DecisionQuestion {
+            id: "bad_noul_ctx".to_string(),
+            kind: DecisionPrimitiveType::Noul,
+            instructions: String::new(),
+            options: None,
+            candidate_truncated: None,
+            rubric: None,
+            // 80 tokens > max_ctx_tokens (64)
+            target_text: Some(vec!["tok"; 80].join(" ")),
+            option_prior_logits: None,
+        };
+
+        let mut valid_qs = Vec::new();
+        for i in 0..4 {
+            valid_qs.push(DecisionQuestion {
+                id: format!("valid_noul_{i}"),
+                kind: DecisionPrimitiveType::Noul,
+                instructions: String::new(),
+                options: None,
+                candidate_truncated: None,
+                rubric: None,
+                target_text: Some(format!("short valid target {i}")),
+                option_prior_logits: None,
+            });
+        }
+
+        let mut all_qs = vec![q_bad_choice, q_bad_noul];
+        all_qs.extend(valid_qs);
+
+        let req = DecisionEvaluateRequest {
+            state: serde_json::Value::Null,
+            questions: vec![],
+            batch_items: vec![DecisionBatchEvalItem {
+                item_id: "item1".to_string(),
+                state_text: "valid state card".to_string(),
+                questions: all_qs,
+            }],
+            language: "zh".to_string(),
+            cancelled: false,
+        };
+
+        let res = evaluate_batch_items_with_scorer(
+            &req,
+            &manifest,
+            &bundle,
+            "mhash",
+            &cancel,
+            |_s, c| Ok((vec![[-1.0, 2.0]; c.len()], false)),
+            |t| Ok(t.split_whitespace().count()),
+        )
+        .unwrap();
+
+        assert_eq!(res.tier, DecisionRuntimeTier::Tier2CpuOnnx);
+        assert_eq!(res.answers.len(), 6);
+
+        for bad_id in ["bad_choice_15", "bad_noul_ctx"] {
+            let ans = &res.answers[bad_id];
+            assert_eq!(ans.route, DecisionRouteAction::Review);
+            assert!(ans.probabilities.is_empty());
+            assert_eq!(ans.confidence, 0.0);
+            assert_eq!(
+                ans.degraded_reason,
+                Some(DecisionDegradeReason::ContextLimitExceeded)
+            );
+        }
+
+        for i in 0..4 {
+            let ans = &res.answers[&format!("valid_noul_{i}")];
+            assert!(ans.degraded_reason.is_none());
+            assert!(ans.noul_probability.unwrap() > 0.9);
+            assert_eq!(ans.route, DecisionRouteAction::Auto);
+        }
+    }
+
+    /// 回归用例 16（跨温度 T 等价）+ 非法 prior 过滤 + 双路基准输出零额外前向
+    #[test]
+    fn t0a_case16_cross_temperature_prior_equivalence_and_dual_baseline() {
+        let keys = vec![
+            "a".to_string(),
+            "b".to_string(),
+            DECISION_ESCAPE_OPTION_KEY.to_string(),
+        ];
+        let mut priors = HashMap::new();
+        priors.insert("a".to_string(), 0.6);
+        priors.insert("b".to_string(), -0.2500000000001);
+        priors.insert(DECISION_ESCAPE_OPTION_KEY.to_string(), 0.9); // 逃生键必须被过滤
+        priors.insert("unknown_key".to_string(), 0.8); // 未知键必须被白名单过滤
+        priors.insert("nan_key".to_string(), f64::NAN);
+
+        // 定点量化等价性检查
+        assert_eq!(
+            quantize_prior_logit_units(-0.0, 1.0),
+            quantize_prior_logit_units(0.0, 1.0)
+        );
+        assert_eq!(
+            quantize_prior_logit_units(0.2500000000001, 1.0),
+            quantize_prior_logit_units(0.25, 1.0)
+        );
+
+        let expected_delta =
+            quantize_prior_logit(0.6, 1.0).unwrap() - quantize_prior_logit(-0.25, 1.0).unwrap();
+
+        for &temp in &[0.4, 1.0, 2.5] {
+            let base = calibrate_choice_with_priors(
+                &[0.5, 1.2, -0.5],
+                &keys,
+                CalibrationMode::External,
+                EscapeStrategy::ExplicitOption,
+                temp,
+                Some(-0.1),
+                0.75,
+                0.35,
+                Some(false),
+                None,
+            )
+            .unwrap();
+            let with_prior = calibrate_choice_with_priors(
+                &[0.5, 1.2, -0.5],
+                &keys,
+                CalibrationMode::External,
+                EscapeStrategy::ExplicitOption,
+                temp,
+                Some(-0.1),
+                0.75,
+                0.35,
+                Some(false),
+                Some(&priors),
+            )
+            .unwrap();
+
+            // 双路基准字段与无先验输出完全一致
+            assert_eq!(with_prior.base_selected_id, base.choice_key);
+            assert_eq!(with_prior.base_route, base.route);
+            assert!((with_prior.base_probability - base.confidence).abs() < 1e-12);
+
+            // post-temperature scaled 空间 log-odds 增量在 T ∈ {0.4, 1.0, 2.5} 下严格等价
+            let base_log_odds = (base.probabilities["a"] / base.probabilities["b"]).ln();
+            let post_log_odds =
+                (with_prior.probabilities["a"] / with_prior.probabilities["b"]).ln();
+            assert!(
+                ((post_log_odds - base_log_odds) - expected_delta).abs() < 1e-9,
+                "T={temp}: log-odds delta mismatch: {} vs {expected_delta}",
+                post_log_odds - base_log_odds
+            );
+        }
+    }
+
+    #[test]
+    fn t0a_protocol_normalization_conflict_and_empty_rejected_as_schema_invalid() {
+        let empty = DecisionEvaluateRequest {
+            state: serde_json::Value::Null,
+            questions: vec![],
+            batch_items: vec![],
+            language: "zh".to_string(),
+            cancelled: false,
+        };
+        assert_eq!(
+            empty.normalize_batch_items().unwrap_err().sub_reason(),
+            "schema_invalid"
+        );
+
+        let q = DecisionQuestion {
+            id: "q1".to_string(),
+            kind: DecisionPrimitiveType::Noul,
+            instructions: "check".to_string(),
+            options: None,
+            candidate_truncated: None,
+            rubric: None,
+            target_text: Some("target".to_string()),
+            option_prior_logits: None,
+        };
+        let legacy = DecisionEvaluateRequest {
+            state: serde_json::json!("doc summary"),
+            questions: vec![q.clone()],
+            batch_items: vec![],
+            language: "zh".to_string(),
+            cancelled: false,
+        };
+        let normalized = legacy.normalize_batch_items().unwrap();
+        assert_eq!(normalized.len(), 1);
+        assert_eq!(normalized[0].state_text, "doc summary");
+
+        let conflict = DecisionEvaluateRequest {
+            state: serde_json::json!("doc"),
+            questions: vec![q.clone()],
+            batch_items: vec![DecisionBatchEvalItem {
+                item_id: "i1".to_string(),
+                state_text: "s".to_string(),
+                questions: vec![q],
+            }],
+            language: "zh".to_string(),
+            cancelled: false,
+        };
+        assert_eq!(
+            conflict.normalize_batch_items().unwrap_err().sub_reason(),
+            "schema_invalid"
+        );
     }
 }

@@ -19,6 +19,7 @@ hex.workspace = true
 unicode-normalization.workspace = true
 ort.workspace = true
 tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"] }
+url = "2.5"
 pelite.workspace = true
 goblin.workspace = true
 # 先探后绑（工单 04）：libloading 做纯内存 DLL 符号/API 契约预探。
@@ -30,8 +31,10 @@ libloading = "0.8"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
   "Win32_Foundation",
+  "Win32_Security",
   "Win32_System_LibraryLoader",
   "Win32_Storage_FileSystem",
+  "Win32_System_IO",
   "Win32_System_ProcessStatus",
   "Win32_System_Threading",
 ] }

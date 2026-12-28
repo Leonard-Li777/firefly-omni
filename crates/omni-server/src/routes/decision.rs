@@ -155,15 +155,25 @@ pub struct DecisionUnloadRequest {
     pub drain_timeout_ms: Option<u64>,
 }
 
+/// HTTP 连接断开自动触发协作取消的 Drop 守卫
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// `POST /api/v1/decision/evaluate`
 ///
-/// 支持 `cancelled` 协作取消标记；未安装模型 / 队列背压 / 异常均平滑返回 `tier3_deterministic_fallback`。
+/// 支持 `cancelled` 协作取消标记与 HTTP 断连取消；未安装模型 / 队列背压 / 异常均平滑返回 `tier3_deterministic_fallback`。
 pub async fn decision_evaluate_handler(
     Json(req): Json<DecisionEvaluateRequest>,
 ) -> Json<DecisionBatchResult> {
     let started = std::time::Instant::now();
-    let questions = req.questions.len();
+    let questions = req.total_question_count();
     let cancel = Arc::new(AtomicBool::new(req.cancelled));
+    let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
     let result = DECISION_MANAGER.evaluate(req, cancel).await;
     let degraded = !result.degrade_chain.is_empty();
     tracing::info!(
@@ -270,7 +280,7 @@ mod tests {
             .uri("/api/v1/decision/evaluate")
             .header("content-type", "application/json")
             .body(Body::from(
-                r#"{"state":{},"questions":[],"language":"zh"}"#,
+                r#"{"state":"invoice","questions":[{"id":"q1","type":"noul","instructions":"is invoice"}],"language":"zh"}"#,
             ))
             .unwrap();
         let eval_resp = app.clone().oneshot(eval_req).await.unwrap();
@@ -280,6 +290,27 @@ mod tests {
             .unwrap();
         let eval_json: DecisionBatchResult = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(eval_json.tier, DecisionRuntimeTier::Tier2CpuOnnx);
+
+        // 1b. empty batch or conflicting legacy + batchItems returns schema_invalid
+        let conflict_req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/decision/evaluate")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"state":"a","questions":[{"id":"q1","type":"noul","instructions":"x"}],"batchItems":[{"itemId":"i1","stateText":"b","questions":[{"id":"q2","type":"noul","instructions":"y"}]}],"language":"zh"}"#,
+            ))
+            .unwrap();
+        let conflict_resp = app.clone().oneshot(conflict_req).await.unwrap();
+        assert_eq!(conflict_resp.status(), StatusCode::OK);
+        let cbytes = axum::body::to_bytes(conflict_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let cjson: DecisionBatchResult = serde_json::from_slice(&cbytes).unwrap();
+        assert_eq!(cjson.tier, DecisionRuntimeTier::Tier3DeterministicFallback);
+        assert_eq!(
+            cjson.degrade_chain[0].sub_reason.as_deref(),
+            Some("schema_invalid")
+        );
 
         // 2. dedicated unload drops session handle cleanly
         let unload_req = Request::builder()

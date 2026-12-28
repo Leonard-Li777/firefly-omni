@@ -1,5 +1,14 @@
 use serde::{Deserialize, Serialize};
 
+/// Ticket 02 (`T11`): OS Provenance 收敛、Win32 单句柄安全只读打开器与出口域名脱敏
+pub mod provenance;
+pub use provenance::{
+    detect_is_likely_screenshot, extract_pe_version_info_from_reader,
+    extract_where_froms_domain_from_bplist, parse_lnk_bytes, parse_zone_identifier_content,
+    provenance_io_timeout_count, safe_extract_pe_version_info, safe_read_file_bounded,
+    safe_read_zone_identifier, sanitize_source_url_domain, FileProvenanceMeta, SafeReadOutcome,
+};
+
 /// SQLite 数据库工具
 ///
 /// 连接级 PRAGMA 的跨 crate 唯一权威实现（工单09 · 单一收口），

@@ -4839,6 +4839,7 @@ dependencies = [
  "tokio",
  "tracing",
  "unicode-normalization",
+ "url",
  "windows-sys 0.59.0",
  "zeroize",
 ]

@@ -20,6 +20,138 @@ pub mod design_tier0;
 /// 原生事实标签抽取引擎 (Task 2)：元数据直读 + 下沉物理事实 → 受控标签链 `fact_tags`
 pub use omni_pro::fact_tags::*;
 
+/// Ticket 02 (`T11`): 统一安全提取文件来源元数据（ADS / `.lnk` / PE `.rsrc` / PDF / OOXML / EXIF）
+pub fn extract_file_provenance_meta(
+    path: &Path,
+    existing_metadata: Option<&serde_json::Value>,
+) -> omni_core::FileProvenanceMeta {
+    use omni_core::provenance::{
+        detect_is_likely_screenshot, parse_lnk_bytes, parse_zone_identifier_content,
+        safe_extract_pe_version_info, safe_read_file_bounded, safe_read_zone_identifier,
+        DEFAULT_PROVENANCE_IO_TIMEOUT_MS, PROVENANCE_BINARY_READ_LIMIT_BYTES,
+    };
+
+    let mut meta = omni_core::FileProvenanceMeta {
+        provenance_status: "ok".to_string(),
+        ..Default::default()
+    };
+
+    // 1. ADS `:Zone.Identifier` 安全读取 + 出口域名脱敏
+    match safe_read_zone_identifier(path, None, DEFAULT_PROVENANCE_IO_TIMEOUT_MS) {
+        omni_core::SafeReadOutcome::Ok(content) => {
+            let (_, domain) = parse_zone_identifier_content(&content);
+            meta.download_host = domain;
+        }
+        omni_core::SafeReadOutcome::Timeout => {
+            meta.provenance_status = "unknown".to_string();
+            return meta;
+        }
+        omni_core::SafeReadOutcome::Rejected(_) => {
+            meta.provenance_status = "skipped".to_string();
+            return meta;
+        }
+        omni_core::SafeReadOutcome::NotFound => {}
+    }
+
+    let ext_lower = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    // 2. `.lnk` (MS-SHLLINK, <= 64 KB)
+    if ext_lower == "lnk" {
+        match safe_read_file_bounded(
+            path,
+            PROVENANCE_BINARY_READ_LIMIT_BYTES,
+            None,
+            DEFAULT_PROVENANCE_IO_TIMEOUT_MS,
+        ) {
+            omni_core::SafeReadOutcome::Ok(bytes) => {
+                if let Some(sc) = parse_lnk_bytes(&bytes) {
+                    meta.target_program = sc.target_program;
+                    meta.shortcut_description = sc.shortcut_description;
+                }
+            }
+            omni_core::SafeReadOutcome::Timeout => {
+                meta.provenance_status = "unknown".to_string();
+                return meta;
+            }
+            omni_core::SafeReadOutcome::Rejected(_) => {
+                meta.provenance_status = "skipped".to_string();
+                return meta;
+            }
+            omni_core::SafeReadOutcome::NotFound => {}
+        }
+    }
+
+    // 3. PE `.rsrc` (`VS_VERSIONINFO`, 精准 seek + 64KB 累计读预算与深度熔断)
+    if matches!(ext_lower.as_str(), "exe" | "dll" | "scr" | "sys" | "ocx") {
+        match safe_extract_pe_version_info(path, None, DEFAULT_PROVENANCE_IO_TIMEOUT_MS) {
+            omni_core::SafeReadOutcome::Ok(pe) => {
+                meta.file_description = pe.file_description;
+                meta.product_name = pe.product_name;
+            }
+            omni_core::SafeReadOutcome::Timeout => {
+                meta.provenance_status = "unknown".to_string();
+                return meta;
+            }
+            omni_core::SafeReadOutcome::Rejected(_) => {
+                meta.provenance_status = "skipped".to_string();
+                return meta;
+            }
+            omni_core::SafeReadOutcome::NotFound => {}
+        }
+    }
+
+    // 4. 聚合已有文档（PDF / OOXML）与图像 EXIF 字段 + `is_likely_screenshot`
+    if let Some(m) = existing_metadata {
+        let pick_str = |keys: &[&str]| -> Option<String> {
+            for k in keys {
+                if let Some(v) = m.get(*k).and_then(|x| x.as_str()) {
+                    let t = v.trim();
+                    if !t.is_empty() {
+                        return Some(t.to_string());
+                    }
+                }
+            }
+            None
+        };
+        meta.doc_title = pick_str(&["title", "doc_title", "pdf_title"]);
+        meta.doc_subject = pick_str(&["subject", "doc_subject", "pdf_subject"]);
+        meta.doc_creator = pick_str(&["creator", "author", "doc_creator", "pdf_creator"]);
+
+        let exif_obj = m.get("exif").or_else(|| m.get("image").and_then(|i| i.get("exif")));
+        let exif_make = exif_obj
+            .and_then(|e| e.get("Make").or_else(|| e.get("make")))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let exif_model = exif_obj
+            .and_then(|e| e.get("Model").or_else(|| e.get("model")))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let exif_software = exif_obj
+            .and_then(|e| e.get("Software").or_else(|| e.get("software")))
+            .and_then(|v| v.as_str());
+
+        meta.exif_make = exif_make.clone();
+        meta.exif_model = exif_model.clone();
+        if matches!(ext_lower.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp" | "heic") {
+            let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            meta.is_likely_screenshot = Some(detect_is_likely_screenshot(
+                fname,
+                exif_make.as_deref(),
+                exif_model.as_deref(),
+                exif_software,
+            ));
+        }
+    }
+
+    meta
+}
+
 
 /// 统一构造 `metadata["magika"]` 的单一事实源（SSOT）纯函数（严格单参，严禁传入磁盘 `ext`）。
 ///

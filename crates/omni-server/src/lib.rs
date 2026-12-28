@@ -11261,8 +11261,11 @@ async fn fs_ads_handler(
         let t_start = std::time::Instant::now();
         let file_path = req.file_path;
 
-        let (file_source, file_source_code, source_url) =
+        let (file_source, file_source_code, raw_source_url) =
             omni_pro::perceive::detect_ntfs_zone_identifier(&file_path);
+        let source_url = raw_source_url
+            .as_deref()
+            .and_then(omni_core::provenance::sanitize_source_url_domain);
 
         let duration_ms = t_start.elapsed().as_millis() as u64;
         Json(FsAdsResponse {
