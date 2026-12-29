@@ -9,6 +9,8 @@ pub fn is_pro_enabled() -> bool {
 
 pub fn register_pro_decision_scorer() {}
 
+pub fn register_pro_provenance_provider() {}
+
 pub fn try_run_preflight_batch_from_env_args() -> Option<i32> {
     None
 }
