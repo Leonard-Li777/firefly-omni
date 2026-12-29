@@ -11,6 +11,8 @@ pub fn register_pro_decision_scorer() {}
 
 pub fn register_pro_provenance_provider() {}
 
+pub fn register_pro_windows_memory_probe() {}
+
 pub fn try_run_preflight_batch_from_env_args() -> Option<i32> {
     None
 }
@@ -3838,3 +3840,191 @@ pub mod binarylens {
     }
 }
 pub use binarylens::*;
+
+pub mod cluster_prewarm {
+    use serde::{Deserialize, Serialize};
+    use std::collections::HashMap;
+    use std::sync::{
+        atomic::AtomicBool,
+        Arc, Mutex, OnceLock,
+    };
+    use std::time::Instant;
+
+    use crate::search::ClusterDocument;
+
+    pub const MAX_SESSION_ITEMS: usize = 0;
+    pub const MAX_SESSION_BYTES: usize = 0;
+    pub const SESSION_IDLE_TTL_SECS: u64 = 0;
+    pub const MAX_SESSION_LIFETIME_SECS: u64 = 0;
+    pub const SESSION_JIT_CHUNK_SIZE: usize = 16;
+
+    #[inline]
+    pub fn is_supported() -> bool {
+        false
+    }
+
+    pub fn derive_jit_text(doc: &ClusterDocument) -> String {
+        if let Some(text) = doc
+            .embedding_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            text.to_string()
+        } else if !doc.keywords.is_empty() {
+            doc.keywords.join(" ")
+        } else {
+            doc.fingerprint.clone()
+        }
+    }
+
+    pub fn hash_jit_text(_profile: &str, _dim: usize, _text: &str) -> u64 {
+        0
+    }
+
+    pub fn quantize_f32_to_i8(_vec: &[f32]) -> (Box<[i8]>, f32) {
+        (Vec::new().into_boxed_slice(), 0.0)
+    }
+
+    pub fn dequantize_i8_to_f32(_quantized: &[i8], _scale: f32) -> Vec<f32> {
+        Vec::new()
+    }
+
+    pub fn estimate_entry_bytes(_doc: &ClusterDocument, _quantized_len: usize) -> usize {
+        0
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum SessionStatus {
+        Appending,
+        Running,
+        Completed,
+        Deleted,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct SessionEntry {
+        pub file_id: i64,
+        pub doc_meta: ClusterDocument,
+        pub text_hash: u64,
+        pub quantized_vec: Box<[i8]>,
+        pub scale: f32,
+        pub approx_bytes: usize,
+    }
+
+    #[derive(Debug)]
+    pub struct InFlightGuard;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum SessionError {
+        Unsupported,
+        Expired,
+        Mismatch,
+        CapacityExceeded { current_items: usize, current_bytes: usize },
+        RunInProgress,
+        RunBusy,
+        ExpectedCountMismatch { expected: usize, actual: usize },
+        Cancelled,
+    }
+
+    pub struct ClusterPrewarmSessionManager {
+        run_lock: Arc<Mutex<()>>,
+    }
+
+    impl Default for ClusterPrewarmSessionManager {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl ClusterPrewarmSessionManager {
+        pub fn new() -> Self {
+            Self {
+                run_lock: Arc::new(Mutex::new(())),
+            }
+        }
+
+        pub fn run_lock(&self) -> Arc<Mutex<()>> {
+            self.run_lock.clone()
+        }
+
+        pub fn sweep_expired_at(&self, _now: Instant) -> usize {
+            0
+        }
+
+        pub fn create_session(&self, _profile: String, _target_dim: usize) -> (String, u64) {
+            (String::new(), 0)
+        }
+
+        pub fn begin_append(
+            &self,
+            _session_id: &str,
+            _expected_epoch: Option<u64>,
+        ) -> Result<
+            (
+                String,
+                usize,
+                u64,
+                InFlightGuard,
+                Arc<AtomicBool>,
+                HashMap<i64, u64>,
+            ),
+            SessionError,
+        > {
+            Err(SessionError::Unsupported)
+        }
+
+        pub fn commit_append_entries(
+            &self,
+            _session_id: &str,
+            _expected_epoch: u64,
+            _entries: Vec<SessionEntry>,
+        ) -> Result<(usize, usize, usize), SessionError> {
+            Err(SessionError::Unsupported)
+        }
+
+        pub fn get_completed_result(&self, _session_id: &str) -> Option<serde_json::Value> {
+            None
+        }
+
+        pub fn begin_run(
+            &self,
+            _session_id: &str,
+            _expected_epoch: Option<u64>,
+            _expected_count: Option<usize>,
+        ) -> Result<
+            (
+                u64,
+                String,
+                usize,
+                Vec<SessionEntry>,
+                InFlightGuard,
+                Arc<AtomicBool>,
+            ),
+            SessionError,
+        > {
+            Err(SessionError::Unsupported)
+        }
+
+        pub fn finish_run_completed(
+            &self,
+            _session_id: &str,
+            _expected_epoch: u64,
+            _response: serde_json::Value,
+        ) {
+        }
+
+        pub fn finish_run_failed(&self, _session_id: &str, _expected_epoch: u64, _cancelled: bool) {}
+
+        pub fn delete_session(&self, _session_id: &str) -> bool {
+            false
+        }
+    }
+
+    static GLOBAL_SESSION_MANAGER: OnceLock<ClusterPrewarmSessionManager> = OnceLock::new();
+
+    pub fn global_session_manager() -> &'static ClusterPrewarmSessionManager {
+        GLOBAL_SESSION_MANAGER.get_or_init(ClusterPrewarmSessionManager::new)
+    }
+}
