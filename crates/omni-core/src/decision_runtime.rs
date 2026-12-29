@@ -12,7 +12,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Component, Path};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -275,6 +275,9 @@ pub struct DecisionAnswer {
     pub base_route: Option<DecisionRouteAction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_probability: Option<f64>,
+    /// T14b：叠加 `optionPriorLogits` 前的完整基础概率分布（供 Group-CRC 离线分位门控）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_probabilities: Option<HashMap<String, f64>>,
 }
 
 /// 降级链步骤
@@ -528,7 +531,11 @@ pub struct DecisionManifest {
     pub calibration_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calibrations_sha256: Option<String>,
+    /// 单 item 编码上下文上限（与 `max_seq_len` 独立配置，严禁隐式自动联动）
     pub max_ctx_tokens: usize,
+    /// S1+ 模型序列长度预算（v1.0 默认 96，v1.5/v2.0 为 256；与 `max_ctx_tokens` 独立解耦）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_seq_len: Option<usize>,
     pub max_options_per_choice: usize,
     pub calibration_mode: CalibrationMode,
     pub noul_logit_margin_available: bool,
@@ -542,6 +549,28 @@ pub struct DecisionManifest {
     /// S1+ v1.5 `[N+U]` 共享句向量快分支开关（缺省 `false` 走 v1.0 单 `"logits"` 兼容分支）
     #[serde(default)]
     pub supports_shared_option_embs: bool,
+}
+
+/// S1+ / S3+ 决策模型评分器架构（T15：`siamese` | `cross_encoder` | `listwise_schema`）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScorerArchitecture {
+    Siamese,
+    CrossEncoder,
+    ListwiseSchema,
+}
+
+impl ScorerArchitecture {
+    pub fn parse_manifest_value(raw: Option<&str>) -> Result<Self, DecisionError> {
+        match raw.map(str::trim) {
+            None | Some("") | Some("siamese") => Ok(Self::Siamese),
+            Some("cross_encoder") => Ok(Self::CrossEncoder),
+            Some("listwise_schema") => Ok(Self::ListwiseSchema),
+            Some(other) => Err(DecisionError::SchemaInvalid(format!(
+                "不支持的 scorer_architecture: `{other}`"
+            ))),
+        }
+    }
 }
 
 impl DecisionManifest {
@@ -558,6 +587,21 @@ impl DecisionManifest {
 
     pub fn model_filename(&self) -> &str {
         self.model_file.as_deref().unwrap_or("model.onnx")
+    }
+
+    /// 获取独立配置的 `max_seq_len`（缺省 96，严禁与 `max_ctx_tokens` 自动联动）
+    pub fn effective_max_seq_len(&self) -> usize {
+        self.max_seq_len.unwrap_or(96).max(8)
+    }
+
+    /// 获取独立配置的 `max_ctx_tokens`（单 item 编码上下文上限，严禁与 `max_seq_len` 自动联动）
+    pub fn effective_max_ctx_tokens(&self) -> usize {
+        self.max_ctx_tokens.max(8)
+    }
+
+    /// T15：解析 `scorer_architecture`（缺省为 `Siamese`，非法值 fail-closed 报错）
+    pub fn effective_scorer_architecture(&self) -> Result<ScorerArchitecture, DecisionError> {
+        ScorerArchitecture::parse_manifest_value(self.scorer_architecture.as_deref())
     }
 }
 
@@ -1358,6 +1402,8 @@ pub struct CalibratedChoice {
     pub base_route: DecisionRouteAction,
     /// 叠加 `optionPriorLogits` 前的基准最高概率
     pub base_probability: f64,
+    /// 叠加 `optionPriorLogits` 前的完整基础概率分布（T14b Group-CRC 消费）
+    pub base_probabilities: HashMap<String, f64>,
 }
 
 fn route_from_scaled_choice(
@@ -1546,12 +1592,13 @@ pub fn calibrate_choice_with_priors(
     if !applied_any_prior {
         return Ok(CalibratedChoice {
             choice_key: base_selected_id.clone(),
-            probabilities: base_probs,
+            probabilities: base_probs.clone(),
             confidence: base_probability,
             route: base_route,
             base_selected_id,
             base_route,
             base_probability,
+            base_probabilities: base_probs,
         });
     }
 
@@ -1573,6 +1620,7 @@ pub fn calibrate_choice_with_priors(
         base_selected_id,
         base_route,
         base_probability,
+        base_probabilities: base_probs,
     })
 }
 
@@ -1683,6 +1731,14 @@ impl HfDecisionTokenizer {
             eos_id,
             pad_id,
         })
+    }
+
+    pub const fn bos_id(&self) -> i64 {
+        self.bos_id
+    }
+
+    pub const fn eos_id(&self) -> i64 {
+        self.eos_id
     }
 
     pub const fn pad_id(&self) -> i64 {
@@ -1811,6 +1867,14 @@ impl OrtDecisionBackend {
 
     pub fn calibration_bundle(&self) -> &DecisionCalibrationBundle {
         &self.calibrations
+    }
+
+    pub fn session(&self) -> &Mutex<ort::session::Session> {
+        &self.session
+    }
+
+    pub fn tokenizer(&self) -> &HfDecisionTokenizer {
+        &self.tokenizer
     }
 
     /// 执行一次 Siamese ONNX 前向推理：
@@ -1958,6 +2022,20 @@ impl OrtDecisionBackend {
     }
 }
 
+/// `[N + U]` 共享句向量批量编码输出（供 `OrtDecisionBackend` 与无模型单测共用）
+#[derive(Debug, Clone)]
+pub struct SharedEmbsBatchOutput {
+    /// 归一化句向量矩阵 `[N + U, D]`
+    pub embeddings: Vec<Vec<f32>>,
+    /// 逐行截断标记（长度 `N + U`）
+    pub truncated_flags: Vec<bool>,
+    /// 展平线性头权重 `[2 * (1 + 3*D)]`（前 `1+3*D` 为 false_logit 权重，后 `1+3*D` 为 true_logit 权重）
+    pub head_weight: Vec<f32>,
+    /// 线性头偏置 `[false_bias, true_bias]`
+    pub head_bias: [f32; 2],
+}
+
+
 fn serialize_state_for_siamese(state: &serde_json::Value) -> String {
     match state {
         serde_json::Value::String(s) => s.clone(),
@@ -2015,6 +2093,7 @@ pub fn make_context_limit_placeholder(q: &DecisionQuestion) -> DecisionAnswer {
         base_selected_id: None,
         base_route: None,
         base_probability: None,
+        base_probabilities: None,
     }
 }
 
@@ -2121,6 +2200,7 @@ where
                             base_selected_id: Some(calibrated.base_selected_id),
                             base_route: Some(calibrated.base_route),
                             base_probability: Some(calibrated.base_probability),
+                            base_probabilities: Some(calibrated.base_probabilities),
                         },
                     );
                 }
@@ -2201,6 +2281,7 @@ where
                         base_selected_id: None,
                         base_route: None,
                         base_probability: None,
+                        base_probabilities: None,
                     },
                 );
             }
@@ -2214,12 +2295,281 @@ where
     })
 }
 
+
+/// T15：v2.0 `listwise_schema` 评分器批处理管线（Choice 走单序列 `[CLS] FileCard [OPT] Opt_1 ... [OPT] Escape`，
+/// Noul 走配对交叉编码，保留 `CONTEXT_LIMIT_EXCEEDED` 单题零连坐隔离与 `base_probabilities` 输出）。
+pub fn evaluate_batch_items_with_listwise_schema<FListwise, FNoul, FTargetLen>(
+    req: &DecisionEvaluateRequest,
+    manifest: &DecisionManifest,
+    calibrations: &DecisionCalibrationBundle,
+    model_asset_hash: &str,
+    cancel: &AtomicBool,
+    mut score_listwise: FListwise,
+    mut score_noul_pairs: FNoul,
+    mut measure_noul_target_tokens: FTargetLen,
+) -> Result<DecisionBatchResult, DecisionError>
+where
+    FListwise: FnMut(&str, &[DecisionOptionSpec]) -> Result<(Vec<String>, Vec<f64>, bool), DecisionError>,
+    FNoul: FnMut(&str, &[String]) -> Result<(Vec<[f32; 2]>, bool), DecisionError>,
+    FTargetLen: FnMut(&str) -> Result<usize, DecisionError>,
+{
+    let items = req.normalize_batch_items()?;
+    let total_questions: usize = items.iter().map(|i| i.questions.len()).sum();
+    let mut answers = HashMap::with_capacity(total_questions);
+    let max_ctx_tokens = manifest.effective_max_ctx_tokens();
+
+    for item in &items {
+        if req.cancelled || cancel.load(Ordering::Acquire) {
+            return Err(DecisionError::Cancelled);
+        }
+
+        let mut pending_nouls: Vec<(&DecisionQuestion, String)> = Vec::new();
+
+        for q in &item.questions {
+            if req.cancelled || cancel.load(Ordering::Acquire) {
+                return Err(DecisionError::Cancelled);
+            }
+            match q.kind {
+                DecisionPrimitiveType::Choice => {
+                    let options = q.options.as_deref().unwrap_or(&[]);
+                    if options.is_empty() {
+                        return Err(DecisionError::SchemaInvalid(format!(
+                            "Choice 问题 `{}` 缺少 options",
+                            q.id
+                        )));
+                    }
+                    if options.len() > manifest.max_options_per_choice {
+                        answers.insert(q.id.clone(), make_context_limit_placeholder(q));
+                        continue;
+                    }
+                    let cal = calibrations.select_bucket(
+                        &req.language,
+                        DecisionPrimitiveType::Choice,
+                        manifest,
+                        model_asset_hash,
+                    )?;
+                    let (ordered_keys, raw_scores, state_truncated) =
+                        score_listwise(&item.state_text, options)?;
+                    let calibrated = calibrate_choice_with_priors(
+                        &raw_scores,
+                        &ordered_keys,
+                        manifest.calibration_mode,
+                        manifest.escape_strategy,
+                        cal.temperature,
+                        cal.bias_oos,
+                        cal.accept_threshold,
+                        cal.reject_threshold,
+                        q.candidate_truncated,
+                        q.option_prior_logits.as_ref(),
+                    )?;
+                    answers.insert(
+                        q.id.clone(),
+                        DecisionAnswer {
+                            question_id: q.id.clone(),
+                            kind: DecisionPrimitiveType::Choice,
+                            choice_key: Some(calibrated.choice_key),
+                            noul_probability: None,
+                            noul_logit_margin: None,
+                            expected_score: None,
+                            probabilities: calibrated.probabilities,
+                            confidence: calibrated.confidence,
+                            route: calibrated.route,
+                            candidate_truncated: q.candidate_truncated,
+                            state_truncated: Some(state_truncated),
+                            degraded_reason: None,
+                            base_selected_id: Some(calibrated.base_selected_id),
+                            base_route: Some(calibrated.base_route),
+                            base_probability: Some(calibrated.base_probability),
+                            base_probabilities: Some(calibrated.base_probabilities),
+                        },
+                    );
+                }
+                DecisionPrimitiveType::Noul => {
+                    let target_text = resolve_siamese_noul_target_text(q);
+                    let target_tokens = measure_noul_target_tokens(&target_text)?;
+                    if target_tokens > max_ctx_tokens {
+                        answers.insert(q.id.clone(), make_context_limit_placeholder(q));
+                        continue;
+                    }
+                    pending_nouls.push((q, target_text));
+                }
+                DecisionPrimitiveType::Score => {
+                    return Err(DecisionError::RuntimeError(format!(
+                        "Phase 1 暂未启用 Score 原语 (`{}`)",
+                        q.id
+                    )));
+                }
+            }
+        }
+
+        if !pending_nouls.is_empty() {
+            let cal = calibrations.select_bucket(
+                &req.language,
+                DecisionPrimitiveType::Noul,
+                manifest,
+                model_asset_hash,
+            )?;
+            let target_texts: Vec<String> = pending_nouls.iter().map(|(_, t)| t.clone()).collect();
+            let (logit_pairs, state_truncated) = score_noul_pairs(&item.state_text, &target_texts)?;
+            if logit_pairs.len() != pending_nouls.len() {
+                return Err(DecisionError::RuntimeError(format!(
+                    "Noul 批量交叉编码返回数量 {} 与请求 {} 不符",
+                    logit_pairs.len(),
+                    pending_nouls.len()
+                )));
+            }
+            for ((q, _), pair) in pending_nouls.into_iter().zip(logit_pairs.into_iter()) {
+                let calibrated = calibrate_noul(
+                    f64::from(pair[1]),
+                    f64::from(pair[0]),
+                    manifest.calibration_mode,
+                    cal.temperature,
+                    cal.accept_threshold,
+                    cal.reject_threshold,
+                    manifest.noul_logit_margin_available,
+                )?;
+                answers.insert(
+                    q.id.clone(),
+                    DecisionAnswer {
+                        question_id: q.id.clone(),
+                        kind: DecisionPrimitiveType::Noul,
+                        choice_key: None,
+                        noul_probability: Some(calibrated.probability_true),
+                        noul_logit_margin: calibrated.noul_logit_margin,
+                        expected_score: None,
+                        probabilities: calibrated.probabilities,
+                        confidence: calibrated.confidence,
+                        route: calibrated.route,
+                        candidate_truncated: None,
+                        state_truncated: Some(state_truncated),
+                        degraded_reason: None,
+                        base_selected_id: None,
+                        base_route: None,
+                        base_probability: None,
+                        base_probabilities: None,
+                    },
+                );
+            }
+        }
+    }
+
+    Ok(DecisionBatchResult {
+        tier: DecisionRuntimeTier::Tier2CpuOnnx,
+        degrade_chain: vec![],
+        answers,
+    })
+}
+
+
+/// 专有 Stage 5 决策推理扩展钩子（由私有 `omni-pro` 实现并注册；CE/Lite 构建为 `None`）
+pub trait ProDecisionScorer: Send + Sync {
+    fn evaluate_shared_option_embs(
+        &self,
+        backend: &OrtDecisionBackend,
+        req: &DecisionEvaluateRequest,
+        cancel: &AtomicBool,
+    ) -> Result<DecisionBatchResult, DecisionError>;
+
+    fn run_cross_encoder_logits(
+        &self,
+        backend: &OrtDecisionBackend,
+        state_text: &str,
+        candidates: &[String],
+        cancel: &AtomicBool,
+    ) -> Result<(Vec<[f32; 2]>, bool), DecisionError>;
+
+    fn run_listwise_schema_logits(
+        &self,
+        backend: &OrtDecisionBackend,
+        state_text: &str,
+        options: &[DecisionOptionSpec],
+        cancel: &AtomicBool,
+    ) -> Result<(Vec<String>, Vec<f64>, bool), DecisionError>;
+}
+
+static PRO_DECISION_SCORER: OnceLock<Arc<dyn ProDecisionScorer>> = OnceLock::new();
+
+pub fn register_pro_decision_scorer(scorer: Arc<dyn ProDecisionScorer>) {
+    let _ = PRO_DECISION_SCORER.set(scorer);
+}
+
+pub fn pro_decision_scorer() -> Option<&'static Arc<dyn ProDecisionScorer>> {
+    PRO_DECISION_SCORER.get()
+}
+
+pub const PRO_V2_REQUIRED_ERROR: &str = "v2.0 CrossEncoder/ListwiseSchema requires omni-pro";
+
 impl DecisionBackend for OrtDecisionBackend {
+    fn supports_shared_option_embs(&self) -> bool {
+        pro_decision_scorer().is_some()
+            && matches!(
+                self.manifest.effective_scorer_architecture(),
+                Ok(ScorerArchitecture::Siamese)
+            )
+            && self.manifest.supports_shared_option_embs
+    }
+
     fn evaluate(
         &self,
         req: &DecisionEvaluateRequest,
         cancel: &AtomicBool,
     ) -> Result<DecisionBatchResult, DecisionError> {
+        let arch = self.manifest.effective_scorer_architecture()?;
+        match arch {
+            ScorerArchitecture::ListwiseSchema => {
+                let scorer = pro_decision_scorer().ok_or_else(|| {
+                    DecisionError::RuntimeError(PRO_V2_REQUIRED_ERROR.to_string())
+                })?;
+                return evaluate_batch_items_with_listwise_schema(
+                    req,
+                    &self.manifest,
+                    &self.calibrations,
+                    &self.model_asset_hash,
+                    cancel,
+                    |state_text, options| {
+                        scorer.run_listwise_schema_logits(self, state_text, options, cancel)
+                    },
+                    |state_text, cands| {
+                        scorer.run_cross_encoder_logits(self, state_text, cands, cancel)
+                    },
+                    |target_text| {
+                        let clean =
+                            sanitize_untrusted_text(target_text, &self.manifest.reserved_tokens);
+                        let ids = self.tokenizer.encode_text_plain(&clean)?;
+                        Ok(ids.len())
+                    },
+                );
+            }
+            ScorerArchitecture::CrossEncoder => {
+                let scorer = pro_decision_scorer().ok_or_else(|| {
+                    DecisionError::RuntimeError(PRO_V2_REQUIRED_ERROR.to_string())
+                })?;
+                return evaluate_batch_items_with_scorer(
+                    req,
+                    &self.manifest,
+                    &self.calibrations,
+                    &self.model_asset_hash,
+                    cancel,
+                    |state_text, candidate_texts| {
+                        scorer.run_cross_encoder_logits(self, state_text, candidate_texts, cancel)
+                    },
+                    |target_text| {
+                        let clean =
+                            sanitize_untrusted_text(target_text, &self.manifest.reserved_tokens);
+                        let ids = self.tokenizer.encode_text_plain(&clean)?;
+                        Ok(ids.len())
+                    },
+                );
+            }
+            ScorerArchitecture::Siamese => {}
+        }
+
+        if self.manifest.supports_shared_option_embs {
+            if let Some(scorer) = pro_decision_scorer() {
+                return scorer.evaluate_shared_option_embs(self, req, cancel);
+            }
+        }
+
         let mut cand_tok_cache: HashMap<String, Vec<i64>> = HashMap::new();
         evaluate_batch_items_with_scorer(
             req,
@@ -2251,6 +2601,11 @@ impl DecisionBackend for OrtDecisionBackend {
 
 /// 推理后端抽象（便于 `omni-core` 单测验证 `unload` 释放句柄而不依赖真实 ONNX 文件）
 pub trait DecisionBackend: Send + Sync {
+    /// 是否支持 S1+ `[N + U]` 共享句向量单次前向（缺省 false）
+    fn supports_shared_option_embs(&self) -> bool {
+        false
+    }
+
     fn evaluate(
         &self,
         req: &DecisionEvaluateRequest,
@@ -2335,6 +2690,23 @@ impl DecisionRuntimeManager {
         self.in_flight.load(Ordering::Acquire)
     }
 
+    /// 将当前决策学生模型槽位注册到全局 `OmniSessionVault`：
+    /// `tier1` / `cpu` / `is_evictable()=false` / `protected_by=Some("decision_phase1")`，
+    /// 严禁触碰 Phase 1 `Score` 围栏或被 LRU/拓扑特权驱逐。
+    pub fn register_vault_slot(self: &Arc<Self>) {
+        let inspect_mgr = Arc::clone(self);
+        crate::session_vault::ClosureVaultSlot::register_with_policy(
+            "decision_student_cpu",
+            "tier1",
+            "cpu",
+            96,
+            false,
+            Some("decision_phase1"),
+            move || (inspect_mgr.is_loaded(), inspect_mgr.in_flight_count()),
+            || Ok(false),
+        );
+    }
+
     /// 构造 Tier 3 降级空响应
     pub fn tier3_fallback(
         reason: DecisionDegradeReason,
@@ -2385,8 +2757,19 @@ impl DecisionRuntimeManager {
             Err(err) => return Self::tier3_fallback(err.degrade_reason(), err.sub_reason()),
         };
 
-        // 后台多 item 微批逐 item 获取/释放信号量并主动 yield，防止整批占槽饿死交互快车道
-        if req.priority == DecisionPriority::Background && normalized_items.len() > 1 {
+        let backend_supports_shared_embs = self
+            .session
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .is_some_and(|b| b.supports_shared_option_embs());
+
+        // 后台多 item 微批逐 item 获取/释放信号量并主动 yield，防止整批占槽饿死交互快车道；
+        // 当后端启用 `[N + U]` 共享句向量快路径时，整批仅需单次 ORT Run，保留整批执行以兑现 >=60% 降耗。
+        if req.priority == DecisionPriority::Background
+            && normalized_items.len() > 1
+            && !backend_supports_shared_embs
+        {
             let mut merged_answers = HashMap::new();
             let mut merged_degrade = Vec::new();
             for item in normalized_items {
@@ -2605,6 +2988,7 @@ mod tests {
             calibration_sha256: cal_sha.to_string(),
             calibrations_sha256: None,
             max_ctx_tokens: 64,
+            max_seq_len: None,
             max_options_per_choice: 12,
             calibration_mode: CalibrationMode::External,
             noul_logit_margin_available: true,
@@ -3894,6 +4278,7 @@ mod tests {
                                 base_selected_id: None,
                                 base_route: None,
                                 base_probability: None,
+                                base_probabilities: None,
                             },
                         );
                     }
@@ -3955,5 +4340,27 @@ mod tests {
         assert_eq!(bg_res.tier, DecisionRuntimeTier::Tier2CpuOnnx);
         assert_eq!(bg_res.answers.len(), 4);
         assert_eq!(log.lock().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn ce_fallback_without_pro_scorer_is_none_and_reports_requires_omni_pro() {
+        assert!(pro_decision_scorer().is_none());
+        assert_eq!(
+            PRO_V2_REQUIRED_ERROR,
+            "v2.0 CrossEncoder/ListwiseSchema requires omni-pro"
+        );
+        assert_eq!(
+            ScorerArchitecture::parse_manifest_value(None).unwrap(),
+            ScorerArchitecture::Siamese
+        );
+        assert_eq!(
+            ScorerArchitecture::parse_manifest_value(Some("cross_encoder")).unwrap(),
+            ScorerArchitecture::CrossEncoder
+        );
+        assert_eq!(
+            ScorerArchitecture::parse_manifest_value(Some("listwise_schema")).unwrap(),
+            ScorerArchitecture::ListwiseSchema
+        );
+        assert!(ScorerArchitecture::parse_manifest_value(Some("unknown_arch")).is_err());
     }
 }

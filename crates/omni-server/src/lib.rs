@@ -8406,6 +8406,12 @@ pub struct SearchClusterRequest {
     /// Phase 2：命名策略（"keyword_consensus" | "ontology_medoid"）
     #[serde(default)]
     pub naming_strategy: Option<String>,
+    /// T6：嵌入模型世代标识（纳入会话级 DendrogramSnapshot LRU 缓存键）
+    #[serde(default)]
+    pub embedding_epoch: Option<String>,
+    /// T6：语义词典包版本号（纳入会话级 DendrogramSnapshot LRU 缓存键）
+    #[serde(default)]
+    pub semantic_pack_version: Option<String>,
     /// V3 §5.2：半监督 Must-Link / Cannot-Link 约束对
     #[serde(default)]
     pub constraints: Option<omni_pro::search::ClusterConstraints>,
@@ -8890,12 +8896,17 @@ pub struct SearchClusterResponse {
     pub error: Option<String>,
 }
 
-/// 生成会话级 Dendrogram 缓存键（V3 §3.1：SHA-256 + 显式 `\0` 字段分隔符）
+/// 生成会话级 Dendrogram 缓存键（V3 §3.1 + T6 6 元必含维度：SHA-256 + 显式 `\0` 字段分隔符）
+/// 必含：enableMeanCentering / namingStrategy / includeAttributeKeywords / embeddingEpoch / activeDim / semanticPackVersion
 fn compute_cluster_cache_key(
     profile: &str,
     target_dim: usize,
     include_attr: bool,
     disable_keyword_jaccard: bool,
+    enable_mean_centering: bool,
+    naming_strategy: Option<&str>,
+    embedding_epoch: Option<&str>,
+    semantic_pack_version: Option<&str>,
     prompt: Option<&str>,
     docs: &[omni_pro::search::ClusterDocument],
 ) -> String {
@@ -8905,7 +8916,23 @@ fn compute_cluster_cache_key(
     hasher.update(b"\0");
     hasher.update(target_dim.to_le_bytes());
     hasher.update(b"\0");
-    hasher.update([u8::from(include_attr), u8::from(disable_keyword_jaccard)]);
+    hasher.update([
+        u8::from(include_attr),
+        u8::from(disable_keyword_jaccard),
+        u8::from(enable_mean_centering),
+    ]);
+    hasher.update(b"\0");
+    if let Some(ns) = naming_strategy {
+        hasher.update(ns.trim().as_bytes());
+    }
+    hasher.update(b"\0");
+    if let Some(ep) = embedding_epoch {
+        hasher.update(ep.trim().as_bytes());
+    }
+    hasher.update(b"\0");
+    if let Some(spv) = semantic_pack_version {
+        hasher.update(spv.trim().as_bytes());
+    }
     hasher.update(b"\0");
     if let Some(p) = prompt {
         hasher.update(p.trim().as_bytes());
@@ -9807,6 +9834,10 @@ async fn search_cluster_handler(
                 target_dim,
                 req.include_attribute_keywords,
                 req.disable_keyword_jaccard,
+                req.enable_mean_centering,
+                req.naming_strategy.as_deref(),
+                req.embedding_epoch.as_deref(),
+                req.semantic_pack_version.as_deref(),
                 req.prompt.as_deref(),
                 &docs,
             );
@@ -13745,5 +13776,112 @@ mod jit_cache_and_partial_timeout_tests {
             ok_res.metadata["magika"]["extensions"],
             serde_json::json!(["mp4"])
         );
+    }
+
+    #[test]
+    fn t6_compute_cluster_cache_key_changes_when_any_six_critical_fields_flip() {
+        let docs = vec![
+            omni_pro::search::ClusterDocument {
+                fingerprint: "fp_a".to_string(),
+                ..Default::default()
+            },
+            omni_pro::search::ClusterDocument {
+                fingerprint: "fp_b".to_string(),
+                ..Default::default()
+            },
+        ];
+
+        let base = compute_cluster_cache_key(
+            "gemma_unified",
+            512,
+            false,
+            false,
+            true,
+            Some("ontology_medoid"),
+            Some("epoch_v1"),
+            Some("pack_v1"),
+            Some("work"),
+            &docs,
+        );
+
+        let diff_mean_centering = compute_cluster_cache_key(
+            "gemma_unified",
+            512,
+            false,
+            false,
+            false,
+            Some("ontology_medoid"),
+            Some("epoch_v1"),
+            Some("pack_v1"),
+            Some("work"),
+            &docs,
+        );
+        let diff_naming_strategy = compute_cluster_cache_key(
+            "gemma_unified",
+            512,
+            false,
+            false,
+            true,
+            Some("keyword_consensus"),
+            Some("epoch_v1"),
+            Some("pack_v1"),
+            Some("work"),
+            &docs,
+        );
+        let diff_include_attr = compute_cluster_cache_key(
+            "gemma_unified",
+            512,
+            true,
+            false,
+            true,
+            Some("ontology_medoid"),
+            Some("epoch_v1"),
+            Some("pack_v1"),
+            Some("work"),
+            &docs,
+        );
+        let diff_embedding_epoch = compute_cluster_cache_key(
+            "gemma_unified",
+            512,
+            false,
+            false,
+            true,
+            Some("ontology_medoid"),
+            Some("epoch_v2"),
+            Some("pack_v1"),
+            Some("work"),
+            &docs,
+        );
+        let diff_target_dim = compute_cluster_cache_key(
+            "gemma_unified",
+            256,
+            false,
+            false,
+            true,
+            Some("ontology_medoid"),
+            Some("epoch_v1"),
+            Some("pack_v1"),
+            Some("work"),
+            &docs,
+        );
+        let diff_semantic_pack = compute_cluster_cache_key(
+            "gemma_unified",
+            512,
+            false,
+            false,
+            true,
+            Some("ontology_medoid"),
+            Some("epoch_v1"),
+            Some("pack_v2"),
+            Some("work"),
+            &docs,
+        );
+
+        assert_ne!(base, diff_mean_centering, "enable_mean_centering 变更必须失效缓存键");
+        assert_ne!(base, diff_naming_strategy, "naming_strategy 变更必须失效缓存键");
+        assert_ne!(base, diff_include_attr, "include_attribute_keywords 变更必须失效缓存键");
+        assert_ne!(base, diff_embedding_epoch, "embedding_epoch 变更必须失效缓存键");
+        assert_ne!(base, diff_target_dim, "target_dim 变更必须失效缓存键");
+        assert_ne!(base, diff_semantic_pack, "semantic_pack_version 变更必须失效缓存键");
     }
 }
