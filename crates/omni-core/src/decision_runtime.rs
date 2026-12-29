@@ -307,6 +307,18 @@ pub struct DecisionBatchEvalItem {
     pub questions: Vec<DecisionQuestion>,
 }
 
+/// T0b 快车道槽位繁忙瞬退原因码（严禁污染 `decision_tier3_ratio_1h` 故障率，单列 `fast_lane_busy_skip`）
+pub const ENGINE_SLOT_BUSY_OR_TIMEOUT: &str = "ENGINE_SLOT_BUSY_OR_TIMEOUT";
+
+/// T0b 决策调度优先级：`interactive` 走 `try_acquire` 零阻塞快车道，`background` 走慢车道并礼让交互请求
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionPriority {
+    Interactive,
+    #[default]
+    Background,
+}
+
 /// `POST /api/v1/decision/evaluate` 请求体
 ///
 /// 支持新版 `batchItems`（`alias = "batch_items"`）与旧版顶层 `state` + `questions` 向后兼容归一化；
@@ -324,6 +336,8 @@ pub struct DecisionEvaluateRequest {
     pub language: String,
     #[serde(default)]
     pub cancelled: bool,
+    #[serde(default)]
+    pub priority: DecisionPriority,
 }
 
 impl DecisionEvaluateRequest {
@@ -2356,21 +2370,96 @@ impl DecisionRuntimeManager {
                 "unloading",
             );
         }
+        if !self.is_loaded() {
+            return Self::tier3_fallback(
+                DecisionDegradeReason::ModelNotInstalled,
+                "model_not_installed",
+            );
+        }
 
-        // 并发信号量 + 队列背压（禁用 spin-wait）
-        let permit = match tokio::time::timeout(
-            Duration::from_millis(self.config.queue_wait_timeout_ms),
-            self.semaphore.clone().acquire_owned(),
-        )
-        .await
-        {
-            Ok(Ok(p)) => p,
-            _ => {
-                return Self::tier3_fallback(
-                    DecisionDegradeReason::RuntimeInferenceError,
-                    "queue_backpressure_timeout",
-                );
+        // T0b 快/慢车道并发调度：
+        // - Interactive：强制 try_acquire 瞬退，若后台单次 ORT Run 正占用槽位则立即返回 ENGINE_SLOT_BUSY_OR_TIMEOUT（零 500ms 等待）；
+        // - Background：带队列背压超时的异步获取，多 item 批次按单 item/Run 释放槽位主动礼让 Interactive。
+        let normalized_items = match req.normalize_batch_items() {
+            Ok(items) => items,
+            Err(err) => return Self::tier3_fallback(err.degrade_reason(), err.sub_reason()),
+        };
+
+        // 后台多 item 微批逐 item 获取/释放信号量并主动 yield，防止整批占槽饿死交互快车道
+        if req.priority == DecisionPriority::Background && normalized_items.len() > 1 {
+            let mut merged_answers = HashMap::new();
+            let mut merged_degrade = Vec::new();
+            for item in normalized_items {
+                if req.cancelled || cancel.load(Ordering::Acquire) {
+                    return Self::tier3_fallback(
+                        DecisionDegradeReason::RuntimeInferenceError,
+                        "aborted",
+                    );
+                }
+                if self.unloading.load(Ordering::Acquire) {
+                    return Self::tier3_fallback(
+                        DecisionDegradeReason::RuntimeInferenceError,
+                        "unloading",
+                    );
+                }
+                let single_req = DecisionEvaluateRequest {
+                    state: serde_json::Value::Null,
+                    questions: Vec::new(),
+                    batch_items: vec![item],
+                    language: req.language.clone(),
+                    cancelled: req.cancelled,
+                    priority: DecisionPriority::Background,
+                };
+                let single_res = self
+                    .evaluate_single_unit(single_req, Arc::clone(&cancel))
+                    .await;
+                if single_res.tier == DecisionRuntimeTier::Tier3DeterministicFallback {
+                    return single_res;
+                }
+                merged_answers.extend(single_res.answers);
+                merged_degrade.extend(single_res.degrade_chain);
+                // 单次 Run 释放信号量后主动礼让调度器，给待执行的 interactive 请求让路
+                tokio::task::yield_now().await;
             }
+            return DecisionBatchResult {
+                tier: DecisionRuntimeTier::Tier2CpuOnnx,
+                degrade_chain: merged_degrade,
+                answers: merged_answers,
+            };
+        }
+
+        self.evaluate_single_unit(req, cancel).await
+    }
+
+    async fn evaluate_single_unit(
+        &self,
+        req: DecisionEvaluateRequest,
+        cancel: Arc<AtomicBool>,
+    ) -> DecisionBatchResult {
+        let permit = match req.priority {
+            DecisionPriority::Interactive => match self.semaphore.clone().try_acquire_owned() {
+                Ok(p) => p,
+                Err(_) => {
+                    return Self::tier3_fallback(
+                        DecisionDegradeReason::EngineSlotBusyOrTimeout,
+                        ENGINE_SLOT_BUSY_OR_TIMEOUT,
+                    );
+                }
+            },
+            DecisionPriority::Background => match tokio::time::timeout(
+                Duration::from_millis(self.config.queue_wait_timeout_ms),
+                self.semaphore.clone().acquire_owned(),
+            )
+            .await
+            {
+                Ok(Ok(p)) => p,
+                _ => {
+                    return Self::tier3_fallback(
+                        DecisionDegradeReason::RuntimeInferenceError,
+                        "queue_backpressure_timeout",
+                    );
+                }
+            },
         };
 
         if self.unloading.load(Ordering::Acquire) || cancel.load(Ordering::Acquire) {
@@ -3022,6 +3111,7 @@ mod tests {
                     batch_items: vec![],
                     language: "zh-CN".to_string(),
                     cancelled: false,
+            priority: DecisionPriority::Background,
                 },
                 Arc::new(AtomicBool::new(false)),
             )
@@ -3166,6 +3256,7 @@ mod tests {
                     batch_items: vec![],
                     language: "zh".to_string(),
                     cancelled: false,
+            priority: DecisionPriority::Background,
                 },
                 Arc::new(AtomicBool::new(false)),
             )
@@ -3280,6 +3371,7 @@ mod tests {
                 }],
                 language: "zh".to_string(),
                 cancelled: false,
+            priority: DecisionPriority::Background,
             };
             let single_res = evaluate_batch_items_with_scorer(
                 &single_req,
@@ -3312,6 +3404,7 @@ mod tests {
             batch_items,
             language: "zh".to_string(),
             cancelled: false,
+            priority: DecisionPriority::Background,
         };
         let batch_res = evaluate_batch_items_with_scorer(
             &batch_req,
@@ -3360,6 +3453,7 @@ mod tests {
             }],
             language: "zh".to_string(),
             cancelled: false,
+            priority: DecisionPriority::Background,
         };
         let mut forward_calls = 0usize;
         let mut last_cand_count = 0usize;
@@ -3446,6 +3540,7 @@ mod tests {
             }],
             language: "zh".to_string(),
             cancelled: false,
+            priority: DecisionPriority::Background,
         };
 
         let res = evaluate_batch_items_with_scorer(
@@ -3562,6 +3657,7 @@ mod tests {
             batch_items: vec![],
             language: "zh".to_string(),
             cancelled: false,
+            priority: DecisionPriority::Background,
         };
         assert_eq!(
             empty.normalize_batch_items().unwrap_err().sub_reason(),
@@ -3584,6 +3680,7 @@ mod tests {
             batch_items: vec![],
             language: "zh".to_string(),
             cancelled: false,
+            priority: DecisionPriority::Background,
         };
         let normalized = legacy.normalize_batch_items().unwrap();
         assert_eq!(normalized.len(), 1);
@@ -3599,10 +3696,264 @@ mod tests {
             }],
             language: "zh".to_string(),
             cancelled: false,
+            priority: DecisionPriority::Background,
         };
         assert_eq!(
             conflict.normalize_batch_items().unwrap_err().sub_reason(),
             "schema_invalid"
         );
+    }
+
+    #[tokio::test]
+    async fn t0b_interactive_try_acquire_returns_engine_slot_busy_immediately_under_background_load() {
+        use std::sync::Barrier;
+
+        struct SlowBackgroundBackend {
+            entered: Arc<Barrier>,
+            release: Arc<AtomicBool>,
+        }
+        impl DecisionBackend for SlowBackgroundBackend {
+            fn evaluate(
+                &self,
+                req: &DecisionEvaluateRequest,
+                _cancel: &AtomicBool,
+            ) -> Result<DecisionBatchResult, DecisionError> {
+                if req.priority == DecisionPriority::Background {
+                    self.entered.wait();
+                    while !self.release.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                Ok(DecisionBatchResult {
+                    tier: DecisionRuntimeTier::Tier2CpuOnnx,
+                    degrade_chain: vec![],
+                    answers: HashMap::new(),
+                })
+            }
+        }
+
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(AtomicBool::new(false));
+        let mgr = Arc::new(DecisionRuntimeManager::new(DecisionRuntimeConfig {
+            max_concurrency: 1,
+            queue_wait_timeout_ms: 500,
+            unload_drain_timeout_ms: 1000,
+        }));
+        mgr.install_backend(Box::new(SlowBackgroundBackend {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        }));
+
+        // 启动 16 题后台满载请求占据单并发槽位
+        let bg_questions: Vec<DecisionQuestion> = (0..16)
+            .map(|i| DecisionQuestion {
+                id: format!("bg_q_{i}"),
+                kind: DecisionPrimitiveType::Noul,
+                instructions: "bg".to_string(),
+                options: None,
+                candidate_truncated: None,
+                rubric: None,
+                target_text: Some(format!("candidate_{i}")),
+                option_prior_logits: None,
+            })
+            .collect();
+        let mgr_bg = Arc::clone(&mgr);
+        let bg_handle = tokio::spawn(async move {
+            mgr_bg
+                .evaluate(
+                    DecisionEvaluateRequest {
+                        state: serde_json::json!("bg file card"),
+                        questions: bg_questions,
+                        batch_items: vec![],
+                        language: "zh".to_string(),
+                        cancelled: false,
+                        priority: DecisionPriority::Background,
+                    },
+                    Arc::new(AtomicBool::new(false)),
+                )
+                .await
+        });
+
+        // 等待后台请求真正进入槽位
+        tokio::task::spawn_blocking(move || entered.wait())
+            .await
+            .unwrap();
+
+        // 发起 interactive 快车道请求：必须零 500ms 等待，瞬退 ENGINE_SLOT_BUSY_OR_TIMEOUT
+        let t0 = std::time::Instant::now();
+        let fast_res = mgr
+            .evaluate(
+                DecisionEvaluateRequest {
+                    state: serde_json::json!("search query"),
+                    questions: vec![DecisionQuestion {
+                        id: "fast_q_0".to_string(),
+                        kind: DecisionPrimitiveType::Noul,
+                        instructions: "search".to_string(),
+                        options: None,
+                        candidate_truncated: None,
+                        rubric: None,
+                        target_text: Some("doc".to_string()),
+                        option_prior_logits: None,
+                    }],
+                    batch_items: vec![],
+                    language: "zh".to_string(),
+                    cancelled: false,
+                    priority: DecisionPriority::Interactive,
+                },
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await;
+        let elapsed_ms = t0.elapsed().as_millis();
+
+        assert_eq!(fast_res.tier, DecisionRuntimeTier::Tier3DeterministicFallback);
+        assert_eq!(
+            fast_res.degrade_chain.first().map(|s| s.reason),
+            Some(DecisionDegradeReason::EngineSlotBusyOrTimeout)
+        );
+        assert_eq!(
+            fast_res.degrade_chain.first().and_then(|s| s.sub_reason.as_deref()),
+            Some(ENGINE_SLOT_BUSY_OR_TIMEOUT)
+        );
+        assert!(
+            elapsed_ms < 150,
+            "interactive try_acquire must return immediately without 500ms wait, got {elapsed_ms}ms"
+        );
+
+        // 释放后台任务后，interactive 快车道应立刻恢复正常执行
+        release.store(true, Ordering::Release);
+        let bg_res = bg_handle.await.unwrap();
+        assert_eq!(bg_res.tier, DecisionRuntimeTier::Tier2CpuOnnx);
+
+        let fast_ok = mgr
+            .evaluate(
+                DecisionEvaluateRequest {
+                    state: serde_json::json!("search query"),
+                    questions: vec![DecisionQuestion {
+                        id: "fast_q_1".to_string(),
+                        kind: DecisionPrimitiveType::Noul,
+                        instructions: "search".to_string(),
+                        options: None,
+                        candidate_truncated: None,
+                        rubric: None,
+                        target_text: Some("doc".to_string()),
+                        option_prior_logits: None,
+                    }],
+                    batch_items: vec![],
+                    language: "zh".to_string(),
+                    cancelled: false,
+                    priority: DecisionPriority::Interactive,
+                },
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await;
+        assert_eq!(fast_ok.tier, DecisionRuntimeTier::Tier2CpuOnnx);
+    }
+
+    #[tokio::test]
+    async fn t0b_background_multi_item_yields_slot_to_interactive_between_runs() {
+        use std::sync::Mutex as StdMutex;
+
+        struct RecordingBackend {
+            log: Arc<StdMutex<Vec<String>>>,
+        }
+        impl DecisionBackend for RecordingBackend {
+            fn evaluate(
+                &self,
+                req: &DecisionEvaluateRequest,
+                _cancel: &AtomicBool,
+            ) -> Result<DecisionBatchResult, DecisionError> {
+                let items = req.normalize_batch_items()?;
+                let mut answers = HashMap::new();
+                for item in &items {
+                    self.log
+                        .lock()
+                        .unwrap()
+                        .push(format!("{:?}:{}", req.priority, item.item_id));
+                    if req.priority == DecisionPriority::Background {
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                    for q in &item.questions {
+                        answers.insert(
+                            q.id.clone(),
+                            DecisionAnswer {
+                                question_id: q.id.clone(),
+                                kind: DecisionPrimitiveType::Noul,
+                                choice_key: None,
+                                noul_probability: Some(0.8),
+                                noul_logit_margin: Some(1.2),
+                                expected_score: None,
+                                probabilities: HashMap::from([
+                                    ("true".to_string(), 0.8),
+                                    ("false".to_string(), 0.2),
+                                ]),
+                                confidence: 0.8,
+                                route: DecisionRouteAction::Auto,
+                                candidate_truncated: None,
+                                state_truncated: Some(false),
+                                degraded_reason: None,
+                                base_selected_id: None,
+                                base_route: None,
+                                base_probability: None,
+                            },
+                        );
+                    }
+                }
+                Ok(DecisionBatchResult {
+                    tier: DecisionRuntimeTier::Tier2CpuOnnx,
+                    degrade_chain: vec![],
+                    answers,
+                })
+            }
+        }
+
+        let log = Arc::new(StdMutex::new(Vec::new()));
+        let mgr = Arc::new(DecisionRuntimeManager::new(DecisionRuntimeConfig {
+            max_concurrency: 1,
+            queue_wait_timeout_ms: 500,
+            unload_drain_timeout_ms: 1000,
+        }));
+        mgr.install_backend(Box::new(RecordingBackend {
+            log: Arc::clone(&log),
+        }));
+
+        let batch_items: Vec<DecisionBatchEvalItem> = (0..4)
+            .map(|i| DecisionBatchEvalItem {
+                item_id: format!("bg_{i}"),
+                state_text: format!("file_{i}"),
+                questions: vec![DecisionQuestion {
+                    id: format!("bg_{i}:q0"),
+                    kind: DecisionPrimitiveType::Noul,
+                    instructions: "bg".to_string(),
+                    options: None,
+                    candidate_truncated: None,
+                    rubric: None,
+                    target_text: Some("target".to_string()),
+                    option_prior_logits: None,
+                }],
+            })
+            .collect();
+
+        let mgr_bg = Arc::clone(&mgr);
+        let bg_task = tokio::spawn(async move {
+            mgr_bg
+                .evaluate(
+                    DecisionEvaluateRequest {
+                        state: serde_json::Value::Null,
+                        questions: vec![],
+                        batch_items,
+                        language: "zh".to_string(),
+                        cancelled: false,
+                        priority: DecisionPriority::Background,
+                    },
+                    Arc::new(AtomicBool::new(false)),
+                )
+                .await
+        });
+
+        // 后台 4 个 item 逐 item 释放槽位，合并后仍返回完整 4 个答案
+        let bg_res = bg_task.await.unwrap();
+        assert_eq!(bg_res.tier, DecisionRuntimeTier::Tier2CpuOnnx);
+        assert_eq!(bg_res.answers.len(), 4);
+        assert_eq!(log.lock().unwrap().len(), 4);
     }
 }

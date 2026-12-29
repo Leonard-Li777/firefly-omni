@@ -172,12 +172,14 @@ pub async fn decision_evaluate_handler(
 ) -> Json<DecisionBatchResult> {
     let started = std::time::Instant::now();
     let questions = req.total_question_count();
+    let priority = req.priority;
     let cancel = Arc::new(AtomicBool::new(req.cancelled));
     let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
     let result = DECISION_MANAGER.evaluate(req, cancel).await;
     let degraded = !result.degrade_chain.is_empty();
     tracing::info!(
         questions,
+        priority = ?priority,
         elapsed_ms = started.elapsed().as_millis(),
         tier = ?result.tier,
         degraded,
@@ -364,5 +366,101 @@ mod tests {
             Some("Z:\\nonexistent_cal_dir_12345"),
         ));
         assert!(!mgr.is_loaded());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn decision_evaluate_route_accepts_interactive_priority_and_fast_fails_when_busy() {
+        struct SlowBackend {
+            started: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        }
+        impl DecisionBackend for SlowBackend {
+            fn evaluate(
+                &self,
+                _req: &DecisionEvaluateRequest,
+                _cancel: &AtomicBool,
+            ) -> Result<DecisionBatchResult, DecisionError> {
+                if let Some(tx) = self.started.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = self
+                    .release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5));
+                Ok(DecisionBatchResult {
+                    tier: DecisionRuntimeTier::Tier2CpuOnnx,
+                    degrade_chain: vec![],
+                    answers: HashMap::new(),
+                })
+            }
+        }
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let mgr = Arc::new(DecisionRuntimeManager::new(DecisionRuntimeConfig {
+            max_concurrency: 1,
+            queue_wait_timeout_ms: 500,
+            unload_drain_timeout_ms: 1_000,
+        }));
+        mgr.install_backend(Box::new(SlowBackend {
+            started: std::sync::Mutex::new(Some(started_tx)),
+            release: std::sync::Mutex::new(release_rx),
+        }));
+        let app = test_router(Arc::clone(&mgr));
+
+        // 1. 启动一个后台请求占满唯一信号量槽位
+        let bg_app = app.clone();
+        let bg_handle = tokio::spawn(async move {
+            let bg_req = Request::builder()
+                .method("POST")
+                .uri("/api/v1/decision/evaluate")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"state":"bg","priority":"background","questions":[{"id":"q_bg","type":"noul","instructions":"bg"}],"language":"zh"}"#,
+                ))
+                .unwrap();
+            bg_app.oneshot(bg_req).await.unwrap()
+        });
+        tokio::task::spawn_blocking(move || {
+            started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        })
+        .await
+        .unwrap();
+
+        // 2. 在槽位占用期间发起 interactive 请求：必须 < 100ms 瞬退 ENGINE_SLOT_BUSY_OR_TIMEOUT
+        let t0 = std::time::Instant::now();
+        let fast_req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/decision/evaluate")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"state":"search query","priority":"interactive","questions":[{"id":"q0","type":"noul","instructions":"rel","targetText":"card"}],"language":"zh"}"#,
+            ))
+            .unwrap();
+        let fast_resp = app.oneshot(fast_req).await.unwrap();
+        let elapsed_ms = t0.elapsed().as_millis();
+        assert_eq!(fast_resp.status(), StatusCode::OK);
+        assert!(
+            elapsed_ms < 100,
+            "interactive 路由快车道瞬退必须 < 100ms，实际 {elapsed_ms}ms"
+        );
+        let bytes = axum::body::to_bytes(fast_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: DecisionBatchResult = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json.tier, DecisionRuntimeTier::Tier3DeterministicFallback);
+        assert_eq!(
+            json.degrade_chain[0].reason,
+            DecisionDegradeReason::EngineSlotBusyOrTimeout
+        );
+        assert_eq!(
+            json.degrade_chain[0].sub_reason.as_deref(),
+            Some("ENGINE_SLOT_BUSY_OR_TIMEOUT")
+        );
+
+        let _ = release_tx.send(());
+        let bg_resp = bg_handle.await.unwrap();
+        assert_eq!(bg_resp.status(), StatusCode::OK);
     }
 }
