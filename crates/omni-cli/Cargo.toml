@@ -10,7 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 omni-core = { path = "../omni-core" }
-omni-extract = { path = "../omni-extract" }
+omni-extract = { path = "../omni-extract", features = ["pro"] }
 omni-server = { path = "../omni-server" }
 clap.workspace = true
 tokio.workspace = true

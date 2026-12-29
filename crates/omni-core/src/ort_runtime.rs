@@ -290,6 +290,8 @@ pub enum ModelId {
     MagikaDetector,
     /// Pocket CPU 文本生成引擎（全平台纯 CPU）
     PocketCpuGenerator,
+    /// Track A 轻量决策模型学生（全平台纯 CPU，compile-time 锁定 EpPolicy::CpuOnly）
+    DecisionStudentCpu,
     /// 通用纯 CPU 模型（历史 `build_session` 入口及未单独建档的纯 CPU 模型）
     GenericCpuOnly,
 }
@@ -396,6 +398,14 @@ impl ModelProfile {
     pub const POCKET_CPU_GENERATOR: Self = Self {
         id: ModelId::PocketCpuGenerator,
         canonical_name: "pocket.cpu_generator",
+        default_policy: EpPolicy::CpuOnly,
+        hw_allowed_platforms: &[],
+    };
+
+    // @pitfall: 决策模型 EpPolicy 必须编译期静态声明，严禁由运行时 manifest.json 覆盖
+    pub const DECISION_STUDENT_CPU: Self = Self {
+        id: ModelId::DecisionStudentCpu,
+        canonical_name: "decision.student_cpu",
         default_policy: EpPolicy::CpuOnly,
         hw_allowed_platforms: &[],
     };
@@ -1572,6 +1582,25 @@ impl OmniOrtRuntime {
         )
     }
 
+    /// 决策模型专用 CPU intra_threads 上限：严格限制在 `[1, 4]`。
+    ///
+    /// // @pitfall: 决策会话严禁复用 recommended_intra_threads()（其 clamp(2, 8) 会突破决策配额），
+    /// 必须显式传入 physical_cores.clamp(1, 4)。
+    pub const MAX_DECISION_INTRA_THREADS: usize = 4;
+
+    /// 按物理核数计算决策会话 intra_threads 配额：`physical_cores.clamp(1, 4)`
+    pub fn decision_intra_threads_for_cores(physical_cores: usize) -> usize {
+        physical_cores.clamp(1, Self::MAX_DECISION_INTRA_THREADS)
+    }
+
+    /// 决策会话推荐线程数（未接入外部物理核探测时保守使用 `available_parallelism` 钳制至 `[1, 4]`）
+    pub fn recommended_decision_intra_threads() -> usize {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        Self::decision_intra_threads_for_cores(cores)
+    }
+
     /// 按宿主机逻辑核数穷举计算 ASR (sherpa-onnx) 线程配额（Spec §2.3 / §3.2）：
     /// - 0..=1 核 → 1（防止单核超配）
     /// - 2..=6 核 → 2（低核笔记本为视觉前处理与 FFmpeg 留出空闲核）
@@ -1901,9 +1930,29 @@ impl OmniOrtRuntime {
     }
 
     /// 内存加载互斥锁：防止多模型并发从内存构建 Session 触发轻薄本 OOM 崩溃
-    fn mem_load_lock() -> &'static Mutex<()> {
+    pub fn mem_load_lock() -> &'static Mutex<()> {
         static MEM_LOAD_LOCK: Mutex<()> = Mutex::new(());
         &MEM_LOAD_LOCK
+    }
+
+    /// 构建 Track A 决策模型纯 CPU Session（强制编译期 `ModelProfile::DECISION_STUDENT_CPU` + `mem_load_lock`）。
+    ///
+    /// // @pitfall: 决策模型 EpPolicy 必须编译期静态声明，严禁由运行时 manifest.json 覆盖
+    pub fn build_decision_cpu_session_from_file(
+        model_path: &Path,
+        physical_cores: usize,
+    ) -> Result<ort::session::Session, ort::Error> {
+        const PROFILE: ModelProfile = ModelProfile::DECISION_STUDENT_CPU;
+        debug_assert_eq!(PROFILE.default_policy, EpPolicy::CpuOnly);
+        debug_assert!(PROFILE.hw_allowed_platforms.is_empty());
+
+        Self::ensure_bound_for_session()?;
+        let intra_threads = Self::decision_intra_threads_for_cores(physical_cores);
+        let _guard = Self::mem_load_lock().lock().unwrap_or_else(|p| p.into_inner());
+        let decision = Self::sample_ep_decision_normalized(TargetPlatform::current(), PROFILE.default_policy);
+        debug_assert_eq!(decision.policy, EpPolicy::CpuOnly);
+        debug_assert!(decision.candidates == vec![EpKind::Cpu]);
+        Self::build_cpu_session(model_path, intra_threads)
     }
 
     fn build_with_policy(
@@ -2850,7 +2899,10 @@ pub struct GenericWatchdog<T> {
     last_accessed_ms: Arc<AtomicI64>,
     state: Arc<RwLock<WatchdogState<T>>>,
     loader: Arc<dyn Fn() -> Option<T> + Send + Sync>,
-    stop_signal: Arc<AtomicBool>,
+    // @pitfall: 禁止仅用 AtomicBool + sleep(1000ms) 且丢弃 JoinHandle，否则 Drop 时后台线程泄漏或延迟 1s 退出；
+    // 必须使用 Condvar 通知唤醒并在 Drop 中 join() 确保 0 线程泄漏（Slice 3 规格红线）。
+    stop_signal: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    watchdog_thread: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
     loaded: Arc<AtomicBool>,
     ever_loaded: Arc<AtomicBool>,
 }
@@ -2864,7 +2916,7 @@ impl<T: Send + Sync + 'static> GenericWatchdog<T> {
         let created_at = Instant::now();
         let last_accessed_ms = Arc::new(AtomicI64::new(0));
         let state = Arc::new(RwLock::new(WatchdogState { item: None }));
-        let stop_signal = Arc::new(AtomicBool::new(false));
+        let stop_signal = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
         let loaded = Arc::new(AtomicBool::new(false));
         let ever_loaded = Arc::new(AtomicBool::new(false));
 
@@ -2874,15 +2926,21 @@ impl<T: Send + Sync + 'static> GenericWatchdog<T> {
         let last_ms_clone = Arc::clone(&last_accessed_ms);
 
         // 启动看门狗巡检守护线程
-        // 采用 1000ms (1秒) 巡检间隔，优先无锁原子探测，杜绝空转争抢锁
-        std::thread::Builder::new()
+        // 采用 1000ms (1秒) Condvar wait_timeout，支持 Drop 时毫秒级唤醒并 join 退出
+        let handle = std::thread::Builder::new()
             .name("tier3-watchdog".to_string())
             .spawn(move || {
-                while !stop_clone.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_millis(1000));
-                    if stop_clone.load(Ordering::Relaxed) {
+                let (lock, cvar) = &*stop_clone;
+                let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !*stopped {
+                    let (guard, _) = cvar
+                        .wait_timeout(stopped, Duration::from_millis(1000))
+                        .unwrap_or_else(|e| e.into_inner());
+                    stopped = guard;
+                    if *stopped {
                         break;
                     }
+                    drop(stopped);
 
                     // 无锁快径探测：仅在已加载且已超时的情况下才去获取独占写锁
                     let should_evict = loaded_clone.load(Ordering::Acquire)
@@ -2917,6 +2975,8 @@ impl<T: Send + Sync + 'static> GenericWatchdog<T> {
                         };
                         drop(dropped);
                     }
+
+                    stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
                 }
             })
             .ok();
@@ -2928,6 +2988,7 @@ impl<T: Send + Sync + 'static> GenericWatchdog<T> {
             state,
             loader: Arc::new(loader),
             stop_signal,
+            watchdog_thread: std::sync::Mutex::new(handle),
             loaded,
             ever_loaded,
         }
@@ -2945,7 +3006,8 @@ impl<T: Send + Sync + 'static> GenericWatchdog<T> {
             last_accessed_ms: Arc::new(AtomicI64::new(0)),
             state: Arc::new(RwLock::new(WatchdogState { item: None })),
             loader: Arc::new(loader),
-            stop_signal: Arc::new(AtomicBool::new(false)),
+            stop_signal: Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new())),
+            watchdog_thread: std::sync::Mutex::new(None),
             loaded: Arc::new(AtomicBool::new(false)),
             ever_loaded: Arc::new(AtomicBool::new(false)),
         }
@@ -3104,6 +3166,43 @@ impl<T: Send + Sync + 'static> GenericWatchdog<T> {
         evicted
     }
 
+    /// 立即尝试驱逐当前已加载项（忽略 timeout，用于 `OmniSessionVault` 显式驱逐）
+    /// - 仅在无外部在途推理引用（`Arc::strong_count == 1`）时释放并返回 `Ok(true)`；
+    /// - 若尚未加载返回 `Ok(false)`；
+    /// - 若有在途推理引用（`strong_count > 1`）返回 `Err(strong_count - 1)`。
+    pub fn try_evict_now(&self) -> Result<bool, usize> {
+        let dropped = {
+            let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref arc) = guard.item {
+                let sc = Arc::strong_count(arc);
+                if sc > 1 {
+                    return Err(sc - 1);
+                }
+                self.loaded.store(false, Ordering::Release);
+                guard.item.take()
+            } else {
+                self.loaded.store(false, Ordering::Release);
+                None
+            }
+        };
+        let evicted = dropped.is_some();
+        drop(dropped);
+        Ok(evicted)
+    }
+
+    /// 返回当前外部在途推理引用数（不含看门狗自身持有的 1 个 Arc）
+    pub fn active_external_refs(&self) -> usize {
+        let guard = match self.state.try_read() {
+            Ok(g) => g,
+            Err(_) => return 0,
+        };
+        guard
+            .item
+            .as_ref()
+            .map(|arc| Arc::strong_count(arc).saturating_sub(1))
+            .unwrap_or(0)
+    }
+
     /// 测试辅助：手动重置最后访问时间
     #[doc(hidden)]
     pub fn set_last_accessed_for_test(&self, time: Instant) {
@@ -3142,7 +3241,16 @@ impl<T: Send + Sync + 'static> GenericWatchdog<T> {
 
 impl<T> Drop for GenericWatchdog<T> {
     fn drop(&mut self) {
-        self.stop_signal.store(true, Ordering::Relaxed);
+        let (lock, cvar) = &*self.stop_signal;
+        {
+            let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *stopped = true;
+            cvar.notify_all();
+        }
+        let mut handle_guard = self.watchdog_thread.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(handle) = handle_guard.take() {
+            let _ = handle.join();
+        }
     }
 }
 

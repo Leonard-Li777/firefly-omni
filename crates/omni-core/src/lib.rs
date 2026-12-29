@@ -1,5 +1,14 @@
 ﻿use serde::{Deserialize, Serialize};
 
+/// Ticket 02 (`T11`): OS Provenance 收敛、Win32 单句柄安全只读打开器与出口域名脱敏
+pub mod provenance;
+pub use provenance::{
+    detect_is_likely_screenshot, extract_pe_version_info_from_reader,
+    extract_where_froms_domain_from_bplist, parse_lnk_bytes, parse_zone_identifier_content,
+    provenance_io_timeout_count, safe_extract_pe_version_info, safe_read_file_bounded,
+    safe_read_zone_identifier, sanitize_source_url_domain, FileProvenanceMeta, SafeReadOutcome,
+};
+
 /// SQLite 数据库工具
 ///
 /// 连接级 PRAGMA 的跨 crate 唯一权威实现（工单09 · 单一收口），
@@ -78,6 +87,18 @@ pub use design::*;
 pub mod ort_runtime;
 pub use ort_runtime::*;
 pub use ort;
+
+/// Deep Module 2: 跨槽位会话托管仓库与真实 OS 物理内存采样/驱逐底座 (Slice 3)
+pub mod session_vault;
+pub use session_vault::{
+    global_session_vault, measure_process_memory_bytes, reclaim_os_memory, ClosureVaultSlot,
+    EvictSlotResult, EvictSlotStatus, OmniSessionVault, ProcessMemorySnapshot,
+    RuntimeMemorySnapshot, VaultSlot, VaultSlotAdapter, VaultSlotSnapshot, VaultSlotState,
+    WatchdogArcVaultBridge, WatchdogVaultBridge,
+};
+
+/// Track A 轻量决策模型运行时（编译期 CpuOnly、资产校验、分段编码、联合校准与卸载管理）
+pub mod decision_runtime;
 pub use ffp_crypto;
 
 /// 全系统模型目录解析与激活挂载清单单轨门禁 (SSOT Mount Guard)

@@ -319,8 +319,13 @@ pub async fn delete_module_session_handler(
                 if !m5.is_ready() {
                     return (0u64, Some("module_already_unloaded".to_string()));
                 }
+                let before = omni_core::measure_process_memory_bytes();
                 m5.drop_session();
-                (TTS_M5_RELEASED_BYTES, None)
+                omni_core::reclaim_os_memory();
+                let after = omni_core::measure_process_memory_bytes();
+                // 真实 OS 进程内存差值（取代静态常数谎报，Slice 3）
+                let released = before.rss_bytes.saturating_sub(after.rss_bytes);
+                (released, None)
             })
             .await
             {
@@ -345,8 +350,12 @@ pub async fn delete_module_session_handler(
                 if !moss.is_ready() {
                     return (0u64, Some("module_already_unloaded".to_string()));
                 }
+                let before = omni_core::measure_process_memory_bytes();
                 moss.drop_session();
-                (TTS_MOSS_RELEASED_BYTES, None)
+                omni_core::reclaim_os_memory();
+                let after = omni_core::measure_process_memory_bytes();
+                let released = before.rss_bytes.saturating_sub(after.rss_bytes);
+                (released, None)
             })
             .await
             {

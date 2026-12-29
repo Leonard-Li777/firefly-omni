@@ -635,6 +635,7 @@ pub async fn post_asr_cues_handler(
     let session_id = req.session_id.clone();
     let language_hint = req.language_hint.clone();
     let file_path_c = file_path.clone();
+    let request_id_c = request_id.clone();
 
     let mut blocking_handle = tokio::task::spawn_blocking(move || {
         // 许可移入 blocking 线程，直到推理真正退出才释放，杜绝双跑
@@ -689,11 +690,34 @@ pub async fn post_asr_cues_handler(
             Some(cancel_flag.as_ref()),
         )?;
         // 按 Core Window [start_ms, end_ms) 中点归属确定性去重，防止相邻切片边界重复或丢句
-        run_result.cues = omni_pro::audio::filter_cues_by_core_window(
+        let filtered_cues = omni_pro::audio::filter_cues_by_core_window(
             run_result.cues,
             start_ms,
             end_ms,
         );
+        // 路由出口二次单调非重叠夹紧，杜绝跨 30s 窗口拼接产生残余重叠或零时长碎片
+        let (sanitized_cues, clamped_overlaps) =
+            omni_pro::audio::sanitize_monotonic_non_overlapping_cues_with_stats(filtered_cues);
+        let max_units = sanitized_cues
+            .iter()
+            .map(|c| omni_pro::audio::text_visual_units(&c.text))
+            .fold(0.0_f32, f32::max);
+        let max_duration_ms = sanitized_cues
+            .iter()
+            .map(|c| c.end_ms.saturating_sub(c.start_ms))
+            .max()
+            .unwrap_or(0);
+        tracing::debug!(
+            request_id = %request_id_c,
+            start_ms,
+            end_ms,
+            sub_cues = sanitized_cues.len(),
+            clamped_overlaps,
+            max_units = %format!("{:.2}", max_units),
+            max_duration_ms,
+            "asr_cues route core-window filter and monotonic clamp completed"
+        );
+        run_result.cues = sanitized_cues;
         Ok(run_result)
     });
 
@@ -1044,5 +1068,106 @@ mod tests {
         assert_eq!(AsrPriority::parse_str(""), None);
         assert_eq!(AsrPriority::parse_str("LOW"), None);
         assert_eq!(AsrPriority::parse_str("p0_realtime"), None);
+    }
+
+    #[test]
+    fn ac5_dual_window_core_filter_and_monotonic_clamp_has_zero_overlap_and_zero_duplicates() {
+        // 模拟 30s core + 1.5s padding 双相邻窗口：
+        // Window 1: core [0, 30_000), decode [0, 31_500]
+        // Window 2: core [30_000, 60_000), decode [28_500, 61_500]
+        let win1_raw = vec![
+            omni_pro::audio::AsrCueItem {
+                start_ms: 25_000,
+                end_ms: 28_600,
+                text: "第一窗口倒数第二句。".into(),
+                confidence: None,
+            },
+            // 轻微重叠 150ms，且中点 = 29_425 ∈ [0, 30_000) -> 归属 Window 1
+            omni_pro::audio::AsrCueItem {
+                start_ms: 28_450,
+                end_ms: 30_400,
+                text: "跨界第一句应归属窗口一。".into(),
+                confidence: None,
+            },
+            // 中点 = 30_800 >= 30_000 -> 不归属 Window 1
+            omni_pro::audio::AsrCueItem {
+                start_ms: 30_200,
+                end_ms: 31_400,
+                text: "跨界第二句应归属窗口二。".into(),
+                confidence: None,
+            },
+        ];
+
+        let win2_raw = vec![
+            // 在 Window 2 padding 区再次识别到的边界句：中点 = 29_425 < 30_000 -> 被 Window 2 过滤
+            omni_pro::audio::AsrCueItem {
+                start_ms: 28_450,
+                end_ms: 30_400,
+                text: "跨界第一句应归属窗口一。".into(),
+                confidence: None,
+            },
+            // 中点 = 30_800 ∈ [30_000, 60_000) -> 归属 Window 2
+            omni_pro::audio::AsrCueItem {
+                start_ms: 30_200,
+                end_ms: 31_400,
+                text: "跨界第二句应归属窗口二。".into(),
+                confidence: None,
+            },
+            // 零时长退化碎片（end_ms <= start_ms），必须被过滤
+            omni_pro::audio::AsrCueItem {
+                start_ms: 31_400,
+                end_ms: 31_400,
+                text: "退化碎片".into(),
+                confidence: None,
+            },
+            // 后续正常句
+            omni_pro::audio::AsrCueItem {
+                start_ms: 31_300,
+                end_ms: 34_200,
+                text: "窗口二后续正常字幕。".into(),
+                confidence: None,
+            },
+        ];
+
+        let (w1, _) = omni_pro::audio::sanitize_monotonic_non_overlapping_cues_with_stats(
+            omni_pro::audio::filter_cues_by_core_window(win1_raw, 0, 30_000),
+        );
+        let (w2, _) = omni_pro::audio::sanitize_monotonic_non_overlapping_cues_with_stats(
+            omni_pro::audio::filter_cues_by_core_window(win2_raw, 30_000, 60_000),
+        );
+
+        // 合并两个窗口输出后再经一次全局夹紧，验证跨窗口零重叠、零重复、零逆序、零退化碎片
+        let mut combined = Vec::new();
+        combined.extend(w1);
+        combined.extend(w2);
+        let (final_cues, _) =
+            omni_pro::audio::sanitize_monotonic_non_overlapping_cues_with_stats(combined);
+
+        let texts: Vec<&str> = final_cues.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "第一窗口倒数第二句。",
+                "跨界第一句应归属窗口一。",
+                "跨界第二句应归属窗口二。",
+                "窗口二后续正常字幕。",
+            ]
+        );
+
+        for (i, cue) in final_cues.iter().enumerate() {
+            assert!(cue.end_ms > cue.start_ms, "不得残留 end_ms <= start_ms 碎片");
+            if i + 1 < final_cues.len() {
+                assert!(
+                    final_cues[i + 1].start_ms >= cue.end_ms,
+                    "相邻字幕严禁重叠: prev={:?}, next={:?}",
+                    cue,
+                    final_cues[i + 1]
+                );
+                assert!(
+                    final_cues[i + 1].start_ms >= cue.start_ms,
+                    "字幕起始时间必须单调递增"
+                );
+            }
+        }
     }
 }

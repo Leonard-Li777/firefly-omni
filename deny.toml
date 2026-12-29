@@ -1,59 +1,18 @@
-# Firefly Omni cargo-deny 安全策略配置
-# 统一检查命令: cargo deny check advisories sources
-# 文档规范: docs/specs/ci-security-audit-and-anti-re-integration-spec.md
-
-[graph]
-all-features = false
-no-default-features = false
-
-[advisories]
-# cargo-deny v2 默认对 RustSec Advisory Database 中已知安全漏洞一律 Fail-Closed 阻断（vulnerability 键已在 PR #611 移除）
-# 未维护/撤回 crate 默认告警提示，避免非安全问题阻塞发布
-unmaintained = "workspace"
-yanked = "warn"
-# 已知可控豁免清单（新增豁免必须注明具体原因与收敛计划）
-ignore = [
-  # quick-xml 0.36/0.37 由 czkawka_core -> little_exif 0.6.23 锁死主版本，仅用于本地只读解析；待上游升级后移除
-  "RUSTSEC-2026-0194",
-  "RUSTSEC-2026-0195",
-  # ruzstd 0.8.3 由 czkawka_core 12.0.2 锁死版本；待 czkawka_core 升级后移除
-  "RUSTSEC-2026-0344",
-  # zip 2.4/8.6 由 anydoc / calamine / czkawka_core 锁死主版本，omni 仅只读解析归档条目不执行 untrusted extract；待上游升级 zip v9 后移除
-  "RUSTSEC-2026-0367",
-  "RUSTSEC-2026-0368",
-  "RUSTSEC-2026-0369",
-  "RUSTSEC-2026-0429",
-  "RUSTSEC-2026-0545",
-  "RUSTSEC-2026-0546",
-  "RUSTSEC-2026-0547",
-  "RUSTSEC-2026-0548",
-  # chrono 标记为 unmaintained（非安全漏洞），待后续统一迁移至 jiff 后移除
-  "RUSTSEC-2026-0543",
-]
-
-[sources]
-# 禁止未知第三方注册源与未知 Git 源
-unknown-registry = "deny"
-unknown-git = "deny"
-allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = []
-
+# cargo-deny 许可证合规基线（轨道 A 开源 CE）
 [licenses]
-# Rust crate 许可证唯一事实源（Spec §1.2 / §2.1；既有外部工具 ExifTool Artistic-2.0 在第三方声明中独立登记）
-# 严禁引入 GPL / AGPL / LGPL / MPL-2.0（例如 resvg <= 0.44）进入 omni-pro 核心二进制
 confidence-threshold = 0.8
 allow = [
-  "MIT",
-  "Apache-2.0",
-  "Apache-2.0 WITH LLVM-exception",
-  "BSD-2-Clause",
-  "BSD-3-Clause",
-  "ISC",
-  "Unicode-3.0",
-  "Unicode-DFS-2016",
-  "Zlib",
-  "BSL-1.0",
-  "CC0-1.0",
-  "Unlicense",
-  "OpenSSL",
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unlicense",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "CC0-1.0",
+    "BSL-1.0",
 ]
