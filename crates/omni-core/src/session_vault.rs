@@ -13,7 +13,25 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+/// 拓扑特权卸载永不放行的核心常驻槽位（即使调用方将其写入 allowed_slot_ids 也必须硬拒）
+pub const NEVER_TOPOLOGY_EVICT_SLOTS: &[&str] = &["decision_student_cpu", "vision_gemma_aux"];
+
+static MONOTONIC_ANCHOR: OnceLock<(u64, Instant)> = OnceLock::new();
+
+/// 统一单调锚定时间源（毫秒级 Unix 时间戳，不受系统时钟回拨/NTP 跳变影响）
+#[inline]
+pub fn monotonic_anchor_now_ms() -> u64 {
+    let (base_unix_ms, base_instant) = *MONOTONIC_ANCHOR.get_or_init(|| {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        (now_ms, Instant::now())
+    });
+    base_unix_ms.saturating_add(base_instant.elapsed().as_millis() as u64)
+}
 
 /// 槽位生命周期 4 态（与 Spec v1.8 §3.3 严格对齐）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +77,8 @@ pub struct VaultSlotSnapshot {
     pub last_used_ms: u64,
     pub approx_mb: u64,
     pub can_evict: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protected_by: Option<String>,
 }
 
 /// 全进程运行时内存与槽位快照（`GET /v1/runtime/memory` 载荷）
@@ -71,6 +91,8 @@ pub struct RuntimeMemorySnapshot {
     pub sampled_at_ms: u64,
     pub in_flight_requests: u64,
     pub slots: Vec<VaultSlotSnapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_system: Option<crate::memory::HostSystemMemorySnapshot>,
 }
 
 /// 单槽位驱逐回执（`POST /v1/runtime/evict` 载荷）
@@ -97,6 +119,18 @@ pub trait VaultSlotAdapter: Send + Sync {
     fn epoch(&self) -> u64;
     fn strong_refs(&self) -> usize;
     fn last_used_ms(&self) -> u64;
+    /// 是否允许常规内存压力驱逐（默认 tier1 不可驱逐，可由具体槽位覆写）
+    fn is_evictable(&self) -> bool {
+        self.tier() != "tier1"
+    }
+    /// 不可驱逐保护原因标识（如 `"tier1"` / `"decision_phase1"` / `"resident_aux"`）
+    fn protected_by(&self) -> Option<&'static str> {
+        if self.tier() == "tier1" {
+            Some("tier1")
+        } else {
+            None
+        }
+    }
     /// 仅当 `current_epoch == expected_epoch` 且 `strong_refs == 0` 时原子释放底层 Session；
     /// 严禁在槽位锁内执行重型 Drop。
     fn try_evict(&self, expected_epoch: u64) -> (EvictSlotStatus, u64, u64, String);
@@ -219,6 +253,8 @@ pub struct VaultSlot<T> {
     slot_id: String,
     tier: String,
     approx_mb: u64,
+    evictable: bool,
+    protected_by: Option<&'static str>,
     inner: Mutex<VaultSlotInner<T>>,
 }
 
@@ -229,10 +265,26 @@ impl<T: Send + Sync + 'static> VaultSlot<T> {
         ep: impl Into<String>,
         approx_mb: u64,
     ) -> Arc<Self> {
+        let tier_str = tier.into();
+        let evictable = tier_str != "tier1";
+        let protected_by = if !evictable { Some("tier1") } else { None };
+        Self::new_with_policy(slot_id, tier_str, ep, approx_mb, evictable, protected_by)
+    }
+
+    pub fn new_with_policy(
+        slot_id: impl Into<String>,
+        tier: impl Into<String>,
+        ep: impl Into<String>,
+        approx_mb: u64,
+        evictable: bool,
+        protected_by: Option<&'static str>,
+    ) -> Arc<Self> {
         let slot = Arc::new(Self {
             slot_id: slot_id.into(),
             tier: tier.into(),
             approx_mb,
+            evictable,
+            protected_by,
             inner: Mutex::new(VaultSlotInner {
                 item: None,
                 state: VaultSlotState::Absent,
@@ -255,7 +307,7 @@ impl<T: Send + Sync + 'static> VaultSlot<T> {
         {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(cloned) = guard.item.as_ref().map(Arc::clone) {
-                guard.last_used_ms = now_epoch_ms();
+                guard.last_used_ms = monotonic_anchor_now_ms();
                 return Ok(cloned);
             }
             guard.state = VaultSlotState::Loading;
@@ -268,7 +320,7 @@ impl<T: Send + Sync + 'static> VaultSlot<T> {
                 if let Some(cloned) = guard.item.as_ref().map(Arc::clone) {
                     // 并发双加载竞态：保留先到者，旧 val 在锁外析构
                     guard.state = VaultSlotState::Ready;
-                    guard.last_used_ms = now_epoch_ms();
+                    guard.last_used_ms = monotonic_anchor_now_ms();
                     drop(guard);
                     drop(val);
                     return Ok(cloned);
@@ -277,7 +329,7 @@ impl<T: Send + Sync + 'static> VaultSlot<T> {
                 guard.item = Some(Arc::clone(&arc));
                 guard.state = VaultSlotState::Ready;
                 guard.epoch = guard.epoch.saturating_add(1);
-                guard.last_used_ms = now_epoch_ms();
+                guard.last_used_ms = monotonic_anchor_now_ms();
                 Ok(arc)
             }
             Err(err) => {
@@ -296,7 +348,7 @@ impl<T: Send + Sync + 'static> VaultSlot<T> {
     pub fn get_if_loaded(&self) -> Option<Arc<T>> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cloned) = guard.item.as_ref().map(Arc::clone) {
-            guard.last_used_ms = now_epoch_ms();
+            guard.last_used_ms = monotonic_anchor_now_ms();
             Some(cloned)
         } else {
             None
@@ -345,7 +397,20 @@ impl<T: Send + Sync + 'static> VaultSlotAdapter for VaultSlot<T> {
     }
 
     fn last_used_ms(&self) -> u64 {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).last_used_ms
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.item.is_some() {
+            guard.last_used_ms
+        } else {
+            0
+        }
+    }
+
+    fn is_evictable(&self) -> bool {
+        self.evictable
+    }
+
+    fn protected_by(&self) -> Option<&'static str> {
+        self.protected_by
     }
 
     fn try_evict(&self, expected_epoch: u64) -> (EvictSlotStatus, u64, u64, String) {
@@ -423,6 +488,8 @@ pub struct WatchdogVaultBridge<T: Send + Sync + 'static> {
     tier: String,
     ep: String,
     approx_mb: u64,
+    evictable: bool,
+    protected_by: Option<&'static str>,
     watchdog: &'static crate::ort_runtime::GenericWatchdog<T>,
     epoch: AtomicU64,
 }
@@ -435,11 +502,36 @@ impl<T: Send + Sync + 'static> WatchdogVaultBridge<T> {
         approx_mb: u64,
         watchdog: &'static crate::ort_runtime::GenericWatchdog<T>,
     ) -> Arc<Self> {
+        let tier_str = tier.into();
+        let evictable = tier_str != "tier1";
+        let protected_by = if !evictable { Some("tier1") } else { None };
+        Self::register_with_policy(
+            slot_id,
+            tier_str,
+            ep,
+            approx_mb,
+            watchdog,
+            evictable,
+            protected_by,
+        )
+    }
+
+    pub fn register_with_policy(
+        slot_id: impl Into<String>,
+        tier: impl Into<String>,
+        ep: impl Into<String>,
+        approx_mb: u64,
+        watchdog: &'static crate::ort_runtime::GenericWatchdog<T>,
+        evictable: bool,
+        protected_by: Option<&'static str>,
+    ) -> Arc<Self> {
         let bridge = Arc::new(Self {
             slot_id: slot_id.into(),
             tier: tier.into(),
             ep: ep.into(),
             approx_mb,
+            evictable,
+            protected_by,
             watchdog,
             epoch: AtomicU64::new(0),
         });
@@ -482,11 +574,15 @@ impl<T: Send + Sync + 'static> VaultSlotAdapter for WatchdogVaultBridge<T> {
     }
 
     fn last_used_ms(&self) -> u64 {
-        if self.watchdog.is_loaded_fast() {
-            now_epoch_ms()
-        } else {
-            0
-        }
+        self.watchdog.last_used_unix_ms()
+    }
+
+    fn is_evictable(&self) -> bool {
+        self.evictable
+    }
+
+    fn protected_by(&self) -> Option<&'static str> {
+        self.protected_by
     }
 
     fn try_evict(&self, expected_epoch: u64) -> (EvictSlotStatus, u64, u64, String) {
@@ -535,6 +631,8 @@ pub struct WatchdogArcVaultBridge<T: Send + Sync + 'static> {
     tier: String,
     ep: String,
     approx_mb: u64,
+    evictable: bool,
+    protected_by: Option<&'static str>,
     watchdog: Arc<crate::ort_runtime::GenericWatchdog<T>>,
     epoch: AtomicU64,
 }
@@ -547,11 +645,36 @@ impl<T: Send + Sync + 'static> WatchdogArcVaultBridge<T> {
         approx_mb: u64,
         watchdog: Arc<crate::ort_runtime::GenericWatchdog<T>>,
     ) -> Arc<Self> {
+        let tier_str = tier.into();
+        let evictable = tier_str != "tier1";
+        let protected_by = if !evictable { Some("tier1") } else { None };
+        Self::register_with_policy(
+            slot_id,
+            tier_str,
+            ep,
+            approx_mb,
+            watchdog,
+            evictable,
+            protected_by,
+        )
+    }
+
+    pub fn register_with_policy(
+        slot_id: impl Into<String>,
+        tier: impl Into<String>,
+        ep: impl Into<String>,
+        approx_mb: u64,
+        watchdog: Arc<crate::ort_runtime::GenericWatchdog<T>>,
+        evictable: bool,
+        protected_by: Option<&'static str>,
+    ) -> Arc<Self> {
         let bridge = Arc::new(Self {
             slot_id: slot_id.into(),
             tier: tier.into(),
             ep: ep.into(),
             approx_mb,
+            evictable,
+            protected_by,
             watchdog,
             epoch: AtomicU64::new(0),
         });
@@ -587,11 +710,13 @@ impl<T: Send + Sync + 'static> VaultSlotAdapter for WatchdogArcVaultBridge<T> {
         self.watchdog.active_external_refs()
     }
     fn last_used_ms(&self) -> u64 {
-        if self.watchdog.is_loaded_fast() {
-            now_epoch_ms()
-        } else {
-            0
-        }
+        self.watchdog.last_used_unix_ms()
+    }
+    fn is_evictable(&self) -> bool {
+        self.evictable
+    }
+    fn protected_by(&self) -> Option<&'static str> {
+        self.protected_by
     }
     fn try_evict(&self, expected_epoch: u64) -> (EvictSlotStatus, u64, u64, String) {
         let prev = self.epoch.load(Ordering::Acquire);
@@ -632,7 +757,10 @@ pub struct ClosureVaultSlot {
     tier: String,
     ep: String,
     approx_mb: u64,
+    evictable: bool,
+    protected_by: Option<&'static str>,
     epoch: AtomicU64,
+    last_used_ms: AtomicU64,
     inspect_fn: Box<dyn Fn() -> (bool, usize) + Send + Sync>,
     evict_fn: Box<dyn Fn() -> Result<bool, usize> + Send + Sync>,
 }
@@ -650,17 +778,56 @@ impl ClosureVaultSlot {
         I: Fn() -> (bool, usize) + Send + Sync + 'static,
         E: Fn() -> Result<bool, usize> + Send + Sync + 'static,
     {
+        let tier_str = tier.into();
+        let evictable = tier_str != "tier1";
+        let protected_by = if !evictable { Some("tier1") } else { None };
+        Self::register_with_policy(
+            slot_id,
+            tier_str,
+            ep,
+            approx_mb,
+            evictable,
+            protected_by,
+            inspect_fn,
+            evict_fn,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_with_policy<I, E>(
+        slot_id: impl Into<String>,
+        tier: impl Into<String>,
+        ep: impl Into<String>,
+        approx_mb: u64,
+        evictable: bool,
+        protected_by: Option<&'static str>,
+        inspect_fn: I,
+        evict_fn: E,
+    ) -> Arc<Self>
+    where
+        I: Fn() -> (bool, usize) + Send + Sync + 'static,
+        E: Fn() -> Result<bool, usize> + Send + Sync + 'static,
+    {
         let adapter = Arc::new(Self {
             slot_id: slot_id.into(),
             tier: tier.into(),
             ep: ep.into(),
             approx_mb,
+            evictable,
+            protected_by,
             epoch: AtomicU64::new(0),
+            last_used_ms: AtomicU64::new(0),
             inspect_fn: Box::new(inspect_fn),
             evict_fn: Box::new(evict_fn),
         });
         global_session_vault().register_slot(adapter.clone());
         adapter
+    }
+
+    /// 记录最近一次推理访问时间（统一走单调锚定时间源）
+    pub fn touch_used(&self) {
+        self.last_used_ms
+            .store(monotonic_anchor_now_ms(), Ordering::Release);
     }
 }
 
@@ -692,10 +859,29 @@ impl VaultSlotAdapter for ClosureVaultSlot {
     }
     fn last_used_ms(&self) -> u64 {
         if (self.inspect_fn)().0 {
-            now_epoch_ms()
+            let cur = self.last_used_ms.load(Ordering::Acquire);
+            if cur > 0 {
+                cur
+            } else {
+                let now = monotonic_anchor_now_ms();
+                let _ = self.last_used_ms.compare_exchange(
+                    0,
+                    now,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+                self.last_used_ms.load(Ordering::Acquire)
+            }
         } else {
+            self.last_used_ms.store(0, Ordering::Release);
             0
         }
+    }
+    fn is_evictable(&self) -> bool {
+        self.evictable
+    }
+    fn protected_by(&self) -> Option<&'static str> {
+        self.protected_by
     }
     fn try_evict(&self, expected_epoch: u64) -> (EvictSlotStatus, u64, u64, String) {
         let prev = self.epoch.load(Ordering::Acquire);
@@ -709,6 +895,7 @@ impl VaultSlotAdapter for ClosureVaultSlot {
         }
         match (self.evict_fn)() {
             Ok(true) => {
+                self.last_used_ms.store(0, Ordering::Release);
                 reclaim_os_memory();
                 let next = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
                 (EvictSlotStatus::Evicted, prev, next, "evicted".to_string())
@@ -792,6 +979,7 @@ impl OmniSessionVault {
             .map(|a| {
                 let state = a.state();
                 let strong_refs = a.strong_refs();
+                let evictable = a.is_evictable();
                 VaultSlotSnapshot {
                     slot_id: a.slot_id().to_string(),
                     tier: a.tier().to_string(),
@@ -801,7 +989,8 @@ impl OmniSessionVault {
                     strong_refs,
                     last_used_ms: a.last_used_ms(),
                     approx_mb: a.approx_mb(),
-                    can_evict: state == VaultSlotState::Ready && strong_refs == 0,
+                    can_evict: evictable && state == VaultSlotState::Ready && strong_refs == 0,
+                    protected_by: a.protected_by().map(str::to_string),
                 }
             })
             .collect();
@@ -812,24 +1001,42 @@ impl OmniSessionVault {
             process_private_bytes: mem.private_bytes,
             memory_source: mem.source.to_string(),
             sample_epoch,
-            sampled_at_ms: now_epoch_ms(),
+            sampled_at_ms: monotonic_anchor_now_ms(),
             in_flight_requests: self.in_flight_requests(),
             slots,
+            host_system: Some(crate::memory::probe_host_system_memory()),
         }
     }
 
-    /// 精确按 `slot_id` + `expected_epoch` 执行驱逐（不支持 `all_idle`）
+    /// 精确按 `slot_id` + `expected_epoch` 执行常规压力驱逐（不支持 `all_idle`）
     pub fn evict_slot(
         &self,
         slot_id: &str,
         expected_epoch: u64,
         request_id: Option<&str>,
     ) -> EvictSlotResult {
+        self.evict_slot_with_options(slot_id, expected_epoch, request_id, false, &[])
+    }
+
+    /// 精确按 `slot_id` + `expected_epoch` 执行驱逐，支持拓扑特权卸载白名单门控：
+    /// - 常规压力驱逐 (`force_topology = false`)：硬拒 `!is_evictable()` 返 `SkippedBusy` + `"non_evictable_slot"`
+    /// - 拓扑特权卸载 (`force_topology = true`)：必须同时满足不在 `NEVER_TOPOLOGY_EVICT_SLOTS` 且命中 `allowed_slot_ids` 白名单
+    pub fn evict_slot_with_options(
+        &self,
+        slot_id: &str,
+        expected_epoch: u64,
+        request_id: Option<&str>,
+        force_topology: bool,
+        allowed_slot_ids: &[String],
+    ) -> EvictSlotResult {
         let slot_mutex = self.slot_lock(slot_id);
         let _evict_guard = slot_mutex.lock().unwrap_or_else(|e| e.into_inner());
 
         if let Some(req_id) = request_id {
-            let cache_key = format!("{}:{}:{}", req_id, slot_id, expected_epoch);
+            let cache_key = format!(
+                "{}:{}:{}:{}",
+                req_id, slot_id, expected_epoch, force_topology
+            );
             let cache = self.idempotency_cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(cached) = cache.0.get(&cache_key) {
                 return cached.clone();
@@ -858,26 +1065,92 @@ impl OmniSessionVault {
                 }
             }
             Some(slot) => {
-                let (status, prev_epoch, new_epoch, reason) = slot.try_evict(expected_epoch);
-                let after = measure_process_memory_bytes();
-                let released_bytes = before.rss_bytes.saturating_sub(after.rss_bytes);
-                let sample_epoch = self.sample_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-                EvictSlotResult {
-                    slot_id: slot_id.to_string(),
-                    status,
-                    prev_epoch,
-                    new_epoch,
-                    before_rss_bytes: before.rss_bytes,
-                    after_rss_bytes: after.rss_bytes,
-                    released_bytes,
-                    sample_epoch,
-                    reason,
+                if force_topology {
+                    if NEVER_TOPOLOGY_EVICT_SLOTS.contains(&slot_id) {
+                        let cur_epoch = slot.epoch();
+                        let sample_epoch = self.sample_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+                        EvictSlotResult {
+                            slot_id: slot_id.to_string(),
+                            status: EvictSlotStatus::SkippedBusy,
+                            prev_epoch: cur_epoch,
+                            new_epoch: cur_epoch,
+                            before_rss_bytes: before.rss_bytes,
+                            after_rss_bytes: before.rss_bytes,
+                            released_bytes: 0,
+                            sample_epoch,
+                            reason: "non_evictable_slot".to_string(),
+                        }
+                    } else if !allowed_slot_ids.iter().any(|s| s == slot_id) {
+                        let cur_epoch = slot.epoch();
+                        let sample_epoch = self.sample_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+                        EvictSlotResult {
+                            slot_id: slot_id.to_string(),
+                            status: EvictSlotStatus::SkippedBusy,
+                            prev_epoch: cur_epoch,
+                            new_epoch: cur_epoch,
+                            before_rss_bytes: before.rss_bytes,
+                            after_rss_bytes: before.rss_bytes,
+                            released_bytes: 0,
+                            sample_epoch,
+                            reason: "slot_not_in_allowed_topology_whitelist".to_string(),
+                        }
+                    } else {
+                        let (status, prev_epoch, new_epoch, reason) =
+                            slot.try_evict(expected_epoch);
+                        let after = measure_process_memory_bytes();
+                        let released_bytes = before.rss_bytes.saturating_sub(after.rss_bytes);
+                        let sample_epoch = self.sample_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+                        EvictSlotResult {
+                            slot_id: slot_id.to_string(),
+                            status,
+                            prev_epoch,
+                            new_epoch,
+                            before_rss_bytes: before.rss_bytes,
+                            after_rss_bytes: after.rss_bytes,
+                            released_bytes,
+                            sample_epoch,
+                            reason,
+                        }
+                    }
+                } else if !slot.is_evictable() {
+                    let cur_epoch = slot.epoch();
+                    let sample_epoch = self.sample_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+                    EvictSlotResult {
+                        slot_id: slot_id.to_string(),
+                        status: EvictSlotStatus::SkippedBusy,
+                        prev_epoch: cur_epoch,
+                        new_epoch: cur_epoch,
+                        before_rss_bytes: before.rss_bytes,
+                        after_rss_bytes: before.rss_bytes,
+                        released_bytes: 0,
+                        sample_epoch,
+                        reason: "non_evictable_slot".to_string(),
+                    }
+                } else {
+                    let (status, prev_epoch, new_epoch, reason) = slot.try_evict(expected_epoch);
+                    let after = measure_process_memory_bytes();
+                    let released_bytes = before.rss_bytes.saturating_sub(after.rss_bytes);
+                    let sample_epoch = self.sample_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+                    EvictSlotResult {
+                        slot_id: slot_id.to_string(),
+                        status,
+                        prev_epoch,
+                        new_epoch,
+                        before_rss_bytes: before.rss_bytes,
+                        after_rss_bytes: after.rss_bytes,
+                        released_bytes,
+                        sample_epoch,
+                        reason,
+                    }
                 }
             }
         };
 
         if let Some(req_id) = request_id {
-            let cache_key = format!("{}:{}:{}", req_id, slot_id, expected_epoch);
+            let cache_key = format!(
+                "{}:{}:{}:{}",
+                req_id, slot_id, expected_epoch, force_topology
+            );
             let mut cache = self.idempotency_cache.lock().unwrap_or_else(|e| e.into_inner());
             if !cache.0.contains_key(&cache_key) {
                 if cache.1.len() >= MAX_IDEMPOTENCY_CACHE {
@@ -928,6 +1201,8 @@ mod tests {
             slot_id: "test_heavy_slot".to_string(),
             tier: "tier2".to_string(),
             approx_mb: 16,
+            evictable: true,
+            protected_by: None,
             inner: Mutex::new(VaultSlotInner {
                 item: None,
                 state: VaultSlotState::Absent,
@@ -1011,5 +1286,114 @@ mod tests {
             "expected positive rss_bytes, got {:?}",
             snap
         );
+    }
+
+    #[test]
+    fn test_watchdog_last_used_unix_ms_and_non_evictable_whitelist() {
+        let wd = crate::ort_runtime::GenericWatchdog::new_passive(None, || Some(99usize));
+        // 未加载时必须返回 0
+        assert_eq!(wd.last_used_unix_ms(), 0);
+        let h = wd.get_or_load().expect("loaded");
+        let ts = wd.last_used_unix_ms();
+        assert!(ts > 0, "expected positive monotonic unix ms, got {}", ts);
+        drop(h);
+
+        let vault = OmniSessionVault::new();
+        let tier1_slot = Arc::new(VaultSlot::<Vec<u8>> {
+            slot_id: "gemma_text".to_string(),
+            tier: "tier1".to_string(),
+            approx_mb: 32,
+            evictable: false,
+            protected_by: Some("tier1"),
+            inner: Mutex::new(VaultSlotInner {
+                item: None,
+                state: VaultSlotState::Absent,
+                epoch: 0,
+                last_used_ms: 0,
+                ep: "cpu".to_string(),
+            }),
+        });
+        let aux_slot = Arc::new(VaultSlot::<Vec<u8>> {
+            slot_id: "vision_gemma_aux".to_string(),
+            tier: "tier2".to_string(),
+            approx_mb: 8,
+            evictable: false,
+            protected_by: Some("resident_aux"),
+            inner: Mutex::new(VaultSlotInner {
+                item: None,
+                state: VaultSlotState::Absent,
+                epoch: 0,
+                last_used_ms: 0,
+                ep: "cpu".to_string(),
+            }),
+        });
+        let decision_slot = Arc::new(VaultSlot::<Vec<u8>> {
+            slot_id: "decision_student_cpu".to_string(),
+            tier: "tier2".to_string(),
+            approx_mb: 16,
+            evictable: false,
+            protected_by: Some("decision_phase1"),
+            inner: Mutex::new(VaultSlotInner {
+                item: None,
+                state: VaultSlotState::Absent,
+                epoch: 0,
+                last_used_ms: 0,
+                ep: "cpu".to_string(),
+            }),
+        });
+        vault.register_slot(tier1_slot.clone());
+        vault.register_slot(aux_slot.clone());
+        vault.register_slot(decision_slot.clone());
+
+        let _ = tier1_slot.get_or_try_init(|| Ok::<Vec<u8>, ()>(vec![1u8; 8]));
+        let _ = aux_slot.get_or_try_init(|| Ok::<Vec<u8>, ()>(vec![2u8; 8]));
+        let _ = decision_slot.get_or_try_init(|| Ok::<Vec<u8>, ()>(vec![3u8; 8]));
+
+        let snap = vault.snapshot();
+        for s in &snap.slots {
+            assert!(!s.can_evict, "protected slot {} must have can_evict=false", s.slot_id);
+            assert!(s.protected_by.is_some());
+        }
+
+        // 常规压力驱逐硬拒
+        let pressure_res = vault.evict_slot("gemma_text", 1, None);
+        assert_eq!(pressure_res.status, EvictSlotStatus::SkippedBusy);
+        assert_eq!(pressure_res.reason, "non_evictable_slot");
+
+        // 拓扑特权卸载：不在白名单内必须硬拒
+        let denied = vault.evict_slot_with_options(
+            "gemma_text",
+            1,
+            None,
+            true,
+            &["other_slot".to_string()],
+        );
+        assert_eq!(denied.status, EvictSlotStatus::SkippedBusy);
+        assert_eq!(denied.reason, "slot_not_in_allowed_topology_whitelist");
+
+        // 即使写入白名单，NEVER_TOPOLOGY_EVICT_SLOTS 也必须硬拒
+        let never_list = vec![
+            "vision_gemma_aux".to_string(),
+            "decision_student_cpu".to_string(),
+            "gemma_text".to_string(),
+        ];
+        let aux_res =
+            vault.evict_slot_with_options("vision_gemma_aux", 1, None, true, &never_list);
+        assert_eq!(aux_res.status, EvictSlotStatus::SkippedBusy);
+        assert_eq!(aux_res.reason, "non_evictable_slot");
+
+        let dec_res = vault.evict_slot_with_options(
+            "decision_student_cpu",
+            1,
+            None,
+            true,
+            &never_list,
+        );
+        assert_eq!(dec_res.status, EvictSlotStatus::SkippedBusy);
+        assert_eq!(dec_res.reason, "non_evictable_slot");
+
+        // 合法白名单内的 tier1 槽位允许拓扑特权卸载
+        let ok_res = vault.evict_slot_with_options("gemma_text", 1, None, true, &never_list);
+        assert_eq!(ok_res.status, EvictSlotStatus::Evicted);
     }
 }

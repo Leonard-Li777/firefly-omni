@@ -257,7 +257,7 @@ pub async fn delete_module_session_handler(
                 );
             }
             let wait_ms = query.wait_drain_ms.unwrap_or(3000);
-            match state.cpu_slot.drain(wait_ms).await {
+            match state.cpu_slot.hibernate(wait_ms).await {
                 Ok(drain_res) => (
                     StatusCode::OK,
                     Json(

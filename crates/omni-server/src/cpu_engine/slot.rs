@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 #[cfg(test)]
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, Notify};
 use tracing::{error, info, warn};
 
@@ -48,7 +48,7 @@ pub struct CpuSlot {
     // 单飞加载信道与并发排队计数
     load_tx: Arc<Mutex<Option<broadcast::Sender<Result<(), String>>>>>,
     wait_queue_count: Arc<AtomicUsize>,
-    model_dir: Option<PathBuf>,
+    model_dir: Arc<RwLock<Option<PathBuf>>>,
     // 注入 Panic 触发器（仅测试构建可用；生产构建不得存在可触发的 panic 注入点）
     #[cfg(test)]
     pub inject_panic: AtomicBool,
@@ -73,10 +73,7 @@ impl CpuSlot {
             SessionLifecycle::Unloaded
         };
 
-        let now_sec = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let now_ms = omni_core::monotonic_anchor_now_ms();
 
         Self {
             lifecycle: Arc::new(RwLock::new(initial_lifecycle)),
@@ -84,23 +81,55 @@ impl CpuSlot {
             active_tasks: Arc::new(AtomicUsize::new(0)),
             session_epoch: Arc::new(AtomicU64::new(1)),
             last_active_at: Arc::new(RwLock::new(Instant::now())),
-            last_active_timestamp: Arc::new(AtomicU64::new(now_sec)),
+            last_active_timestamp: Arc::new(AtomicU64::new(now_ms)),
             notify_drain: Arc::new(Notify::new()),
             circuit_breaker,
             generator: Arc::new(RwLock::new(None)),
             standalone_tokenizer: Arc::new(RwLock::new(None)),
             load_tx: Arc::new(Mutex::new(None)),
             wait_queue_count: Arc::new(AtomicUsize::new(0)),
-            model_dir,
+            model_dir: Arc::new(RwLock::new(model_dir)),
             #[cfg(test)]
             inject_panic: AtomicBool::new(false),
         }
     }
 
+    /// 返回单调锚定毫秒级最后活跃时间戳（供 OmniSessionVault LRU 排序）
+    pub fn last_active_ms(&self) -> u64 {
+        self.last_active_timestamp.load(Ordering::Relaxed)
+    }
+
+    /// 将当前 CpuSlot 桥接注册到全局 `OmniSessionVault` (`llm_pocket_cpu`, tier3, cpu, 380MB)
+    pub fn register_vault_slot(self: &Arc<Self>) {
+        let slot_inspect = Arc::clone(self);
+        let slot_evict = Arc::clone(self);
+        omni_core::ClosureVaultSlot::register(
+            "llm_pocket_cpu",
+            "tier3",
+            "cpu",
+            380,
+            move || {
+                let lc = slot_inspect
+                    .lifecycle
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let loaded = matches!(lc, SessionLifecycle::Ready | SessionLifecycle::Evicting);
+                let active = slot_inspect.active_tasks.load(Ordering::SeqCst);
+                (loaded, active)
+            },
+            move || slot_evict.try_evict_if_idle(),
+        );
+    }
+
     /// 获取状态快照（GET /v1/health 消费）
     pub fn get_snapshot(&self) -> CpuSessionSnapshot {
-        let lifecycle = self.lifecycle.read().unwrap().clone();
-        let admission = *self.admission.read().unwrap();
+        let lifecycle = self
+            .lifecycle
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let admission = *self.admission.read().unwrap_or_else(|e| e.into_inner());
         let active_tasks = self.active_tasks.load(Ordering::SeqCst);
         let session_epoch = self.session_epoch.load(Ordering::SeqCst);
         let last_active = self.last_active_timestamp.load(Ordering::Relaxed);
@@ -120,36 +149,55 @@ impl CpuSlot {
         }
     }
 
-    /// 尝试准入任务并获取租约守卫
+    /// 尝试准入任务并获取租约守卫（同锁临界区核验；Evicting/Loading 期间有界等待复位/发布）
     pub fn try_begin_task(&self) -> Result<ActiveTaskGuard, (StatusCode, &'static str)> {
-        let admission = *self.admission.read().unwrap();
-        if admission != AdmissionState::Accepting {
-            return Err((StatusCode::SERVICE_UNAVAILABLE, "ENGINE_NOT_READY"));
-        }
+        let deadline = Instant::now() + Duration::from_millis(150);
+        loop {
+            // 统一锁序：先 lifecycle 再 admission，防止与 Evicting 切态竞态
+            let lc_guard = self.lifecycle.read().map_err(|_| {
+                (StatusCode::INTERNAL_SERVER_ERROR, "ENGINE_FAILED")
+            })?;
+            let adm_guard = self.admission.read().map_err(|_| {
+                (StatusCode::INTERNAL_SERVER_ERROR, "ENGINE_FAILED")
+            })?;
 
-        let lifecycle = self.lifecycle.read().unwrap().clone();
-        match lifecycle {
-            SessionLifecycle::Ready => {
-                // 热态推理内存门限核验 (512MB)
-                if let Err(_) = preflight_hot_infer() {
-                    return Err((StatusCode::SERVICE_UNAVAILABLE, "LOW_MEMORY"));
-                }
-                self.touch_active();
-                let epoch = self.session_epoch.load(Ordering::SeqCst);
-                Ok(ActiveTaskGuard::new(
-                    Arc::clone(&self.active_tasks),
-                    Arc::clone(&self.notify_drain),
-                    epoch,
-                ))
+            if *adm_guard != AdmissionState::Accepting {
+                return Err((StatusCode::SERVICE_UNAVAILABLE, "ENGINE_NOT_READY"));
             }
-            SessionLifecycle::Failed(ref reason) => {
-                if reason == "CRASH_LOOP" {
-                    Err((StatusCode::INTERNAL_SERVER_ERROR, "ENGINE_CRASHED"))
-                } else {
-                    Err((StatusCode::INTERNAL_SERVER_ERROR, "ENGINE_FAILED"))
+
+            match &*lc_guard {
+                SessionLifecycle::Ready => {
+                    if preflight_hot_infer().is_err() {
+                        return Err((StatusCode::SERVICE_UNAVAILABLE, "LOW_MEMORY"));
+                    }
+                    let epoch = self.session_epoch.load(Ordering::SeqCst);
+                    let guard = ActiveTaskGuard::new(
+                        Arc::clone(&self.active_tasks),
+                        Arc::clone(&self.notify_drain),
+                        epoch,
+                    );
+                    drop(adm_guard);
+                    drop(lc_guard);
+                    self.touch_active();
+                    return Ok(guard);
                 }
+                SessionLifecycle::Evicting | SessionLifecycle::Loading => {
+                    drop(adm_guard);
+                    drop(lc_guard);
+                    if Instant::now() >= deadline {
+                        return Err((StatusCode::SERVICE_UNAVAILABLE, "MODEL_UNLOADED"));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                SessionLifecycle::Failed(reason) => {
+                    if reason == "CRASH_LOOP" {
+                        return Err((StatusCode::INTERNAL_SERVER_ERROR, "ENGINE_CRASHED"));
+                    } else {
+                        return Err((StatusCode::INTERNAL_SERVER_ERROR, "ENGINE_FAILED"));
+                    }
+                }
+                _ => return Err((StatusCode::SERVICE_UNAVAILABLE, "MODEL_UNLOADED")),
             }
-            _ => Err((StatusCode::SERVICE_UNAVAILABLE, "MODEL_UNLOADED")),
         }
     }
 
@@ -157,11 +205,8 @@ impl CpuSlot {
         if let Ok(mut t) = self.last_active_at.write() {
             *t = Instant::now();
         }
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        self.last_active_timestamp.store(now, Ordering::Relaxed);
+        self.last_active_timestamp
+            .store(omni_core::monotonic_anchor_now_ms(), Ordering::Relaxed);
     }
 
     /// 显式预热或单飞按需加载 (POST /v1/engines/cpu/session)
@@ -280,20 +325,26 @@ impl CpuSlot {
             }
         }
 
-        *self.lifecycle.write().unwrap() = SessionLifecycle::Loading;
-        let epoch = self.session_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        let target_dir = {
+            let dir_guard = self.model_dir.read().unwrap_or_else(|e| e.into_inner());
+            dir_guard.clone()
+        };
+        let start_epoch = {
+            let mut lc = self.lifecycle.write().unwrap_or_else(|e| e.into_inner());
+            *lc = SessionLifecycle::Loading;
+            self.session_epoch.fetch_add(1, Ordering::SeqCst) + 1
+        };
         let boot_id = get_os_boot_id();
         let pid = std::process::id();
 
         // 写入 .inflight 崩溃标记
-        let _ = self.circuit_breaker.write_inflight(pid, &boot_id, epoch);
+        let _ = self.circuit_breaker.write_inflight(pid, &boot_id, start_epoch);
 
-        // 加载模型与分词器 (受控 1~4 线程)，阻塞权重加载下沉 spawn_blocking 避免阻塞 Tokio worker
+        // 加载模型与分词器 (受控 1~4 线程)，阻塞权重加载下沉 spawn_blocking（锁外加载）
         let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
         let num_threads = std::cmp::min(std::cmp::max(cpus.saturating_sub(1), 1), 4);
-        let gen: Arc<dyn CpuGenerator> = match self.model_dir.as_ref() {
-            Some(dir) => {
-                let dir_owned = dir.clone();
+        let gen: Arc<dyn CpuGenerator> = match target_dir.clone() {
+            Some(dir_owned) => {
                 match tokio::task::spawn_blocking(move || {
                     PocketCpuGenerator::load_from_dir(&dir_owned, num_threads)
                 })
@@ -302,13 +353,15 @@ impl CpuSlot {
                     Ok(Ok(g)) => Arc::new(g),
                     Ok(Err(e)) => {
                         self.circuit_breaker.remove_inflight();
-                        *self.lifecycle.write().unwrap() = SessionLifecycle::Failed(e.clone());
+                        *self.lifecycle.write().unwrap_or_else(|p| p.into_inner()) =
+                            SessionLifecycle::Failed(e.clone());
                         return Err(e);
                     }
                     Err(join_err) => {
                         let msg = format!("Pocket CPU 加载任务异常: {}", join_err);
                         self.circuit_breaker.remove_inflight();
-                        *self.lifecycle.write().unwrap() = SessionLifecycle::Failed(msg.clone());
+                        *self.lifecycle.write().unwrap_or_else(|p| p.into_inner()) =
+                            SessionLifecycle::Failed(msg.clone());
                         return Err(msg);
                     }
                 }
@@ -316,19 +369,283 @@ impl CpuSlot {
             None => {
                 // 模型未配置/未挂载：确定性失败，严禁以测试桩冒充就绪
                 self.circuit_breaker.remove_inflight();
-                *self.lifecycle.write().unwrap() =
+                *self.lifecycle.write().unwrap_or_else(|p| p.into_inner()) =
                     SessionLifecycle::Failed("MODEL_UNMOUNTED".to_string());
                 return Err("MODEL_UNMOUNTED: CPU 模型目录未挂载".to_string());
             }
         };
 
-        *self.generator.write().unwrap() = Some(Arc::clone(&gen));
-        *self.standalone_tokenizer.write().unwrap() = Some(Arc::clone(&gen));
-        *self.lifecycle.write().unwrap() = SessionLifecycle::Ready;
-        *self.admission.write().unwrap() = AdmissionState::Accepting;
+        // 短写锁复核发布：若在途期间 session_epoch 变更（如 refresh_mount_dir / 并发卸载），
+        // 严禁把旧代会话发布为 Ready，必须复位 Unloaded 并向 load_tx 广播 Err("LOAD_SUPERSEDED")。
+        let superseded = {
+            let mut lc = self.lifecycle.write().unwrap_or_else(|e| e.into_inner());
+            let current_dir = self.model_dir.read().unwrap_or_else(|e| e.into_inner()).clone();
+            if self.session_epoch.load(Ordering::SeqCst) != start_epoch || current_dir != target_dir {
+                if matches!(*lc, SessionLifecycle::Loading) {
+                    *lc = if current_dir.is_none() {
+                        SessionLifecycle::Failed("MODEL_UNMOUNTED".to_string())
+                    } else {
+                        SessionLifecycle::Unloaded
+                    };
+                }
+                true
+            } else {
+                *self.generator.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&gen));
+                *self.standalone_tokenizer.write().unwrap_or_else(|e| e.into_inner()) =
+                    Some(Arc::clone(&gen));
+                *lc = SessionLifecycle::Ready;
+                *self.admission.write().unwrap_or_else(|e| e.into_inner()) =
+                    AdmissionState::Accepting;
+                false
+            }
+        };
+
+        if superseded {
+            // 锁外析构过期会话
+            let _ = gen.drop_session();
+            drop(gen);
+            self.circuit_breaker.remove_inflight();
+            warn!(
+                "Pocket CPU preheat 被并发目录切换/卸载取代 (start_epoch={})，复位 Unloaded 并广播 Err",
+                start_epoch
+            );
+            return Err("LOAD_SUPERSEDED: 模型挂载目录或会话代际已在加载期间变更".to_string());
+        }
+
         self.touch_active();
-        info!("Pocket CPU Session 已成功进入 Ready 状态 (epoch: {})", epoch);
+        info!("Pocket CPU Session 已成功进入 Ready 状态 (epoch: {})", start_epoch);
         Ok(())
+    }
+
+    /// 非破坏性空闲休眠卸载（供 OmniSessionVault 与 DELETE /v1/modules/pocket-cpu-int8-onnx/session 调用）：
+    /// - 写锁切 `Evicting` 并校验 `active_tasks == 0`，取出 `generator`；
+    /// - 锁外执行 `gen.drop_session()` 并挂载 `Drop` RAII 守卫：
+    ///   - 正常返回 `true`：置 `Unloaded`、递增 `session_epoch`、CAS 保留 `Accepting`（不覆盖 `Draining`/`Closed`）；
+    ///   - 返回 `false`：放回 `Arc` 复位 `Ready`、不增 `session_epoch`、返 `Err(1)` (`SkippedBusy`)；
+    ///   - 发生 panic 或锁中毒：置 `Failed`、清 `generator`、绝不回落 `Accepting`。
+    pub fn try_evict_if_idle(&self) -> Result<bool, usize> {
+        let taken: Arc<dyn CpuGenerator> = {
+            let mut lc = match self.lifecycle.write() {
+                Ok(g) => g,
+                Err(poisoned) => {
+                    let mut g = poisoned.into_inner();
+                    *g = SessionLifecycle::Failed("LIFECYCLE_LOCK_POISONED".to_string());
+                    if let Ok(mut gen_g) = self.generator.write() {
+                        *gen_g = None;
+                    }
+                    if let Ok(mut adm) = self.admission.write() {
+                        *adm = AdmissionState::Closed;
+                    }
+                    return Err(0);
+                }
+            };
+            if !matches!(*lc, SessionLifecycle::Ready) {
+                return Ok(false);
+            }
+            let active = self.active_tasks.load(Ordering::SeqCst);
+            if active > 0 {
+                return Err(active);
+            }
+            let gen_opt = match self.generator.write() {
+                Ok(mut g) => g.take(),
+                Err(poisoned) => {
+                    let mut g = poisoned.into_inner();
+                    *g = None;
+                    *lc = SessionLifecycle::Failed("GENERATOR_LOCK_POISONED".to_string());
+                    if let Ok(mut adm) = self.admission.write() {
+                        *adm = AdmissionState::Closed;
+                    }
+                    return Err(0);
+                }
+            };
+            let Some(gen_arc) = gen_opt else {
+                *lc = SessionLifecycle::Unloaded;
+                return Ok(false);
+            };
+            *lc = SessionLifecycle::Evicting;
+            gen_arc
+        };
+
+        struct CpuSlotEvictGuard<'a> {
+            slot: &'a CpuSlot,
+            committed: bool,
+        }
+        impl Drop for CpuSlotEvictGuard<'_> {
+            fn drop(&mut self) {
+                if self.committed {
+                    return;
+                }
+                // 异常 unwind / panic 路径：严禁回落 Accepting，必须置 Failed 并清空 generator
+                error!("CpuSlot 卸载守卫触发异常恢复：置 Failed 并封闭准入，禁止静默回落 Accepting");
+                let mut lc = self
+                    .slot
+                    .lifecycle
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner());
+                *lc = SessionLifecycle::Failed("EVICT_PANIC_OR_POISONED".to_string());
+                let mut gen_g = self
+                    .slot
+                    .generator
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner());
+                *gen_g = None;
+                let mut adm = self
+                    .slot
+                    .admission
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner());
+                *adm = AdmissionState::Closed;
+                self.slot.circuit_breaker.remove_inflight();
+            }
+        }
+
+        let mut guard = CpuSlotEvictGuard {
+            slot: self,
+            committed: false,
+        };
+
+        // 锁外执行底层会话释放
+        let dropped = taken.drop_session();
+
+        // 复核锁健康并提交状态
+        let lc_res = self.lifecycle.write();
+        let gen_res = self.generator.write();
+        let adm_res = self.admission.write();
+        if lc_res.is_err() || gen_res.is_err() || adm_res.is_err() {
+            // 锁中毒路径：交由 guard Drop（或直接置 Failed + Closed）
+            return Err(0);
+        }
+        let mut lc = lc_res.unwrap();
+        let mut gen_g = gen_res.unwrap();
+        let adm = adm_res.unwrap();
+
+        if dropped {
+            // 仅当未进入 Draining/Closed 时保持既有准入态（不覆盖 Draining/Closed）
+            let _ = *adm;
+            if matches!(*lc, SessionLifecycle::Evicting) {
+                *lc = SessionLifecycle::Unloaded;
+            }
+            drop(adm);
+            drop(gen_g);
+            drop(lc);
+            drop(taken);
+            omni_core::reclaim_os_memory();
+            self.circuit_breaker.remove_inflight();
+            self.session_epoch.fetch_add(1, Ordering::SeqCst);
+            guard.committed = true;
+            Ok(true)
+        } else {
+            // drop_session 返回 false（正忙或拒释）：放回 Arc 复位 Ready，不增 epoch，不覆盖 Draining/Closed
+            *gen_g = Some(taken);
+            if matches!(*lc, SessionLifecycle::Evicting) {
+                *lc = SessionLifecycle::Ready;
+            }
+            let _ = *adm;
+            guard.committed = true;
+            Err(1)
+        }
+    }
+
+    /// 休眠式卸载（供 `DELETE /v1/modules/pocket-cpu-int8-onnx/session` 调用）：
+    /// 有界等待在途任务清零后执行 `try_evict_if_idle()`，保持 `AdmissionState::Accepting` 以便后续按需重新预热。
+    pub async fn hibernate(
+        &self,
+        wait_drain_ms: u64,
+    ) -> Result<SessionDrainResponse, (StatusCode, String)> {
+        let start = Instant::now();
+        let timeout = Duration::from_millis(wait_drain_ms);
+        let mut drained = false;
+
+        loop {
+            if self.active_tasks.load(Ordering::SeqCst) == 0 {
+                drained = true;
+                break;
+            }
+            if start.elapsed() >= timeout {
+                warn!(
+                    "Hibernate 排空超时 ({}ms)，当前仍有 {} 个任务在途",
+                    wait_drain_ms,
+                    self.active_tasks.load(Ordering::SeqCst)
+                );
+                break;
+            }
+            tokio::select! {
+                _ = self.notify_drain.notified() => {},
+                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+        }
+
+        match self.try_evict_if_idle() {
+            Ok(evicted) => Ok(SessionDrainResponse {
+                ok: true,
+                lifecycle: self
+                    .lifecycle
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone(),
+                drained,
+                released_bytes: if evicted { ESTIMATED_RESIDENT_BYTES } else { 0 },
+            }),
+            Err(busy) => Ok(SessionDrainResponse {
+                ok: false,
+                lifecycle: self
+                    .lifecycle
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone(),
+                drained: busy == 0,
+                released_bytes: 0,
+            }),
+        }
+    }
+
+    /// 热切槽挂载目录刷新（供 `/api/v1/assets/reload` 调用）：
+    /// - 无论当前是否 Ready，只要目录变更即递增 `session_epoch`（使在途 `preheat` 失效复位 `Unloaded` 并广播 `Err`）；
+    /// - 清空 `standalone_tokenizer`；
+    /// - 若当前 `Ready` 且目录变更，先执行休眠卸载释放旧目录权重句柄。
+    pub fn refresh_mount_dir(&self, new_dir: Option<PathBuf>) -> bool {
+        let changed = {
+            let mut dir_g = self.model_dir.write().unwrap_or_else(|e| e.into_inner());
+            if *dir_g != new_dir {
+                *dir_g = new_dir.clone();
+                true
+            } else {
+                false
+            }
+        };
+
+        // 无论目录是否变更，刷新均清理独立分词器缓存避免读到旧挂载目录分词器
+        *self
+            .standalone_tokenizer
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+
+        if !changed {
+            return false;
+        }
+
+        // 先递增 session_epoch，确保在途 preheat 写回阶段必定触发 LOAD_SUPERSEDED
+        self.session_epoch.fetch_add(1, Ordering::SeqCst);
+
+        let cur_lc = self
+            .lifecycle
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if matches!(cur_lc, SessionLifecycle::Ready) {
+            let _ = self.try_evict_if_idle();
+        }
+
+        let mut lc = self.lifecycle.write().unwrap_or_else(|e| e.into_inner());
+        if new_dir.is_none() {
+            if !matches!(*lc, SessionLifecycle::Loading | SessionLifecycle::Draining) {
+                *lc = SessionLifecycle::Failed("MODEL_UNMOUNTED".to_string());
+            }
+        } else if matches!(*lc, SessionLifecycle::Failed(ref r) if r == "MODEL_UNMOUNTED") {
+            *lc = SessionLifecycle::Unloaded;
+        }
+
+        true
     }
 
     /// 资源销毁与排空 (DELETE /v1/engines/cpu/session?wait_drain_ms=N)
@@ -415,11 +732,11 @@ impl CpuSlot {
         let tok_gen: Arc<dyn CpuGenerator> =
             if let Some(gen) = self.generator.read().unwrap().as_ref() {
                 Arc::clone(gen)
-            } else if let Some(dir) = self.model_dir.as_ref() {
+            } else if let Some(dir) = self.model_dir.read().unwrap_or_else(|e| e.into_inner()).clone() {
                 // 惰性装载：只加载分词器，绝不隐式加载模型；装载失败必须显式报未就绪
                 let mut guard = self.standalone_tokenizer.write().unwrap();
                 if guard.is_none() {
-                    if let Some(tok) = PocketCpuGenerator::load_tokenizer_only(dir) {
+                    if let Some(tok) = PocketCpuGenerator::load_tokenizer_only(&dir) {
                         *guard = Some(Arc::new(PocketCpuGenerator::new_with_tokenizer(tok)));
                     }
                 }
@@ -519,5 +836,137 @@ impl CpuSlot {
         *slot.lifecycle.write().unwrap() = SessionLifecycle::Ready;
         *slot.admission.write().unwrap() = AdmissionState::Accepting;
         slot
+    }
+
+    #[cfg(test)]
+    pub fn new_test_with_custom_generator(
+        run_dir: Option<PathBuf>,
+        gen: Arc<dyn CpuGenerator>,
+    ) -> Self {
+        let slot = Self::new(run_dir, Some(PathBuf::from("/tmp/test-cpu-model")));
+        *slot.generator.write().unwrap() = Some(Arc::clone(&gen));
+        *slot.standalone_tokenizer.write().unwrap() = Some(gen);
+        *slot.lifecycle.write().unwrap() = SessionLifecycle::Ready;
+        *slot.admission.write().unwrap() = AdmissionState::Accepting;
+        slot
+    }
+}
+
+#[cfg(test)]
+mod fault_injection_tests {
+    use super::*;
+    use crate::cpu_engine::types::FinishReason;
+
+    struct FaultGen {
+        drop_result: bool,
+        panic_on_drop: bool,
+    }
+
+    impl CpuGenerator for FaultGen {
+        fn model_id(&self) -> &str {
+            "fault-test-gen"
+        }
+        fn tokenize(&self, _text: &str) -> Result<Vec<u32>, String> {
+            Ok(vec![1])
+        }
+        fn decode(&self, _tokens: &[u32]) -> Result<String, String> {
+            Ok("ok".to_string())
+        }
+        fn generate(
+            &self,
+            _prompt_tokens: &[u32],
+            _config: &CpuGeneratorConfig,
+            _cancel: &AtomicBool,
+        ) -> Result<GenerationOutput, String> {
+            Ok(GenerationOutput {
+                completion_tokens: vec![1],
+                text: "ok".to_string(),
+                finish_reason: FinishReason::Stop,
+                prompt_tokens_count: 1,
+                completion_tokens_count: 1,
+            })
+        }
+        fn drop_session(&self) -> bool {
+            if self.panic_on_drop {
+                panic!("injected drop_session panic");
+            }
+            self.drop_result
+        }
+    }
+
+    #[test]
+    fn test_cpu_slot_drop_session_false_restores_ready_and_accepting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let slot = CpuSlot::new_test_with_custom_generator(
+            Some(tmp.path().to_path_buf()),
+            Arc::new(FaultGen {
+                drop_result: false,
+                panic_on_drop: false,
+            }),
+        );
+        let epoch_before = slot.get_snapshot().session_epoch;
+        let res = slot.try_evict_if_idle();
+        assert_eq!(res, Err(1), "drop_session()==false 应返回 SkippedBusy(Err(1))");
+        let snap = slot.get_snapshot();
+        assert_eq!(snap.lifecycle, SessionLifecycle::Ready, "必须复位 Ready");
+        assert_eq!(snap.admission, AdmissionState::Accepting, "必须保持 Accepting");
+        assert_eq!(snap.session_epoch, epoch_before, "失败卸载不得递增 session_epoch");
+        assert!(slot.generator.read().unwrap().is_some(), "generator Arc 必须放回");
+    }
+
+    #[test]
+    fn test_cpu_slot_drop_session_panic_marks_failed_and_closes_admission() {
+        let tmp = tempfile::tempdir().unwrap();
+        let slot = CpuSlot::new_test_with_custom_generator(
+            Some(tmp.path().to_path_buf()),
+            Arc::new(FaultGen {
+                drop_result: true,
+                panic_on_drop: true,
+            }),
+        );
+        let panic_res = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let _ = slot.try_evict_if_idle();
+        }));
+        assert!(panic_res.is_err(), "注入 panic 应发生 unwind");
+        let snap = slot.get_snapshot();
+        assert!(
+            matches!(snap.lifecycle, SessionLifecycle::Failed(_)),
+            "panic 守卫必须置 Failed，实际: {:?}",
+            snap.lifecycle
+        );
+        assert_eq!(
+            snap.admission,
+            AdmissionState::Closed,
+            "panic 后严禁回落 Accepting"
+        );
+        assert!(
+            slot.generator.read().unwrap().is_none(),
+            "panic 后必须清空 generator"
+        );
+    }
+
+    #[test]
+    fn test_cpu_slot_refresh_mount_dir_bumps_epoch_and_clears_tokenizer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let slot = CpuSlot::new_test_with_custom_generator(
+            Some(tmp.path().to_path_buf()),
+            Arc::new(FaultGen {
+                drop_result: true,
+                panic_on_drop: false,
+            }),
+        );
+        let epoch_before = slot.get_snapshot().session_epoch;
+        let changed = slot.refresh_mount_dir(Some(PathBuf::from("/tmp/new-cpu-model")));
+        assert!(changed);
+        let snap = slot.get_snapshot();
+        assert!(
+            snap.session_epoch > epoch_before,
+            "目录变更必须递增 session_epoch"
+        );
+        assert_eq!(snap.lifecycle, SessionLifecycle::Unloaded);
+        assert!(
+            slot.standalone_tokenizer.read().unwrap().is_none(),
+            "目录变更必须清空 standalone_tokenizer"
+        );
     }
 }

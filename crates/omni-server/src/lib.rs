@@ -650,10 +650,19 @@ async fn assets_reload_handler(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let _single_flight = ASSETS_RELOAD_LOCK.lock().await;
     let omw = state.omw.clone();
+    let cpu_slot = state.cpu_slot.clone();
+    let m5_mgr = state.m5.clone();
+    let moss_mgr = state.moss.clone();
     let profile = state.config.lock().unwrap().embedding_profile.clone();
     let lang_opt = query.lang.clone();
     let res = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, omni_pro::PipelineError> {
         omni_core::plugin_dir::invalidate_mount_cache();
+        let resolved_cpu_dir = omni_core::plugin_dir::resolve_mounted_dir("pocket-cpu-int8-onnx")
+            .ok()
+            .flatten();
+        cpu_slot.refresh_mount_dir(resolved_cpu_dir);
+        m5_mgr.reset_unload_guard();
+        moss_mgr.reset_unload_guard();
         let closure = omw.build_visual_semantic_closure().map_err(|e| {
             omni_pro::PipelineError::MissingAsset(format!("语义库闭包构建失败: {e}"))
         })?;
@@ -1937,6 +1946,13 @@ async fn start_server_inner(
         status_broadcast,
         shutdown_tx,
     };
+
+    // 将 7 槽位及既有视觉/音频/决策/生成会话统一注册至全局 OmniSessionVault（幂等）
+    omni_pro::vision::register_vision_vault_slots();
+    state.cpu_slot.register_vault_slot();
+    state.m5.register_vault_slot();
+    state.moss.register_vault_slot();
+    routes::decision::decision_manager().register_vault_slot();
 
     // Spec §2.1 & Spec §2 S3/S4：复用单条 30s 后台定时协程（0 新增 OS 线程）：
     // 1) 回收空闲超时（45s）的主库只读 SQLite 连接，确保 Windows 文件句柄主动 Drop；
@@ -3327,6 +3343,7 @@ fn run_vision_pipeline_on_image_inner(
                 char_count: 0,
                 has_large_title: false,
                 state: ocr_state,
+                no_text_fingerprint: None,
             };
             let mut ctx = match media_domain {
                 omni_pro::vision::MediaDomain::Image => omni_pro::vision::VisionRequestContext::for_image(

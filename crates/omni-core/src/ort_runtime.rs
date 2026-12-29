@@ -2896,6 +2896,7 @@ struct WatchdogState<T> {
 pub struct GenericWatchdog<T> {
     timeout: Option<Duration>,
     created_at: Instant,
+    base_unix_ms: u64,
     last_accessed_ms: Arc<AtomicI64>,
     state: Arc<RwLock<WatchdogState<T>>>,
     loader: Arc<dyn Fn() -> Option<T> + Send + Sync>,
@@ -2914,6 +2915,7 @@ impl<T: Send + Sync + 'static> GenericWatchdog<T> {
         F: Fn() -> Option<T> + Send + Sync + 'static,
     {
         let created_at = Instant::now();
+        let base_unix_ms = crate::session_vault::monotonic_anchor_now_ms();
         let last_accessed_ms = Arc::new(AtomicI64::new(0));
         let state = Arc::new(RwLock::new(WatchdogState { item: None }));
         let stop_signal = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
@@ -2984,6 +2986,7 @@ impl<T: Send + Sync + 'static> GenericWatchdog<T> {
         Self {
             timeout: Some(timeout),
             created_at,
+            base_unix_ms,
             last_accessed_ms,
             state,
             loader: Arc::new(loader),
@@ -3003,6 +3006,7 @@ impl<T: Send + Sync + 'static> GenericWatchdog<T> {
         Self {
             timeout,
             created_at: Instant::now(),
+            base_unix_ms: crate::session_vault::monotonic_anchor_now_ms(),
             last_accessed_ms: Arc::new(AtomicI64::new(0)),
             state: Arc::new(RwLock::new(WatchdogState { item: None })),
             loader: Arc::new(loader),
@@ -3044,6 +3048,17 @@ impl<T: Send + Sync + 'static> GenericWatchdog<T> {
     pub fn get_if_loaded(&self) -> Option<Arc<T>> {
         let guard = self.state.try_read().ok()?;
         guard.item.as_ref().map(Arc::clone)
+    }
+
+    /// 返回单调锚定的最后访问 Unix 毫秒时间戳（真 LRU 排序真源）：
+    /// - 未加载时返回 `0`（未加载哨兵，升序驱逐前由 `state === 'ready'` 过滤）；
+    /// - 已加载时以 `i128` 叠加 `base_unix_ms + offset` 并下限钳制为 `1`，杜绝负偏移无符号回绕。
+    pub fn last_used_unix_ms(&self) -> u64 {
+        if !self.is_loaded_fast() {
+            return 0;
+        }
+        let offset = self.last_accessed_ms.load(Ordering::Acquire);
+        ((self.base_unix_ms as i128) + (offset as i128)).max(1) as u64
     }
 
     /// 无锁查询当前是否处于已装载状态

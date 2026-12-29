@@ -7,8 +7,10 @@
 //! - DELETE /api/v1/vector/delete: 批量删除特征向量 (同步清理四槽位)。
 
 use axum::{
+    body::Body,
     extract::State,
-    http::StatusCode,
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
     Json,
 };
 use omni_pro::text::TextEmbedder;
@@ -16,6 +18,95 @@ use serde::{Deserialize, Serialize};
 use std::time::Instant;
 
 use crate::AppState;
+
+/// FFV1 二进制向量流内容类型（Spec §2.4.2 / §3.2 / AC-4）
+pub const FFV1_CONTENT_TYPE: &str = "application/x-firefly-f32vec";
+pub const FFV1_MAGIC: &[u8; 4] = b"FFV1";
+pub const FFV1_VERSION: u16 = 1;
+pub const FFV1_FLAGS: u16 = 0;
+/// 未命中哨兵（0..=15 为合法命中 encoder_id，0 保留给 Unknown/Legacy，16..=254 显式拒绝）
+pub const FFV1_ENCODER_MISSING: u8 = 0xFF;
+pub const FFV1_MAX_ENCODER_ID: u8 = 15;
+
+/// 检测请求 Accept 头是否协商 FFV1 二进制向量流
+pub fn accepts_ffv1(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_ascii_lowercase().contains(FFV1_CONTENT_TYPE))
+        .unwrap_or(false)
+}
+
+/// 将按请求序排列的向量结果编码为小端序 FFV1 二进制帧：
+/// `[0..16)` Header (`"FFV1"`, `version=1: u16`, `flags=0: u16`, `N: u32`, `D: u32`) +
+/// `[16..16+N)` `encoder_ids: u8[N]` (`0xFF` = miss, `0..=15` = hit) +
+/// `0..3B` 4 字节对齐零填充 + `hit_count * D * 4` 字节小端序 `f32`。
+pub fn encode_ffv1(dim: u32, items: &[Option<(u8, &[f32])>]) -> anyhow::Result<Vec<u8>> {
+    let n = u32::try_from(items.len())
+        .map_err(|_| anyhow::anyhow!("FFV1 requested_count overflow"))?;
+    let mut hit_count: usize = 0;
+    for (idx, item) in items.iter().enumerate() {
+        if let Some((enc_id, vec)) = item {
+            if *enc_id > FFV1_MAX_ENCODER_ID {
+                anyhow::bail!(
+                    "FFV1 invalid encoder_id {} at index {} (allowed 0..=15 or 0xFF miss)",
+                    enc_id,
+                    idx
+                );
+            }
+            if vec.len() != dim as usize {
+                anyhow::bail!(
+                    "FFV1 vector dim mismatch at index {}: expected {}, got {}",
+                    idx,
+                    dim,
+                    vec.len()
+                );
+            }
+            if let Some(&bad) = vec.iter().find(|v| !v.is_finite()) {
+                anyhow::bail!("FFV1 non-finite float ({bad}) at index {idx}");
+            }
+            hit_count += 1;
+        }
+    }
+
+    let meta_len = 16usize + items.len();
+    let pad = (4 - (meta_len % 4)) % 4;
+    let payload_bytes = hit_count
+        .checked_mul(dim as usize)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| anyhow::anyhow!("FFV1 payload byte size overflow"))?;
+    let total_bytes = meta_len
+        .checked_add(pad)
+        .and_then(|v| v.checked_add(payload_bytes))
+        .ok_or_else(|| anyhow::anyhow!("FFV1 total byte size overflow"))?;
+
+    let mut out = Vec::with_capacity(total_bytes);
+    out.extend_from_slice(FFV1_MAGIC);
+    out.extend_from_slice(&FFV1_VERSION.to_le_bytes());
+    out.extend_from_slice(&FFV1_FLAGS.to_le_bytes());
+    out.extend_from_slice(&n.to_le_bytes());
+    out.extend_from_slice(&dim.to_le_bytes());
+
+    for item in items {
+        match item {
+            Some((enc_id, _)) => out.push(*enc_id),
+            None => out.push(FFV1_ENCODER_MISSING),
+        }
+    }
+    for _ in 0..pad {
+        out.push(0u8);
+    }
+    for item in items {
+        if let Some((_, vec)) = item {
+            for &v in *vec {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+    }
+
+    debug_assert_eq!(out.len(), total_bytes);
+    Ok(out)
+}
 
 /// 单个向量条目
 #[derive(Debug, Clone, Deserialize)]
@@ -168,33 +259,96 @@ pub struct VectorDeleteResponse {
 }
 
 /// 批量按指纹与维度读取反量化向量: POST /api/v1/vector/get
+/// 支持 `Accept: application/x-firefly-f32vec` 协商返回零拷贝 FFV1 二进制流（仅 `include_vectors == true`）。
 pub async fn vector_get_handler(
+    headers: HeaderMap,
     State(state): State<AppState>,
     Json(req): Json<VectorGetRequest>,
-) -> Result<Json<VectorGetResponse>, (StatusCode, Json<VectorGetResponse>)> {
+) -> Response {
     if req.dim != 256 && req.dim != 384 && req.dim != 512 && req.dim != 768 {
-        return Err((
+        return (
             StatusCode::BAD_REQUEST,
             Json(VectorGetResponse {
                 vectors: Vec::new(),
                 count: 0,
                 error: Some(format!("不支持的向量维度: {} (仅支持 256, 384, 512, 768)", req.dim)),
             }),
-        ));
+        )
+            .into_response();
     }
 
+    let want_ffv1 = req.include_vectors && accepts_ffv1(&headers);
+
     if req.file_fingerprints.is_empty() {
-        return Ok(Json(VectorGetResponse {
-            vectors: Vec::new(),
-            count: 0,
-            error: None,
-        }));
+        if want_ffv1 {
+            if let Ok(bytes) = encode_ffv1(req.dim as u32, &[]) {
+                return Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, HeaderValue::from_static(FFV1_CONTENT_TYPE))
+                    .body(Body::from(bytes))
+                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            }
+        }
+        return (
+            StatusCode::OK,
+            Json(VectorGetResponse {
+                vectors: Vec::new(),
+                count: 0,
+                error: None,
+            }),
+        )
+            .into_response();
     }
 
     let vector_engine = state.vector.clone();
     let dim = req.dim;
     let fps = req.file_fingerprints;
     let include_vectors = req.include_vectors;
+
+    if want_ffv1 {
+        let result = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
+            let mut entries: Vec<Option<(u8, Vec<f32>)>> = Vec::with_capacity(fps.len());
+            for fp in fps {
+                if let Some((vec, enc)) = vector_engine.get_vector_entry(&fp, dim) {
+                    entries.push(Some((enc, vec)));
+                } else {
+                    entries.push(None);
+                }
+            }
+            let refs: Vec<Option<(u8, &[f32])>> = entries
+                .iter()
+                .map(|e| e.as_ref().map(|(enc, v)| (*enc, v.as_slice())))
+                .collect();
+            encode_ffv1(dim as u32, &refs)
+        })
+        .await;
+
+        return match result {
+            Ok(Ok(bytes)) => Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, HeaderValue::from_static(FFV1_CONTENT_TYPE))
+                .body(Body::from(bytes))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+            Ok(Err(err)) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(VectorGetResponse {
+                    vectors: Vec::new(),
+                    count: 0,
+                    error: Some(format!("FFV1 encode failed: {err}")),
+                }),
+            )
+                .into_response(),
+            Err(join_err) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(VectorGetResponse {
+                    vectors: Vec::new(),
+                    count: 0,
+                    error: Some(format!("Task execution panic: {join_err}")),
+                }),
+            )
+                .into_response(),
+        };
+    }
 
     let result = tokio::task::spawn_blocking(move || {
         let mut items = Vec::with_capacity(fps.len());
@@ -223,20 +377,25 @@ pub async fn vector_get_handler(
     match result {
         Ok(vectors) => {
             let count = vectors.len();
-            Ok(Json(VectorGetResponse {
-                vectors,
-                count,
-                error: None,
-            }))
+            (
+                StatusCode::OK,
+                Json(VectorGetResponse {
+                    vectors,
+                    count,
+                    error: None,
+                }),
+            )
+                .into_response()
         }
-        Err(join_err) => Err((
+        Err(join_err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(VectorGetResponse {
                 vectors: Vec::new(),
                 count: 0,
                 error: Some(format!("Task execution panic: {join_err}")),
             }),
-        )),
+        )
+            .into_response(),
     }
 }
 
@@ -951,9 +1110,11 @@ pub struct BatchEmbedTextResponse {
 /// 3. 当 profile == "gemma_unified" 或 dim 为 256/512/1024 时：路由至 OmniVisionEngine::encode_gemma_text，执行 MRL 截断与强制 L2 归一化；
 /// 4. 杜绝阻塞事件循环，使用 tokio::task::spawn_blocking 并在批量 > 1000 时进行硬安全截断。
 pub async fn batch_embed_text_handler(
+    headers: HeaderMap,
     Json(req): Json<BatchEmbedTextRequest>,
-) -> Result<Json<BatchEmbedTextResponse>, (StatusCode, Json<BatchEmbedTextResponse>)> {
+) -> Response {
     let start = Instant::now();
+    let want_ffv1 = accepts_ffv1(&headers);
 
     // 硬上限截断 1000 条，防止超大请求拖垮内存与推理池
     let mut texts = req.texts;
@@ -1064,15 +1225,59 @@ pub async fn batch_embed_text_handler(
 
     match result {
         Ok(Ok((vectors, actual_dim))) => {
+            if want_ffv1 {
+                let enc_id: u8 = if is_gemma {
+                    omni_core::encoder_id::GEMMA
+                } else {
+                    omni_core::encoder_id::BEKKO
+                };
+                let refs: Vec<Option<(u8, &[f32])>> = vectors
+                    .iter()
+                    .map(|v| Some((enc_id, v.as_slice())))
+                    .collect();
+                match encode_ffv1(actual_dim as u32, &refs) {
+                    Ok(bytes) => {
+                        let mut builder = Response::builder()
+                            .status(StatusCode::OK)
+                            .header(
+                                header::CONTENT_TYPE,
+                                HeaderValue::from_static(FFV1_CONTENT_TYPE),
+                            );
+                        if let Ok(hv) = HeaderValue::from_str(&active_profile) {
+                            builder = builder.header("x-omni-profile", hv);
+                        }
+                        if let Ok(hv) = HeaderValue::from_str(&duration_ms.to_string()) {
+                            builder = builder.header("x-omni-duration-ms", hv);
+                        }
+                        return builder
+                            .body(Body::from(bytes))
+                            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+                    }
+                    Err(err) => {
+                        tracing::error!("FFV1 编码失败（严格失败闭环）: {}", err);
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({
+                                "error": format!("FFV1_ENCODE_FAILED: {}", err)
+                            })),
+                        )
+                            .into_response();
+                    }
+                }
+            }
             let count = vectors.len();
-            Ok(Json(BatchEmbedTextResponse {
-                vectors,
-                count,
-                dim: actual_dim,
-                profile: active_profile,
-                duration_ms,
-                error: None,
-            }))
+            (
+                StatusCode::OK,
+                Json(BatchEmbedTextResponse {
+                    vectors,
+                    count,
+                    dim: actual_dim,
+                    profile: active_profile,
+                    duration_ms,
+                    error: None,
+                }),
+            )
+                .into_response()
         }
         Ok(Err(err)) => {
             let (mapped_status, mapped_code) = map_omni_error_response(&err);
@@ -1114,7 +1319,7 @@ pub async fn batch_embed_text_handler(
             } else {
                 mapped_code
             };
-            Err((
+            (
                 status,
                 Json(BatchEmbedTextResponse {
                     vectors: Vec::new(),
@@ -1124,7 +1329,8 @@ pub async fn batch_embed_text_handler(
                     duration_ms,
                     error: Some(error_message),
                 }),
-            ))
+            )
+                .into_response()
         }
         Err(join_err) => {
             tracing::error!(
@@ -1132,7 +1338,7 @@ pub async fn batch_embed_text_handler(
                 error = %join_err,
                 "batch-embed-text task panicked"
             );
-            Err((
+            (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(BatchEmbedTextResponse {
                     vectors: Vec::new(),
@@ -1142,7 +1348,8 @@ pub async fn batch_embed_text_handler(
                     duration_ms,
                     error: Some("internal_inference_error".to_string()),
                 }),
-            ))
+            )
+                .into_response()
         }
     }
 }
@@ -1670,16 +1877,29 @@ mod tests {
             profile: Some("gemma_unified".to_string()),
             dim: Some(512),
         };
-        let err = batch_embed_text_handler(Json(req))
+        let resp = batch_embed_text_handler(HeaderMap::new(), Json(req)).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "未挂载模型时必须 Fail-Closed 返回 503，严禁返回 200 零向量或伪向量"
+        );
+        let body_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
             .await
-            .expect_err("未挂载模型时必须 Fail-Closed 返回 503，严禁返回 200 零向量或伪向量");
-        assert_eq!(err.0, StatusCode::SERVICE_UNAVAILABLE);
-        let msg = err.1.error.as_deref().unwrap_or_default();
+            .expect("读取 503 响应体失败");
+        let body: serde_json::Value =
+            serde_json::from_slice(&body_bytes).expect("解析 503 JSON 响应体失败");
+        let msg = body.get("error").and_then(|v| v.as_str()).unwrap_or_default();
         assert!(
             msg.contains("ModelUnavailable") || msg.contains("ModelMissing") || msg.contains("模型") || msg.contains("挂载"),
             "错误描述必须显式反映模型不可用: {msg}"
         );
-        assert!(err.1.vectors.is_empty(), "503 响应严禁携带任何零填充向量");
+        assert!(
+            body.get("vectors")
+                .and_then(|v| v.as_array())
+                .map(|a| a.is_empty())
+                .unwrap_or(true),
+            "503 响应严禁携带任何零填充向量"
+        );
     }
 
     #[test]
@@ -2012,5 +2232,70 @@ mod tests {
             .expect("删除 [5] 后 [4] 路检索失败");
         assert_eq!(hits_v4.len(), 3, "删除 [5] 后 [4] 路全部 3 条记录必须完好召回");
         assert!(hits_v4.iter().all(|m| m.encoder_id == encoder_id::GEMMA));
+    }
+
+    /// Ticket 03: FFV1 二进制流精确字节长度与 `0`/`0xFF` 哨兵契约测试
+    #[test]
+    fn ffv1_encode_exact_bytes_and_sentinels() {
+        // 200 条全命中 768d：Header(16B) + status(200B) + pad(0B, 200%4==0) + 200*768*4(614,400B) = 614,616 B
+        let dim = 768usize;
+        let vec_sample: Vec<f32> = (0..dim).map(|i| (i as f32) * 0.01).collect();
+        let all_hits: Vec<Option<(u8, &[f32])>> = (0..200)
+            .map(|_| Some((encoder_id::GEMMA, vec_sample.as_slice())))
+            .collect();
+        let bytes = encode_ffv1(dim as u32, &all_hits).expect("200x768d 全命中编码必须成功");
+        assert_eq!(bytes.len(), 614_616, "200x768d 全命中 FFV1 字节长度必须精确为 614,616 B");
+        assert_eq!(&bytes[0..4], b"FFV1");
+        assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), 1);
+        assert_eq!(u16::from_le_bytes([bytes[6], bytes[7]]), 0);
+        assert_eq!(u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]), 200);
+        assert_eq!(u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]), 768);
+
+        // 0 命中 + 非 4 字节对齐状态表（N=3 -> pad=1B）
+        let all_miss: Vec<Option<(u8, &[f32])>> = vec![None, None, None];
+        let miss_bytes = encode_ffv1(4, &all_miss).expect("0 命中编码必须成功");
+        assert_eq!(miss_bytes.len(), 16 + 3 + 1);
+        assert_eq!(&miss_bytes[16..19], &[0xFF, 0xFF, 0xFF]);
+        assert_eq!(miss_bytes[19], 0, "对齐填充字节必须为 0");
+
+        // encoder_id = 0 与 0xFF 混排（0 是合法 Legacy 命中，绝不与 0xFF 混淆）
+        let v_a = [1.5f32, -2.25f32, 0.0f32, 3.75f32];
+        let v_b = [-0.5f32, 4.0f32, 8.25f32, -1.0f32];
+        let mixed: Vec<Option<(u8, &[f32])>> = vec![
+            Some((0u8, &v_a)),
+            None,
+            Some((encoder_id::GEMMA, &v_b)),
+        ];
+        let mixed_bytes = encode_ffv1(4, &mixed).expect("混排编码必须成功");
+        assert_eq!(mixed_bytes.len(), 16 + 3 + 1 + 2 * 4 * 4);
+        assert_eq!(mixed_bytes[16], 0u8);
+        assert_eq!(mixed_bytes[17], 0xFFu8);
+        assert_eq!(mixed_bytes[18], encoder_id::GEMMA);
+        assert_eq!(mixed_bytes[19], 0u8);
+        assert_eq!(
+            f32::from_le_bytes(mixed_bytes[20..24].try_into().unwrap()),
+            1.5f32
+        );
+        assert_eq!(
+            f32::from_le_bytes(mixed_bytes[36..40].try_into().unwrap()),
+            -0.5f32
+        );
+
+        // 非法 encoder_id（16..=254）必须被拒绝
+        let invalid: Vec<Option<(u8, &[f32])>> = vec![Some((16u8, &v_a))];
+        assert!(encode_ffv1(4, &invalid).is_err(), "encoder_id=16 必须被拒绝");
+        let invalid2: Vec<Option<(u8, &[f32])>> = vec![Some((254u8, &v_a))];
+        assert!(encode_ffv1(4, &invalid2).is_err(), "encoder_id=254 必须被拒绝");
+
+        // Accept 头协商
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::ACCEPT,
+            "application/x-firefly-f32vec, application/json".parse().unwrap(),
+        );
+        assert!(accepts_ffv1(&headers));
+        let mut json_only = axum::http::HeaderMap::new();
+        json_only.insert(axum::http::header::ACCEPT, "application/json".parse().unwrap());
+        assert!(!accepts_ffv1(&json_only));
     }
 }

@@ -14,7 +14,14 @@ pub use provenance::{
 /// 连接级 PRAGMA 的跨 crate 唯一权威实现（工单09 · 单一收口），
 /// 被 omni-server（taxonomy/connection.rs）与 omni-hownet（db.rs）共用。
 pub mod db_sqlite;
-pub use db_sqlite::apply_readonly_pragmas;
+pub use db_sqlite::{apply_deserialized_memdb_pragmas, apply_readonly_pragmas};
+
+/// Win11 分层线性化 EcoQoS 调度（Spec §2.4.3 / Ticket 03）
+pub mod qos;
+pub use qos::{
+    is_win11_eco_qos_supported, BackfillThreadEcoGuard, EcoQosController, ProcessQosBackend,
+    QosMode, Win32ProcessQosBackend, DEFAULT_ECO_HYSTERESIS_MS, WIN11_22H2_MIN_BUILD,
+};
 
 /// 受控标签跨语言身份（别名 → code）
 pub mod tag_identity;
@@ -88,13 +95,20 @@ pub mod ort_runtime;
 pub use ort_runtime::*;
 pub use ort;
 
+/// 跨平台主机内存与多适配器 VRAM/UMA 探测模块（Post-v1.8 Ticket 01）
+pub mod memory;
+pub use memory::{
+    invalidate_gpu_topology_cache, probe_host_system_memory, AdapterVramSnapshot,
+    HostSystemMemorySnapshot, UmaStatus,
+};
+
 /// Deep Module 2: 跨槽位会话托管仓库与真实 OS 物理内存采样/驱逐底座 (Slice 3)
 pub mod session_vault;
 pub use session_vault::{
-    global_session_vault, measure_process_memory_bytes, reclaim_os_memory, ClosureVaultSlot,
-    EvictSlotResult, EvictSlotStatus, OmniSessionVault, ProcessMemorySnapshot,
-    RuntimeMemorySnapshot, VaultSlot, VaultSlotAdapter, VaultSlotSnapshot, VaultSlotState,
-    WatchdogArcVaultBridge, WatchdogVaultBridge,
+    global_session_vault, measure_process_memory_bytes, monotonic_anchor_now_ms,
+    reclaim_os_memory, ClosureVaultSlot, EvictSlotResult, EvictSlotStatus, OmniSessionVault,
+    ProcessMemorySnapshot, RuntimeMemorySnapshot, VaultSlot, VaultSlotAdapter, VaultSlotSnapshot,
+    VaultSlotState, WatchdogArcVaultBridge, WatchdogVaultBridge, NEVER_TOPOLOGY_EVICT_SLOTS,
 };
 
 /// Track A 轻量决策模型运行时（编译期 CpuOnly、资产校验、分段编码、联合校准与卸载管理）

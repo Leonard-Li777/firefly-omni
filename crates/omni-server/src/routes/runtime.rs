@@ -7,13 +7,33 @@
 //! - 安全门禁：配合 `enforce_local_origin_host` 中间件，并在设置 `FIREFLY_OMNI_TOKEN` 时强制校验 Bearer / `X-Omni-Token`。
 
 use axum::{
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode},
     response::IntoResponse,
     Json,
 };
 use serde::{Deserialize, Serialize};
+use std::sync::OnceLock;
 
 use omni_core::{global_session_vault, EvictSlotStatus};
+
+/// 进程级唯一实例 ID（绑定客户端熔断复位：仅实例变更/重启时重置 `evictApiUnsupported`）
+pub fn omni_instance_id() -> &'static str {
+    static INSTANCE_ID: OnceLock<String> = OnceLock::new();
+    INSTANCE_ID.get_or_init(|| {
+        format!(
+            "omni-{}-{}",
+            std::process::id(),
+            omni_core::session_vault::now_epoch_ms()
+        )
+    })
+}
+
+fn attach_instance_header(mut resp: axum::response::Response) -> axum::response::Response {
+    if let Ok(val) = HeaderValue::from_str(omni_instance_id()) {
+        resp.headers_mut().insert("x-omni-instance-id", val);
+    }
+    resp
+}
 
 #[derive(Debug, Deserialize)]
 pub struct RuntimeEvictRequest {
@@ -21,6 +41,11 @@ pub struct RuntimeEvictRequest {
     pub expected_epoch: u64,
     #[serde(default)]
     pub request_id: Option<String>,
+    /// 仅供热切槽步骤 ② 拓扑特权卸载使用（必须同时携带显式 allowed_slot_ids 白名单）
+    #[serde(default)]
+    pub force_topology: bool,
+    #[serde(default)]
+    pub allowed_slot_ids: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -98,7 +123,7 @@ pub async fn get_runtime_memory_handler(headers: HeaderMap) -> impl IntoResponse
     let snapshot = tokio::task::spawn_blocking(|| global_session_vault().snapshot())
         .await
         .unwrap_or_else(|_| global_session_vault().snapshot());
-    (StatusCode::OK, Json(snapshot)).into_response()
+    attach_instance_header((StatusCode::OK, Json(snapshot)).into_response())
 }
 
 /// POST /v1/runtime/evict
@@ -126,8 +151,16 @@ pub async fn post_runtime_evict_handler(
 
     let expected_epoch = req.expected_epoch;
     let request_id = req.request_id.clone();
+    let force_topology = req.force_topology;
+    let allowed_slot_ids = req.allowed_slot_ids.clone();
     let result = match tokio::task::spawn_blocking(move || {
-        global_session_vault().evict_slot(&trimmed_slot, expected_epoch, request_id.as_deref())
+        global_session_vault().evict_slot_with_options(
+            &trimmed_slot,
+            expected_epoch,
+            request_id.as_deref(),
+            force_topology,
+            &allowed_slot_ids,
+        )
     })
     .await
     {
@@ -150,7 +183,7 @@ pub async fn post_runtime_evict_handler(
         EvictSlotStatus::NotFound => StatusCode::NOT_FOUND,
     };
 
-    (status_code, Json(result)).into_response()
+    attach_instance_header((status_code, Json(result)).into_response())
 }
 
 #[cfg(test)]

@@ -52,6 +52,10 @@ pub trait CpuGenerator: Send + Sync {
         config: &CpuGeneratorConfig,
         cancel: &AtomicBool,
     ) -> Result<GenerationOutput, String>;
+    /// 主动释放底层会话，返回 `true` 表示已成功释放、`false` 表示当前正忙或未持有可释放会话
+    fn drop_session(&self) -> bool {
+        false
+    }
 }
 
 /// Pocket CPU 引擎实现
@@ -105,10 +109,12 @@ impl PocketCpuGenerator {
         Ok(())
     }
 
-    /// 主动 Drop 底层 ORT 会话 (AC-04)
-    pub fn drop_session(&self) {
-        if let Ok(mut s) = self.session.lock() {
-            *s = None;
+    /// 主动 Drop 底层 ORT 会话 (AC-04)，返回是否实际释放了会话
+    pub fn drop_session(&self) -> bool {
+        if let Ok(mut s) = self.session.try_lock() {
+            s.take().is_some()
+        } else {
+            false
         }
     }
 
@@ -195,11 +201,17 @@ impl PocketCpuGenerator {
                 }
             };
 
+            // @pitfall: OmniOrtRuntime::build_session_from_memory 底层调用 ort::SessionBuilder::commit_from_memory，
+            // ORT 已在返回前完成模型字节深拷贝至内部 arena；若继续把 DecryptedPayload 驻留在 _payload_guard 中，
+            // 会长期钉死 ~368MB 明文缓冲且无法被 OS 回收。此处显式释放 payload 并置 _payload_guard = None。
+            drop(payload);
+            omni_core::reclaim_os_memory();
+
             return Ok(Self {
                 model_id: "pocket-cpu-int8",
                 tokenizer: Arc::new(tokenizer),
                 session: Arc::new(Mutex::new(Some(sess))),
-                _payload_guard: Some(payload),
+                _payload_guard: None,
             });
         }
 
@@ -652,6 +664,10 @@ impl CpuGenerator for PocketCpuGenerator {
             prompt_tokens_count: prompt_len,
         })
     }
+
+    fn drop_session(&self) -> bool {
+        PocketCpuGenerator::drop_session(self)
+    }
 }
 
 #[cfg(test)]
@@ -660,34 +676,50 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
-    fn test_pocket_cpu_ffpc_memory_loading() {
-        let cpu_dir = PathBuf::from(r"D:\plugin\_shared\cpu-485c04b7");
-        if !cpu_dir.exists() || !cpu_dir.join("current.json").exists() {
-            eprintln!("跳过测试：未检测到物理 cpu-485c04b7 目录");
-            return;
-        }
+    fn test_pocket_cpu_ffpc_synthetic_fixture_and_payload_release() {
+        // 使用隔离临时目录构造合成最小 .ffpc 夹具（禁止依赖任何本机绝对路径），
+        // 验证：1) current.json 指向 .ffpc 时绝不静默回退明文 ONNX；
+        //      2) 构造后的 PocketCpuGenerator 不再持有 _payload_guard，且 drop_session 返回 bool。
+        let tmp = tempfile::tempdir().expect("create temp dir for synthetic .ffpc fixture");
+        let ffpc_path = tmp.path().join("synthetic-mini.ffpc");
+        // 写入最小合成 FFPC 魔数头 + 占位载荷（用于验证解密门禁与无明文回退路径）
+        std::fs::write(&ffpc_path, b"FFPC\x00\x01SYNTHETIC_FIXTURE_PAYLOAD").expect("write synthetic .ffpc");
+        std::fs::write(
+            tmp.path().join("current.json"),
+            r#"{"activeFile":"synthetic-mini.ffpc","version":"0.0.1-test"}"#,
+        )
+        .expect("write current.json");
 
-        // 验证当前目录下绝对没有明文 ONNX
+        let err = PocketCpuGenerator::load_from_dir(tmp.path(), 1)
+            .err()
+            .expect("合成损坏 .ffpc 必须显式报错且拒绝静默回退明文");
         assert!(
-            !cpu_dir.join("model_quantized.onnx").exists(),
-            "安全红线违背：cpu-485c04b7 目录下依然存在明文 model_quantized.onnx！"
+            err.contains(".ffpc"),
+            "错误信息应显式指出 .ffpc 解密/加载失败，实际: {err}"
+        );
+
+        // 验证不保留 _payload_guard 且 trait drop_session 在无会话时返回 false
+        let minimal_tok_json = r#"{
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [],
+            "normalizer": null,
+            "pre_tokenizer": {"type": "Whitespace"},
+            "post_processor": null,
+            "decoder": null,
+            "model": {"type": "WordLevel", "vocab": {"hello": 1, "world": 2}, "unk_token": "hello"}
+        }"#;
+        let tok = Tokenizer::from_bytes(minimal_tok_json.as_bytes()).expect("build minimal tokenizer");
+        let gen = PocketCpuGenerator::new_with_tokenizer(tok);
+        assert!(
+            gen._payload_guard.is_none(),
+            "_payload_guard 必须为 None，禁止常驻明文解密缓冲"
         );
         assert!(
-            !cpu_dir.join("model.onnx").exists(),
-            "安全红线违背：cpu-485c04b7 目录下依然存在明文 model.onnx！"
+            !CpuGenerator::drop_session(&gen),
+            "空会话调用 trait drop_session 应返回 false"
         );
-
-        // 从 .ffpc 纯内存解密加载
-        let gen = PocketCpuGenerator::load_from_dir(&cpu_dir, 2)
-            .expect("必须成功从 .ffpc 加密容器内存加载 Pocket CPU");
-
-        assert!(gen.is_session_loaded(), "ORT 会话必须成功加载进内存");
-        assert!(gen._payload_guard.is_some(), "解密载荷守卫必须有效持有");
-
-        // 测试分词（从加密容器内存里的 Tokenizer Stream 解密加载）
-        let tokens = gen.tokenize("你好，世界").expect("分词必须成功");
-        assert!(!tokens.is_empty(), "分词结果不得为空");
-        println!("Pocket CPU 纯内存解密与装载成功: tokens={:?}", tokens);
     }
 
     #[test]

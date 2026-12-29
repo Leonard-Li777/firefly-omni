@@ -6,6 +6,7 @@ pub enum SessionLifecycle {
     Unloaded,
     Loading,
     Ready,
+    Evicting,
     Draining,
     Failed(String),
 }
