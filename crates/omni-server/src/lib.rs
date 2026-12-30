@@ -4058,6 +4058,22 @@ pub struct MediaCompletenessInput {
 }
 
 /// 判定媒体在本次请求中是否完成了完整合规检测，以及音频是否发生截断
+/// 根据媒体大类判定 NSFW 感知链路是否就绪：
+/// - 图片/视频依赖视觉模型 `nsfw-mobilenetv2` 挂载；
+/// - 文本/文档/音频等非视觉媒体依赖 `nsfw-l3` 实际挂载态（严禁硬返回 `true` 绕过插件开关）。
+pub(crate) fn resolve_nsfw_ready_for_media(
+    is_image: bool,
+    is_video: bool,
+    nsfw_visual_ready: bool,
+    nsfw_text_l3_ready: bool,
+) -> bool {
+    if is_image || is_video {
+        nsfw_visual_ready
+    } else {
+        nsfw_text_l3_ready
+    }
+}
+
 pub fn evaluate_media_nsfw_completeness(
     input: &MediaCompletenessInput,
 ) -> (Option<bool>, omni_core::NsfwCompletenessState) {
@@ -4335,11 +4351,17 @@ async fn perceive_file_handler(
     } else {
         false
     };
-    let nsfw_ready_for_media = if is_image || is_video {
-        nsfw_visual_ready
+    let nsfw_text_l3_ready = if is_pro {
+        omni_pro::is_text_nsfw_l3_ready()
     } else {
-        true
+        false
     };
+    let nsfw_ready_for_media = resolve_nsfw_ready_for_media(
+        is_image,
+        is_video,
+        nsfw_visual_ready,
+        nsfw_text_l3_ready,
+    );
     let enable_video_slice_nsfw = nsfw_slot_active && nsfw_visual_ready;
     let enable_video_visual = req.enable_video_visual_analysis.unwrap_or(true);
 
@@ -6923,7 +6945,7 @@ async fn perceive_file_handler(
     // 票 05：受控标签与扩展标签经由父 (via_parent_code) 与树状父 (parent_codes) 主链回填
     // 终结「工单 01 已知限制」，确保受控标签行落库时 via_parent_code != ''；
     // 迁入 spawn_blocking 防止 resolve_ext_tag_parent 向量推导阻塞 Tokio worker（spec §2.2.1）
-    let (structured_visual_tags, fused_tags, extracted_text_tags) = tokio::task::spawn_blocking(move || {
+    let (structured_visual_tags, fused_tags, mut extracted_text_tags) = tokio::task::spawn_blocking(move || {
         let backfill_chain_item = |mut tag: omni_core::TagChainItem| -> omni_core::TagChainItem {
             // 1. 若已有 parent_codes 且 via_parent_code 为空，优先以首个父级作为经由父消歧锚
             if tag.via_parent_code.is_none() && !tag.parent_codes.is_empty() {
@@ -7234,9 +7256,24 @@ async fn perceive_file_handler(
     if is_all_ages_content {
         clip_tags.retain(|t| !omni_pro::is_nsfw_or_restricted_tag(t));
         clip_high_confidence_tags.retain(|t| !omni_pro::is_nsfw_or_restricted_tag(t));
-        structured_visual_tags.retain(|t| !omni_pro::is_nsfw_or_restricted_tag(&t.name));
-        fused_tags.retain(|t| !omni_pro::is_nsfw_or_restricted_tag(&t.name));
-        fact_tags.retain(|t| !omni_pro::is_nsfw_or_restricted_tag(&t.name));
+        structured_visual_tags.retain(|t| {
+            !omni_core::is_sensitive_subtree_code(&t.code)
+                && !omni_pro::is_nsfw_or_restricted_tag(&t.name)
+        });
+        fused_tags.retain(|t| {
+            !omni_core::is_sensitive_subtree_code(&t.code)
+                && !omni_pro::is_nsfw_or_restricted_tag(&t.name)
+        });
+        fact_tags.retain(|t| {
+            !omni_core::is_sensitive_subtree_code(&t.code)
+                && !omni_pro::is_nsfw_or_restricted_tag(&t.name)
+        });
+        // 全年龄内容纯净闸必须覆盖 extracted_text_tags（text_tags），
+        // 防止正文免责声明（如“不存在违规违法内容”）抽出的受控敏感词绕过 fused_tags 截断后经 text_tags 泄漏到桌面端
+        extracted_text_tags.retain(|t| {
+            !omni_core::is_sensitive_subtree_code(&t.code)
+                && !omni_pro::is_nsfw_or_restricted_tag(&t.name)
+        });
         text_keywords.retain(|t| !omni_pro::is_nsfw_or_restricted_tag(t));
     }
 
@@ -7752,7 +7789,12 @@ pub(crate) fn finalize_text_tag_exit_filters(
     policies: &std::collections::HashMap<String, omni_core::DimensionExecutionPolicy>,
 ) -> Vec<omni_core::TagChainItem> {
     filter_text_tag_visual_exclusivity(&mut tags, effective_file_type, resolved_source_kind);
-    tags.retain(|t| !omni_core::is_physical_file_type_or_extension_code(&t.code));
+    // 通用文本/LLM 产物返送打标仅产出开放内容标签（ai 组），严禁产出物理文件类型/扩展名或封闭敏感审查子树标签
+    tags.retain(|t| {
+        !omni_core::is_physical_file_type_or_extension_code(&t.code)
+            && !omni_core::is_sensitive_subtree_code(&t.code)
+            && !omni_core::is_sensitive_subtree_tag(&t.name)
+    });
     if effective_file_type.is_some() {
         tags = omni_core::arbitrate_tags_by_dimension_policies_for_file_type(
             tags,
@@ -12513,6 +12555,14 @@ Page Fault 异常处理
                     via_parent_code: Some(Concept::水印程度.code().to_string()),
                     ..Default::default()
                 },
+                // 封闭敏感审查子树标签（违规）—— 通用文本返送打标严禁产出
+                omni_core::TagChainItem {
+                    code: Concept::违规.code().to_string(),
+                    name: Concept::违规.zh_name().to_string(),
+                    confidence: 0.76,
+                    via_parent_code: Some(Concept::内容标签.code().to_string()),
+                    ..Default::default()
+                },
                 // 合法通用内容标签（科幻）
                 omni_core::TagChainItem {
                     code: Concept::科幻.code().to_string(),
@@ -12539,17 +12589,24 @@ Page Fault 异常处理
                 "file_type={ft:?} 不得输出任何视觉排他标签"
             );
             assert!(
+                out.iter().all(|t| !omni_core::is_sensitive_subtree_code(&t.code)),
+                "file_type={ft:?} 不得输出任何封闭敏感审查子树标签"
+            );
+            assert!(
                 out.iter().any(|t| t.code == Concept::科幻.code()),
                 "file_type={ft:?} 应保留合法通用内容标签"
             );
         }
 
-        // 2. image 保留视觉标签但依然剔除物理扩展名/物理文件类型码
+        // 2. image 保留视觉标签但依然剔除物理扩展名/物理文件类型码与封闭敏感审查子树标签
         let img_out =
             finalize_text_tag_exit_filters(make_candidates(), Some("image"), "multimodal_desc", &policies);
         assert!(img_out
             .iter()
             .all(|t| !omni_core::is_physical_file_type_or_extension_code(&t.code)));
+        assert!(img_out
+            .iter()
+            .all(|t| !omni_core::is_sensitive_subtree_code(&t.code)));
         assert!(img_out.iter().any(|t| t.code == Concept::无水印.code()));
         assert!(img_out.iter().any(|t| t.code == Concept::科幻.code()));
     }
@@ -12721,6 +12778,20 @@ Page Fault 异常处理
 
         std::env::remove_var("FF_E2E_MODE");
         std::env::remove_var("FF_E2E_TOKEN");
+    }
+
+    #[test]
+    fn resolve_nsfw_ready_for_media_checks_l3_mount_for_non_visual_media() {
+        // 图片/视频严格以视觉模型就绪态为准
+        assert!(resolve_nsfw_ready_for_media(true, false, true, false));
+        assert!(!resolve_nsfw_ready_for_media(true, false, false, true));
+        assert!(resolve_nsfw_ready_for_media(false, true, true, false));
+        assert!(!resolve_nsfw_ready_for_media(false, true, false, true));
+
+        // 文本/文档/音频等非视觉媒体严格跟随 nsfw-l3 实际挂载态，严禁无条件返回 true
+        assert!(resolve_nsfw_ready_for_media(false, false, false, true));
+        assert!(!resolve_nsfw_ready_for_media(false, false, true, false));
+        assert!(!resolve_nsfw_ready_for_media(false, false, false, false));
     }
 
     #[test]

@@ -1113,7 +1113,10 @@ pub static DEFAULT_DIMENSION_POLICIES_JSON: &str = r##"{
       "ebook",
       "image",
       "video",
-      "archive"
+      "audio",
+      "archive",
+      "document",
+      "text"
     ],
     "contextHints": [
       "内容审查",
@@ -1251,7 +1254,10 @@ pub static DEFAULT_DIMENSION_POLICIES_JSON: &str = r##"{
       "ebook",
       "image",
       "video",
-      "archive"
+      "audio",
+      "archive",
+      "document",
+      "text"
     ],
     "contextHints": [
       "敏感内容审查",
@@ -1273,7 +1279,10 @@ pub static DEFAULT_DIMENSION_POLICIES_JSON: &str = r##"{
       "ebook",
       "image",
       "video",
-      "archive"
+      "audio",
+      "archive",
+      "document",
+      "text"
     ],
     "contextHints": [
       "暴力审查",
@@ -1295,7 +1304,10 @@ pub static DEFAULT_DIMENSION_POLICIES_JSON: &str = r##"{
       "ebook",
       "image",
       "video",
-      "archive"
+      "audio",
+      "archive",
+      "document",
+      "text"
     ],
     "contextHints": [
       "政治合规",
@@ -1317,7 +1329,10 @@ pub static DEFAULT_DIMENSION_POLICIES_JSON: &str = r##"{
       "ebook",
       "image",
       "video",
-      "archive"
+      "audio",
+      "archive",
+      "document",
+      "text"
     ],
     "contextHints": [
       "违法检测",
@@ -1339,7 +1354,10 @@ pub static DEFAULT_DIMENSION_POLICIES_JSON: &str = r##"{
       "ebook",
       "image",
       "video",
-      "archive"
+      "audio",
+      "archive",
+      "document",
+      "text"
     ],
     "contextHints": [
       "成人审查",
@@ -1651,7 +1669,10 @@ pub static DEFAULT_DIMENSION_POLICIES_JSON: &str = r##"{
       "ebook",
       "image",
       "video",
-      "archive"
+      "audio",
+      "archive",
+      "document",
+      "text"
     ],
     "contextHints": [
       "近亲题材",
@@ -1673,7 +1694,10 @@ pub static DEFAULT_DIMENSION_POLICIES_JSON: &str = r##"{
       "ebook",
       "image",
       "video",
-      "archive"
+      "audio",
+      "archive",
+      "document",
+      "text"
     ],
     "contextHints": [
       "伴侣互换",
@@ -1695,7 +1719,10 @@ pub static DEFAULT_DIMENSION_POLICIES_JSON: &str = r##"{
       "ebook",
       "image",
       "video",
-      "archive"
+      "audio",
+      "archive",
+      "document",
+      "text"
     ],
     "contextHints": [
       "师生情欲",
@@ -1717,7 +1744,10 @@ pub static DEFAULT_DIMENSION_POLICIES_JSON: &str = r##"{
       "ebook",
       "image",
       "video",
-      "archive"
+      "audio",
+      "archive",
+      "document",
+      "text"
     ],
     "contextHints": [
       "职场情欲",
@@ -1739,7 +1769,10 @@ pub static DEFAULT_DIMENSION_POLICIES_JSON: &str = r##"{
       "ebook",
       "image",
       "video",
-      "archive"
+      "audio",
+      "archive",
+      "document",
+      "text"
     ],
     "contextHints": [
       "多主体色情互动",
@@ -1761,7 +1794,10 @@ pub static DEFAULT_DIMENSION_POLICIES_JSON: &str = r##"{
       "ebook",
       "image",
       "video",
-      "archive"
+      "audio",
+      "archive",
+      "document",
+      "text"
     ],
     "contextHints": [
       "亚文化调教",
@@ -1783,7 +1819,10 @@ pub static DEFAULT_DIMENSION_POLICIES_JSON: &str = r##"{
       "ebook",
       "image",
       "video",
-      "archive"
+      "audio",
+      "archive",
+      "document",
+      "text"
     ],
     "contextHints": [
       "空间暴露",
@@ -1805,7 +1844,10 @@ pub static DEFAULT_DIMENSION_POLICIES_JSON: &str = r##"{
       "ebook",
       "image",
       "video",
-      "archive"
+      "audio",
+      "archive",
+      "document",
+      "text"
     ],
     "contextHints": [
       "制服人设",
@@ -1827,7 +1869,10 @@ pub static DEFAULT_DIMENSION_POLICIES_JSON: &str = r##"{
       "ebook",
       "image",
       "video",
-      "archive"
+      "audio",
+      "archive",
+      "document",
+      "text"
     ],
     "contextHints": [
       "情色文学",
@@ -1849,7 +1894,10 @@ pub static DEFAULT_DIMENSION_POLICIES_JSON: &str = r##"{
       "ebook",
       "image",
       "video",
-      "archive"
+      "audio",
+      "archive",
+      "document",
+      "text"
     ],
     "contextHints": [
       "生理动作",
@@ -1871,7 +1919,10 @@ pub static DEFAULT_DIMENSION_POLICIES_JSON: &str = r##"{
       "ebook",
       "image",
       "video",
-      "archive"
+      "audio",
+      "archive",
+      "document",
+      "text"
     ],
     "contextHints": [
       "违背意愿",
@@ -1893,7 +1944,10 @@ pub static DEFAULT_DIMENSION_POLICIES_JSON: &str = r##"{
       "ebook",
       "image",
       "video",
-      "archive"
+      "audio",
+      "archive",
+      "document",
+      "text"
     ],
     "contextHints": [
       "多元性取向",
@@ -1917,7 +1971,8 @@ pub static DEFAULT_DIMENSION_POLICIES_JSON: &str = r##"{
       "video",
       "audio",
       "archive",
-      "document"
+      "document",
+      "text"
     ],
     "contextHints": [
       "年龄适宜性分级",

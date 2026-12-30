@@ -7,6 +7,10 @@ pub fn is_pro_enabled() -> bool {
     false
 }
 
+pub fn is_text_nsfw_l3_ready() -> bool {
+    false
+}
+
 pub fn register_pro_decision_scorer() {}
 
 pub fn register_pro_provenance_provider() {}
