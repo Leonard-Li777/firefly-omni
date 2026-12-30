@@ -300,7 +300,7 @@ where
 
     let (tx, rx) = mpsc::channel::<SafeReadOutcome<T>>();
     #[cfg(windows)]
-    let (tid_tx, tid_rx) = mpsc::channel::<usize>();
+    let (tid_tx, tid_rx) = mpsc::channel::<Option<std::os::windows::io::OwnedHandle>>();
 
     let spawn_res = std::thread::Builder::new()
         .name("omni-provenance-io".to_string())
@@ -309,9 +309,7 @@ where
             #[cfg(windows)]
             {
                 let h = win32_guards::open_current_thread_for_cancel();
-                if tid_tx.send(h).is_err() {
-                    win32_guards::close_thread_handle(h);
-                }
+                let _ = tid_tx.send(h);
             }
             let out = task();
             let _ = tx.send(out);
@@ -324,24 +322,19 @@ where
     }
 
     #[cfg(windows)]
-    let worker_thread_handle = tid_rx.recv_timeout(Duration::from_millis(20)).unwrap_or(0);
+    let worker_thread_handle = tid_rx.recv_timeout(Duration::from_millis(20)).ok().flatten();
 
     let outcome = match rx.recv_timeout(Duration::from_millis(timeout_ms.max(1))) {
         Ok(res) => res,
         Err(_) => {
             #[cfg(windows)]
-            if worker_thread_handle != 0 {
-                win32_guards::cancel_worker_thread_io(worker_thread_handle);
+            if let Some(ref handle) = worker_thread_handle {
+                win32_guards::cancel_worker_thread_io(handle);
             }
             record_provenance_io_timeout();
             SafeReadOutcome::Timeout
         }
     };
-
-    #[cfg(windows)]
-    if worker_thread_handle != 0 {
-        win32_guards::close_thread_handle(worker_thread_handle);
-    }
 
     outcome
 }
@@ -371,8 +364,7 @@ mod win32_guards {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, HANDLE,
-        INVALID_HANDLE_VALUE,
+        GetLastError, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, HANDLE, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FileAttributeTagInfo, GetDriveTypeW, GetFileInformationByHandleEx,
@@ -391,19 +383,18 @@ mod win32_guards {
         OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
     }
 
-    pub fn open_current_thread_for_cancel() -> usize {
-        unsafe { OpenThread(THREAD_TERMINATE, 0, GetCurrentThreadId()) as usize }
-    }
-
-    pub fn cancel_worker_thread_io(thread_handle: usize) {
-        unsafe {
-            let _ = CancelSynchronousIo(thread_handle as HANDLE);
+    pub fn open_current_thread_for_cancel() -> Option<OwnedHandle> {
+        let raw = unsafe { OpenThread(THREAD_TERMINATE, 0, GetCurrentThreadId()) };
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+            None
+        } else {
+            Some(unsafe { OwnedHandle::from_raw_handle(raw as _) })
         }
     }
 
-    pub fn close_thread_handle(handle: usize) {
+    pub fn cancel_worker_thread_io(thread_handle: &OwnedHandle) {
         unsafe {
-            let _ = CloseHandle(handle as HANDLE);
+            let _ = CancelSynchronousIo(thread_handle.as_raw_handle() as HANDLE);
         }
     }
 
