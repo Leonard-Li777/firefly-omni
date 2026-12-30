@@ -59,7 +59,7 @@ pub fn extract_file_provenance_meta(
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
 
-    // 2. `.lnk` (MS-SHLLINK, <= 64 KB)
+    // 2. `.lnk` (MS-SHLLINK, <= 64 KB) + one-hop local `.exe` PE `VS_VERSIONINFO`
     if ext_lower == "lnk" {
         match safe_read_file_bounded(
             path,
@@ -71,6 +71,28 @@ pub fn extract_file_provenance_meta(
                 if let Some(sc) = parse_lnk_bytes(&bytes) {
                     meta.target_program = sc.target_program;
                     meta.shortcut_description = sc.shortcut_description;
+                    if let Some(target_path) = sc.target_path.as_deref() {
+                        if omni_core::provenance::validate_local_exe_path_syntax(target_path).is_ok() {
+                            match safe_extract_pe_version_info(
+                                Path::new(target_path),
+                                None,
+                                DEFAULT_PROVENANCE_IO_TIMEOUT_MS,
+                            ) {
+                                omni_core::SafeReadOutcome::Ok(pe) => {
+                                    meta.file_description = pe.file_description;
+                                    meta.product_name = pe.product_name;
+                                    meta.target_kind = Some("pe_exe".to_string());
+                                }
+                                omni_core::SafeReadOutcome::Timeout => {
+                                    meta.provenance_status = "unknown".to_string();
+                                }
+                                omni_core::SafeReadOutcome::Rejected(_) => {
+                                    // Safety guard rejected target `.exe` — keep `.lnk` metadata, degrade cleanly
+                                }
+                                omni_core::SafeReadOutcome::NotFound => {}
+                            }
+                        }
+                    }
                 }
             }
             omni_core::SafeReadOutcome::Timeout => {
@@ -91,6 +113,9 @@ pub fn extract_file_provenance_meta(
             omni_core::SafeReadOutcome::Ok(pe) => {
                 meta.file_description = pe.file_description;
                 meta.product_name = pe.product_name;
+                if ext_lower == "exe" {
+                    meta.target_kind = Some("pe_exe".to_string());
+                }
             }
             omni_core::SafeReadOutcome::Timeout => {
                 meta.provenance_status = "unknown".to_string();
@@ -725,6 +750,12 @@ impl OmniExtractor {
             if !font_meta.is_empty() {
                 result.metadata["font"] = serde_json::Value::Object(font_meta);
             }
+        }
+
+        // 15. 统一安全提取文件来源元数据（ADS / `.lnk` / PE `.rsrc` 一跳 / PDF / OOXML / EXIF）
+        let prov = extract_file_provenance_meta(p, Some(&result.metadata));
+        if let Ok(val) = serde_json::to_value(&prov) {
+            result.metadata["provenance"] = val;
         }
 
         let text_duration = text_duration_ms.or(doc_duration_ms);
@@ -3508,5 +3539,99 @@ mod structural_fidelity_tests {
         assert_eq!(res.metadata["magika"]["group"], "text");
         assert_eq!(res.metadata["magika"]["extensions"], serde_json::json!(["txt"]));
         assert_ne!(res.metadata["magika"]["score"].as_f64().unwrap(), 0.995);
+    }
+
+    #[test]
+    fn t03_lnk_one_hop_pe_produces_target_kind_without_pro() {
+        let base = std::env::temp_dir().join(format!("omni_t03_lnk_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        // Build a synthetic minimal PE `.exe` with `.rsrc` VS_VERSIONINFO
+        let rsrc_offset = 1024usize;
+        let rsrc_vaddr = 0x0001_0000u32;
+        let mut vs_payload = Vec::new();
+        for (k, v) in [
+            ("FileDescription", "Demo Desktop App"),
+            ("ProductName", "DemoApp"),
+        ] {
+            for ch in k.encode_utf16() {
+                vs_payload.extend_from_slice(&ch.to_le_bytes());
+            }
+            vs_payload.extend_from_slice(&[0, 0, 0, 0]);
+            for ch in v.encode_utf16() {
+                vs_payload.extend_from_slice(&ch.to_le_bytes());
+            }
+            vs_payload.extend_from_slice(&[0, 0]);
+        }
+        let mut rsrc = vec![0u8; 88 + vs_payload.len()];
+        rsrc[14..16].copy_from_slice(&1u16.to_le_bytes());
+        rsrc[16..20].copy_from_slice(&16u32.to_le_bytes());
+        rsrc[20..24].copy_from_slice(&(0x8000_0000u32 | 24u32).to_le_bytes());
+        rsrc[24 + 14..24 + 16].copy_from_slice(&1u16.to_le_bytes());
+        rsrc[24 + 16..24 + 20].copy_from_slice(&1u32.to_le_bytes());
+        rsrc[24 + 20..24 + 24].copy_from_slice(&(0x8000_0000u32 | 48u32).to_le_bytes());
+        rsrc[48 + 14..48 + 16].copy_from_slice(&1u16.to_le_bytes());
+        rsrc[48 + 16..48 + 20].copy_from_slice(&1033u32.to_le_bytes());
+        rsrc[48 + 20..48 + 24].copy_from_slice(&72u32.to_le_bytes());
+        rsrc[72..76].copy_from_slice(&(rsrc_vaddr + 88).to_le_bytes());
+        rsrc[76..80].copy_from_slice(&(vs_payload.len() as u32).to_le_bytes());
+        rsrc[88..].copy_from_slice(&vs_payload);
+
+        let mut pe = vec![0u8; rsrc_offset + rsrc.len()];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[60..64].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x80 + 6..0x80 + 8].copy_from_slice(&1u16.to_le_bytes());
+        pe[0x80 + 20..0x80 + 22].copy_from_slice(&0u16.to_le_bytes());
+        let sec_off = 0x80 + 24;
+        pe[sec_off..sec_off + 8].copy_from_slice(b".rsrc\0\0\0");
+        pe[sec_off + 12..sec_off + 16].copy_from_slice(&rsrc_vaddr.to_le_bytes());
+        pe[sec_off + 16..sec_off + 20].copy_from_slice(&(rsrc.len() as u32).to_le_bytes());
+        pe[sec_off + 20..sec_off + 24].copy_from_slice(&(rsrc_offset as u32).to_le_bytes());
+        pe[rsrc_offset..].copy_from_slice(&rsrc);
+
+        let exe_path = base.join("demo.exe");
+        std::fs::write(&exe_path, &pe).unwrap();
+
+        // Build `.lnk` pointing to `exe_path`
+        let mut lnk = vec![0u8; 76];
+        lnk[0..4].copy_from_slice(&0x4Cu32.to_le_bytes());
+        lnk[4..20].copy_from_slice(&[
+            0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x46,
+        ]);
+        let flags: u32 = (1 << 1) | (1 << 2) | (1 << 7);
+        lnk[20..24].copy_from_slice(&flags.to_le_bytes());
+        let target_bytes = format!("{}\0", exe_path.to_string_lossy()).into_bytes();
+        let li_hdr_size = 28u32;
+        let li_size = li_hdr_size + target_bytes.len() as u32;
+        let mut li = vec![0u8; li_size as usize];
+        li[0..4].copy_from_slice(&li_size.to_le_bytes());
+        li[4..8].copy_from_slice(&li_hdr_size.to_le_bytes());
+        li[8..12].copy_from_slice(&1u32.to_le_bytes());
+        li[16..20].copy_from_slice(&li_hdr_size.to_le_bytes());
+        li[li_hdr_size as usize..].copy_from_slice(&target_bytes);
+        lnk.extend_from_slice(&li);
+        let desc_u16: Vec<u16> = "Demo Shortcut".encode_utf16().collect();
+        lnk.extend_from_slice(&(desc_u16.len() as u16).to_le_bytes());
+        for ch in desc_u16 {
+            lnk.extend_from_slice(&ch.to_le_bytes());
+        }
+
+        let lnk_path = base.join("Demo.lnk");
+        std::fs::write(&lnk_path, &lnk).unwrap();
+
+        let meta = extract_file_provenance_meta(&lnk_path, None);
+        let json = serde_json::to_value(&meta).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+
+        assert_eq!(meta.provenance_status, "ok");
+        assert_eq!(meta.target_program.as_deref(), Some("demo.exe"));
+        assert_eq!(meta.shortcut_description.as_deref(), Some("Demo Shortcut"));
+        assert_eq!(meta.target_kind.as_deref(), Some("pe_exe"));
+        assert_eq!(meta.file_description.as_deref(), Some("Demo Desktop App"));
+        assert_eq!(meta.product_name.as_deref(), Some("DemoApp"));
+        assert_eq!(json["targetKind"], "pe_exe");
     }
 }
