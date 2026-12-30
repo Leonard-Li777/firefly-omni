@@ -2717,7 +2717,43 @@ impl DecisionBackend for OrtDecisionBackend {
                         scorer.run_listwise_schema_logits(self, state_text, options, cancel)
                     },
                     |state_text, cands| {
-                        scorer.run_cross_encoder_logits(self, state_text, cands, cancel)
+                        // V2.0 ListwiseSchema NoUL：严格对齐 train_and_eval_v20_listwise.py 2 槽位序列
+                        // `[OPT] false: 不匹配 / not same group / false [OPT] true: <target>`，
+                        // 从 `[1, S]`（如 `[1, 16]`）logits 取 `[logit_false, logit_true]`，绝不路由至 CrossEncoder [B, 2] 校验。
+                        let mut pairs = Vec::with_capacity(cands.len());
+                        let mut any_truncated = false;
+                        for target_text in cands {
+                            let noul_opts = [
+                                DecisionOptionSpec {
+                                    key: "false".to_string(),
+                                    description: "不匹配 / not same group / false".to_string(),
+                                },
+                                DecisionOptionSpec {
+                                    key: "true".to_string(),
+                                    description: target_text.clone(),
+                                },
+                            ];
+                            let (ordered_keys, logits, truncated) = scorer
+                                .run_listwise_schema_logits(self, state_text, &noul_opts, cancel)?;
+                            if ordered_keys.len() < 2 || logits.len() < 2 {
+                                return Err(DecisionError::RuntimeError(format!(
+                                    "ListwiseSchema NoUL 返回槽位不足 2: keys={}, logits={}",
+                                    ordered_keys.len(),
+                                    logits.len()
+                                )));
+                            }
+                            let idx_false = ordered_keys
+                                .iter()
+                                .position(|k| k == "false")
+                                .unwrap_or(0);
+                            let idx_true = ordered_keys
+                                .iter()
+                                .position(|k| k == "true")
+                                .unwrap_or(1);
+                            pairs.push([logits[idx_false] as f32, logits[idx_true] as f32]);
+                            any_truncated |= truncated;
+                        }
+                        Ok((pairs, any_truncated))
                     },
                     |target_text| {
                         let clean =
