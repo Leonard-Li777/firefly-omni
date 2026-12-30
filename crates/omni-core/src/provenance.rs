@@ -177,6 +177,9 @@ pub fn validate_local_exe_path_syntax(raw_path: &str) -> Result<String, &'static
     {
         return Err("non_local_drive_path_rejected");
     }
+    if normalized[2..].contains(':') {
+        return Err("ads_colon_path_rejected");
+    }
     if !normalized.to_ascii_lowercase().ends_with(".exe") {
         return Err("non_exe_extension_rejected");
     }
