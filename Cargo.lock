@@ -4975,6 +4975,7 @@ dependencies = [
  "image 0.25.10",
  "jieba-rs",
  "kamadak-exif",
+ "libloading",
  "ndarray 0.16.1",
  "omni-cleanup",
  "omni-core",
@@ -5001,6 +5002,8 @@ dependencies = [
  "tokio-stream",
  "tracing",
  "unicode-segmentation",
+ "url",
+ "windows-sys 0.59.0",
  "zstd",
 ]
 
