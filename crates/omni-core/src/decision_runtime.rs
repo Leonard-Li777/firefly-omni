@@ -699,6 +699,13 @@ pub fn verify_manifest_integrity_for_load(
             );
             integrity_ok = false;
         }
+    } else if manifest.review_adoption_gate_passed || manifest.supports_shared_option_embs {
+        tracing::warn!(
+            review_adoption_gate_passed = manifest.review_adoption_gate_passed,
+            supports_shared_option_embs = manifest.supports_shared_option_embs,
+            "[DecisionRuntime] manifest.json 缺少签名且启用了门禁/共享句向量，fail-closed 关闭门禁与共享句向量"
+        );
+        integrity_ok = false;
     }
 
     let effective_gate = integrity_ok && manifest.review_adoption_gate_passed;
@@ -4653,6 +4660,26 @@ mod tests {
             verify_manifest_integrity_for_load(&dir, &file_sig_manifest, &actual_model_sha);
         assert!(!int_file_sig);
         assert!(!gate_file_sig);
+
+        // 缺少内联 signature 与 manifest.sig 且开启 review_adoption_gate_passed 或 supports_shared_option_embs：fail-closed
+        let _ = fs::remove_file(dir.join("manifest.sig"));
+        let mut unsigned_gate = manifest.clone();
+        unsigned_gate.signature = None;
+        unsigned_gate.review_adoption_gate_passed = true;
+        unsigned_gate.supports_shared_option_embs = false;
+        let (gate_unsigned_1, int_unsigned_1) =
+            verify_manifest_integrity_for_load(&dir, &unsigned_gate, &actual_model_sha);
+        assert!(!int_unsigned_1);
+        assert!(!gate_unsigned_1);
+
+        let mut unsigned_shared = manifest.clone();
+        unsigned_shared.signature = None;
+        unsigned_shared.review_adoption_gate_passed = false;
+        unsigned_shared.supports_shared_option_embs = true;
+        let (gate_unsigned_2, int_unsigned_2) =
+            verify_manifest_integrity_for_load(&dir, &unsigned_shared, &actual_model_sha);
+        assert!(!int_unsigned_2);
+        assert!(!gate_unsigned_2);
 
         let _ = fs::remove_dir_all(&dir);
     }

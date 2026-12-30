@@ -308,7 +308,10 @@ where
             let _slot_guard = SlotGuard(slots);
             #[cfg(windows)]
             {
-                let _ = tid_tx.send(win32_guards::open_current_thread_for_cancel());
+                let h = win32_guards::open_current_thread_for_cancel();
+                if tid_tx.send(h).is_err() {
+                    win32_guards::close_thread_handle(h);
+                }
             }
             let out = task();
             let _ = tx.send(out);
@@ -885,6 +888,9 @@ pub fn extract_pe_version_info_from_reader<R: Read + Seek>(reader: R) -> PeVersi
         if data_rva >= rsrc_vaddr && data_size > 0 {
             let rel_off = (data_rva - rsrc_vaddr) as u64;
             let rem = PROVENANCE_BINARY_READ_LIMIT_BYTES.saturating_sub(br.bytes_read);
+            if (data_size as usize) > rem {
+                br.tripped = true;
+            }
             let clamped = (data_size as usize).min(rem);
             if rel_off < rsrc_raw_size && clamped > 0 {
                 if let Some(version_bytes) =
@@ -894,8 +900,6 @@ pub fn extract_pe_version_info_from_reader<R: Read + Seek>(reader: R) -> PeVersi
                     out.file_description = fd;
                     out.product_name = pn;
                 }
-            } else if (data_size as usize) > rem {
-                br.tripped = true;
             }
         }
     }
