@@ -2051,29 +2051,7 @@ async fn start_server_inner(
         });
     }
 
-    // 当启动配置为 gemma_unified 时，后台非阻塞预热 EmbeddingGemma 文本塔，
-    // 消除首次 /api/v1/vector/batch-embed-text 触发 174MB 加密塔冷解密导致的调用方 Abort 超时
-    if is_pro_build && state.config.lock().unwrap().embedding_profile == "gemma_unified" {
-        let state_gemma = state.clone();
-        tokio::spawn(async move {
-            let start = std::time::Instant::now();
-            match tokio::task::spawn_blocking(omni_pro::OmniVisionEngine::warmup_gemma_text).await {
-                Ok(Ok(_)) => {
-                    info!(
-                        "EmbeddingGemma 文本塔启动后台预热完成 (耗时 {:.2}s)",
-                        start.elapsed().as_secs_f32()
-                    );
-                    state_gemma.publish_status_event("ok");
-                }
-                Ok(Err(err)) => {
-                    tracing::debug!("[OmniServer] EmbeddingGemma 文本塔启动后台预热跳过/未就绪: {err}");
-                }
-                Err(err) => {
-                    tracing::warn!("[OmniServer] EmbeddingGemma 文本塔启动预热 join 异常: {err}");
-                }
-            }
-        });
-    }
+    // W5.2: 移除启动阶段冗余后台 warmup_gemma_text，统一复用 omni-vision/src/gemma.rs 既有 single-flight 按需加载（显式预热走 POST /api/v1/engine/warmup）。
 
     // 启动即后台预热地理索引：避免首次用户查询承担秒级冷加载成本
     {
@@ -2307,14 +2285,9 @@ async fn update_config(
                     clear_jit_embedding_cache("config_profile_or_mrl_changed");
                 }
                 if profile_changed && omni_pro::is_pro_enabled() {
-                    let switched_to_gemma = cloned.embedding_profile == "gemma_unified";
+                    // W5.2: 切换配置仅重载全局文本向量表，移除冗余 warmup_gemma_text（复用 gemma.rs single-flight）
                     tokio::task::spawn_blocking(move || {
                         let _ = reload_global_text_vector_table();
-                        if switched_to_gemma {
-                            if let Err(err) = omni_pro::OmniVisionEngine::warmup_gemma_text() {
-                                tracing::debug!("[OmniServer] 切换至 gemma_unified 后文本塔后台预热跳过: {err}");
-                            }
-                        }
                     });
                 }
                 state.publish_status_event("ok");
@@ -9496,27 +9469,7 @@ async fn search_cluster_handler(
             None
         };
 
-    // Spec §2 S4：前台用户请求（不带 skip header）若当前文本塔已空闲回收/未加载，
-    // 派发独立后台唤醒任务（不随客户端 HTTP 断连取消），加载完成后通过 SSE 广播 loaded。
-    if !skip_if_evicted
-        && is_gemma_request
-        && !omni_pro::OmniVisionEngine::is_gemma_text_loaded_nonblocking()
-    {
-        let state_wakeup = state.clone();
-        tokio::spawn(async move {
-            match tokio::task::spawn_blocking(omni_pro::OmniVisionEngine::warmup_gemma_text).await {
-                Ok(Ok(_)) => {
-                    state_wakeup.publish_status_event("ok");
-                }
-                Ok(Err(err)) => {
-                    tracing::warn!("[HAC] 前台聚类后台唤醒 Gemma 文本塔失败: {err}");
-                }
-                Err(join_err) => {
-                    tracing::warn!("[HAC] 前台聚类后台唤醒 Gemma 任务异常中止: {join_err}");
-                }
-            }
-        });
-    }
+    // W5.2: 移除 HAC 前台冗余 tokio::spawn(warmup_gemma_text)，避免与 gemma.rs single-flight 争锁
 
     let (mut cancel_guard, cancel_flag) = CancelOnDrop::new();
 
