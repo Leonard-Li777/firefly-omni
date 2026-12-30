@@ -549,6 +549,19 @@ pub struct DecisionManifest {
     /// S1+ v1.5 `[N+U]` 共享句向量快分支开关（缺省 `false` 走 v1.0 单 `"logits"` 兼容分支）
     #[serde(default)]
     pub supports_shared_option_embs: bool,
+    /// Gate 0b 5 维量化门禁通过标记（折叠进受签名保护的 manifest.json；默认 false）
+    #[serde(default)]
+    pub review_adoption_gate_passed: bool,
+    /// 可选显式 `model.onnx` 小写 SHA-256 摘要（与 `model_sha256` 双检，失配即 fail-closed）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onnx_sha256: Option<String>,
+    /// 可选 manifest 签名摘要（覆盖包含 `review_adoption_gate_passed` 在内的 canonical payload）
+    #[serde(
+        default,
+        alias = "manifest_signature",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub signature: Option<String>,
 }
 
 /// S1+ / S3+ 决策模型评分器架构（T15：`siamese` | `cross_encoder` | `listwise_schema`）
@@ -603,6 +616,93 @@ impl DecisionManifest {
     pub fn effective_scorer_architecture(&self) -> Result<ScorerArchitecture, DecisionError> {
         ScorerArchitecture::parse_manifest_value(self.scorer_architecture.as_deref())
     }
+
+    /// 有效 `model.onnx` 预期 SHA-256（优先显式 `onnx_sha256`，否则回退 `model_sha256`）
+    pub fn effective_onnx_sha256(&self) -> &str {
+        self.onnx_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.model_sha256)
+    }
+
+    /// 生成供验签使用的确定性 canonical JSON payload（覆盖所有门禁与摘要关键字段）
+    pub fn canonical_manifest_payload(&self) -> String {
+        let payload = serde_json::json!({
+            "manifest_schema_version": self.manifest_schema_version,
+            "min_runtime_version": self.min_runtime_version,
+            "student_id": self.student_id,
+            "quant_variant": self.quant_variant,
+            "template_version": self.template_version,
+            "model_file": self.model_filename(),
+            "model_sha256": self.model_sha256.to_ascii_lowercase(),
+            "onnx_sha256": self.onnx_sha256.as_deref().map(str::to_ascii_lowercase),
+            "tokenizer_sha256": self.tokenizer_sha256.to_ascii_lowercase(),
+            "calibration_sha256": self.calibration_sha256.to_ascii_lowercase(),
+            "calibrations_sha256": self.calibrations_sha256.as_deref().map(str::to_ascii_lowercase),
+            "max_ctx_tokens": self.max_ctx_tokens,
+            "max_seq_len": self.max_seq_len,
+            "scorer_architecture": self.scorer_architecture,
+            "supports_shared_option_embs": self.supports_shared_option_embs,
+            "review_adoption_gate_passed": self.review_adoption_gate_passed,
+        });
+        serde_json::to_string(&payload).unwrap_or_default()
+    }
+}
+
+/// 校验 `manifest.json` 签名（canonical payload SHA-256 或 `manifest.sig`）与显式 `onnx_sha256`
+/// 返回 `(effective_review_adoption_gate_passed, integrity_ok)`；任一失配即 fail-closed + `tracing::warn!`。
+pub fn verify_manifest_integrity_for_load(
+    model_dir: &Path,
+    manifest: &DecisionManifest,
+    actual_model_sha: &str,
+) -> (bool, bool) {
+    let mut integrity_ok = true;
+
+    // 1. 显式 onnx_sha256 与实际 model.onnx 文件逐字节小写比对
+    if let Some(expected_onnx_sha) = manifest
+        .onnx_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if expected_onnx_sha != actual_model_sha {
+            tracing::warn!(
+                expected = %expected_onnx_sha,
+                actual = %actual_model_sha,
+                "[DecisionRuntime] manifest.onnx_sha256 与实际模型文件不匹配，fail-closed 关闭门禁与共享句向量"
+            );
+            integrity_ok = false;
+        }
+    }
+
+    // 2. manifest 签名校验（若内联 signature 或存在 manifest.sig）
+    let sig_from_file = std::fs::read_to_string(model_dir.join("manifest.sig"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let expected_sig = manifest
+        .signature
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(sig_from_file.as_deref());
+
+    if let Some(sig) = expected_sig {
+        let canonical = manifest.canonical_manifest_payload();
+        let actual_digest = hex::encode(Sha256::digest(canonical.as_bytes()));
+        if sig != actual_digest {
+            tracing::warn!(
+                expected_prefix = %sig.chars().take(12).collect::<String>(),
+                actual_prefix = %actual_digest.chars().take(12).collect::<String>(),
+                "[DecisionRuntime] manifest.json 签名校验失败（canonical payload 被篡改），fail-closed 关闭门禁与共享句向量"
+            );
+            integrity_ok = false;
+        }
+    }
+
+    let effective_gate = integrity_ok && manifest.review_adoption_gate_passed;
+    (effective_gate, integrity_ok)
 }
 
 /// 8 元绑定 `calibration.json` 契约
@@ -1020,8 +1120,37 @@ fn parse_and_verify_calibrations_array(
     expected_model_asset_hash: &str,
 ) -> Result<(Vec<DecisionCalibration>, String), DecisionError> {
     let sha = hex::encode(Sha256::digest(bytes));
-    let buckets: Vec<DecisionCalibration> = serde_json::from_slice(bytes)
+    let root: serde_json::Value = serde_json::from_slice(bytes)
         .map_err(|e| DecisionError::CalibrationAssetCorrupt(format!("calibrations.json 解析失败: {e}")))?;
+
+    // 兼容两种物理格式：
+    // 1) 历史纯数组：[DecisionCalibration, ...]
+    // 2) T05 方案 A 内嵌 4 张 Group CRC 分位表对象：{ "buckets": [...], "group_crc": { "k2": ..., "k3_5": ..., "k6_8": ..., "k9_12": ... } }
+    let buckets: Vec<DecisionCalibration> = match root {
+        serde_json::Value::Array(_) => serde_json::from_value(root).map_err(|e| {
+            DecisionError::CalibrationAssetCorrupt(format!("calibrations.json 数组解析失败: {e}"))
+        })?,
+        serde_json::Value::Object(mut obj) => {
+            let arr = obj
+                .remove("buckets")
+                .or_else(|| obj.remove("calibrations"))
+                .ok_or_else(|| {
+                    DecisionError::CalibrationAssetCorrupt(
+                        "calibrations.json 对象格式缺少 buckets 数组字段".to_string(),
+                    )
+                })?;
+            serde_json::from_value(arr).map_err(|e| {
+                DecisionError::CalibrationAssetCorrupt(format!(
+                    "calibrations.json buckets 字段解析失败: {e}"
+                ))
+            })?
+        }
+        _ => {
+            return Err(DecisionError::CalibrationAssetCorrupt(
+                "calibrations.json 必须为 JSON 数组或含 buckets 的对象".to_string(),
+            ));
+        }
+    };
     if buckets.is_empty() {
         return Err(DecisionError::CalibrationAssetCorrupt(
             "calibrations.json 不允许为空数组".to_string(),
@@ -1809,6 +1938,10 @@ pub struct OrtDecisionBackend {
     manifest: DecisionManifest,
     model_asset_hash: String,
     calibrations: DecisionCalibrationBundle,
+    /// 加载期一次性求值锁定的 `[N+U]` 共享句向量生效位（验签/摘要/3张量校验任一失败即 false）
+    effective_supports_shared_option_embs: bool,
+    /// 加载期经验签/`onnx_sha256` 校验后的 Gate 0b 门禁生效位
+    effective_review_adoption_gate_passed: bool,
 }
 
 impl OrtDecisionBackend {
@@ -1825,6 +1958,11 @@ impl OrtDecisionBackend {
         })?;
 
         let model_asset_hash = verify_model_assets(model_dir, &manifest, DECISION_RUNTIME_VERSION)?;
+        let model_path = model_dir.join(manifest.model_filename());
+        let actual_model_sha = sha256_file(&model_path)?;
+        let (effective_review_adoption_gate_passed, integrity_ok) =
+            verify_manifest_integrity_for_load(model_dir, &manifest, &actual_model_sha);
+
         let calibrations = load_effective_calibration_bundle(
             model_dir,
             override_calibration_dir,
@@ -1833,7 +1971,6 @@ impl OrtDecisionBackend {
         )?;
         let tokenizer = HfDecisionTokenizer::from_file(&model_dir.join("tokenizer.json"))?;
 
-        let model_path = model_dir.join(manifest.model_filename());
         let physical_cores = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
@@ -1848,13 +1985,48 @@ impl OrtDecisionBackend {
             ))
         })?;
 
+        let effective_supports_shared_option_embs = integrity_ok
+            && manifest.supports_shared_option_embs
+            && matches!(
+                manifest.effective_scorer_architecture(),
+                Ok(ScorerArchitecture::Siamese)
+            )
+            && pro_decision_scorer()
+                .is_some_and(|s| s.validate_shared_option_embs_session(&session, &manifest));
+
+        let cals_prefix: String = calibrations
+            .calibrations_sha256
+            .as_deref()
+            .unwrap_or(&calibrations.calibration_sha256)
+            .chars()
+            .take(8)
+            .collect();
+        tracing::info!(
+            manifest_claimed = manifest.supports_shared_option_embs,
+            effective = effective_supports_shared_option_embs,
+            effective_max_seq_len = manifest.effective_max_seq_len(),
+            calibrations_sha256_prefix = %cals_prefix,
+            review_adoption_gate_passed = effective_review_adoption_gate_passed,
+            "[DecisionRuntime] loaded model manifest diagnostics"
+        );
+
         Ok(Self {
             session: Mutex::new(session),
             tokenizer,
             manifest,
             model_asset_hash,
             calibrations,
+            effective_supports_shared_option_embs,
+            effective_review_adoption_gate_passed,
         })
+    }
+
+    pub fn effective_supports_shared_option_embs(&self) -> bool {
+        self.effective_supports_shared_option_embs
+    }
+
+    pub fn effective_review_adoption_gate_passed(&self) -> bool {
+        self.effective_review_adoption_gate_passed
     }
 
     pub fn manifest(&self) -> &DecisionManifest {
@@ -2463,6 +2635,15 @@ where
 
 /// 专有 Stage 5 决策推理扩展钩子（由私有 `omni-pro` 实现并注册；CE/Lite 构建为 `None`）
 pub trait ProDecisionScorer: Send + Sync {
+    /// 加载期校验 ORT Session 3 输出张量是否满足 `[N+U]` 共享句向量契约（CE/Lite 缺省 false）
+    fn validate_shared_option_embs_session(
+        &self,
+        _session: &ort::session::Session,
+        _manifest: &DecisionManifest,
+    ) -> bool {
+        false
+    }
+
     fn evaluate_shared_option_embs(
         &self,
         backend: &OrtDecisionBackend,
@@ -2501,12 +2682,11 @@ pub const PRO_V2_REQUIRED_ERROR: &str = "v2.0 CrossEncoder/ListwiseSchema requir
 
 impl DecisionBackend for OrtDecisionBackend {
     fn supports_shared_option_embs(&self) -> bool {
-        pro_decision_scorer().is_some()
-            && matches!(
-                self.manifest.effective_scorer_architecture(),
-                Ok(ScorerArchitecture::Siamese)
-            )
-            && self.manifest.supports_shared_option_embs
+        self.effective_supports_shared_option_embs
+    }
+
+    fn review_adoption_gate_passed(&self) -> bool {
+        self.effective_review_adoption_gate_passed
     }
 
     fn evaluate(
@@ -2564,7 +2744,7 @@ impl DecisionBackend for OrtDecisionBackend {
             ScorerArchitecture::Siamese => {}
         }
 
-        if self.manifest.supports_shared_option_embs {
+        if self.effective_supports_shared_option_embs {
             if let Some(scorer) = pro_decision_scorer() {
                 return scorer.evaluate_shared_option_embs(self, req, cancel);
             }
@@ -2603,6 +2783,11 @@ impl DecisionBackend for OrtDecisionBackend {
 pub trait DecisionBackend: Send + Sync {
     /// 是否支持 S1+ `[N + U]` 共享句向量单次前向（缺省 false）
     fn supports_shared_option_embs(&self) -> bool {
+        false
+    }
+
+    /// Gate 0b 5 维量化门禁通过标记（经加载期验签与 `onnx_sha256` 校验，缺省 false）
+    fn review_adoption_gate_passed(&self) -> bool {
         false
     }
 
@@ -3002,6 +3187,9 @@ mod tests {
             ],
             scorer_architecture: None,
             supports_shared_option_embs: false,
+            review_adoption_gate_passed: false,
+            onnx_sha256: None,
+            signature: None,
         }
     }
 
@@ -4362,5 +4550,136 @@ mod tests {
             ScorerArchitecture::ListwiseSchema
         );
         assert!(ScorerArchitecture::parse_manifest_value(Some("unknown_arch")).is_err());
+    }
+
+    #[test]
+    fn calibrations_json_accepts_embedded_group_crc_object_and_legacy_array() {
+        let model_sha = "a".repeat(64);
+        let tok_sha = "b".repeat(64);
+        let cal_sha = "c".repeat(64);
+        let manifest = sample_manifest(&model_sha, &tok_sha, &cal_sha);
+        let bucket = DecisionCalibration {
+            model_asset_hash: model_sha.clone(),
+            tokenizer_sha256: tok_sha.clone(),
+            quant_variant: QuantVariant::SelectiveInt8,
+            template_version: "tpl-v1".to_string(),
+            language: "zh".to_string(),
+            primitive: DecisionPrimitiveType::Choice,
+            bucket_spec: DECISION_BUCKET_SPEC_CHOICE.to_string(),
+            schema_version: DECISION_CALIBRATION_SCHEMA_VERSION,
+            calibration_version: 1,
+            temperature: 1.25,
+            bias_oos: Some(0.1),
+            reject_threshold: 0.35,
+            accept_threshold: 0.85,
+        };
+
+        // 1) 历史纯数组格式兼容
+        let array_bytes = serde_json::to_vec(&vec![bucket.clone()]).unwrap();
+        let (parsed_arr, sha_arr) =
+            parse_and_verify_calibrations_array(&array_bytes, &manifest, &model_sha).unwrap();
+        assert_eq!(parsed_arr.len(), 1);
+        assert_eq!(sha_arr.len(), 64);
+        assert_eq!(sha_arr, sha_arr.to_ascii_lowercase());
+
+        // 2) T05 方案 A：内嵌 4 张 Group CRC 分位表对象格式解析不拒
+        let obj_bytes = serde_json::to_vec(&serde_json::json!({
+            "buckets": [bucket],
+            "group_crc": {
+                "k2": { "n": 40, "q_hat": 0.12 },
+                "k3_5": { "n": 55, "q_hat": 0.15 },
+                "k6_8": { "n": 48, "q_hat": 0.18 },
+                "k9_12": { "n": 32, "q_hat": 0.21 }
+            }
+        }))
+        .unwrap();
+        let (parsed_obj, sha_obj) =
+            parse_and_verify_calibrations_array(&obj_bytes, &manifest, &model_sha).unwrap();
+        assert_eq!(parsed_obj.len(), 1);
+        assert_eq!(parsed_obj[0].temperature, 1.25);
+        assert_eq!(sha_obj.len(), 64);
+        assert_eq!(sha_obj, sha_obj.to_ascii_lowercase());
+        assert_ne!(sha_arr, sha_obj);
+    }
+
+    #[test]
+    fn verify_manifest_integrity_fail_closed_on_onnx_mismatch_and_tampered_gate() {
+        let dir = make_temp_dir("decision_manifest_integrity");
+        let actual_model_sha = "1".repeat(64);
+        let tok_sha = "2".repeat(64);
+        let cal_sha = "3".repeat(64);
+
+        let mut manifest = sample_manifest(&actual_model_sha, &tok_sha, &cal_sha);
+        manifest.onnx_sha256 = Some(actual_model_sha.clone());
+        manifest.calibrations_sha256 = Some(cal_sha.clone());
+        manifest.max_seq_len = Some(512);
+        manifest.review_adoption_gate_passed = true;
+        let sig = hex::encode(Sha256::digest(manifest.canonical_manifest_payload().as_bytes()));
+        manifest.signature = Some(sig.clone());
+
+        // 正常：签名与 onnx_sha256 均匹配
+        let (gate_ok, integrity_ok) =
+            verify_manifest_integrity_for_load(&dir, &manifest, &actual_model_sha);
+        assert!(integrity_ok);
+        assert!(gate_ok);
+
+        // 篡改 onnx_sha256：fail-closed
+        let mut bad_onnx = manifest.clone();
+        bad_onnx.onnx_sha256 = Some("9".repeat(64));
+        let (gate_bad_onnx, int_bad_onnx) =
+            verify_manifest_integrity_for_load(&dir, &bad_onnx, &actual_model_sha);
+        assert!(!int_bad_onnx);
+        assert!(!gate_bad_onnx);
+
+        // 篡改 review_adoption_gate_passed（保留旧签名）：fail-closed
+        let mut base_false = manifest.clone();
+        base_false.review_adoption_gate_passed = false;
+        let false_sig = hex::encode(Sha256::digest(
+            base_false.canonical_manifest_payload().as_bytes(),
+        ));
+        let mut tampered_gate = base_false;
+        tampered_gate.signature = Some(false_sig);
+        tampered_gate.review_adoption_gate_passed = true;
+        let (gate_tampered, int_tampered) =
+            verify_manifest_integrity_for_load(&dir, &tampered_gate, &actual_model_sha);
+        assert!(!int_tampered);
+        assert!(!gate_tampered);
+
+        // manifest.sig 文件校验同样 fail-closed
+        let mut file_sig_manifest = manifest.clone();
+        file_sig_manifest.signature = None;
+        fs::write(dir.join("manifest.sig"), "deadbeef").unwrap();
+        let (gate_file_sig, int_file_sig) =
+            verify_manifest_integrity_for_load(&dir, &file_sig_manifest, &actual_model_sha);
+        assert!(!int_file_sig);
+        assert!(!gate_file_sig);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn canonical_manifest_payload_changes_when_security_fields_change() {
+        let m = sample_manifest(&"a".repeat(64), &"b".repeat(64), &"c".repeat(64));
+        let base = m.canonical_manifest_payload();
+
+        let mut m1 = m.clone();
+        m1.review_adoption_gate_passed = true;
+        assert_ne!(base, m1.canonical_manifest_payload());
+
+        let mut m2 = m.clone();
+        m2.onnx_sha256 = Some("d".repeat(64));
+        assert_ne!(base, m2.canonical_manifest_payload());
+
+        let mut m3 = m.clone();
+        m3.calibrations_sha256 = Some("e".repeat(64));
+        assert_ne!(base, m3.canonical_manifest_payload());
+
+        let mut m4 = m.clone();
+        m4.template_version = "tpl-v2".to_string();
+        assert_ne!(base, m4.canonical_manifest_payload());
+
+        let mut m5 = m.clone();
+        m5.max_seq_len = Some(1024);
+        assert_ne!(base, m5.canonical_manifest_payload());
     }
 }
