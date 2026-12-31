@@ -601,10 +601,13 @@ pub async fn cluster_session_run_handler(
     let is_gemma = profile.contains("gemma");
     let session_id_for_task = session_id.clone();
 
-    let run_res = tokio::task::spawn_blocking(move || -> anyhow::Result<SearchClusterResponse> {
-        let _run_guard = run_lock_arc.lock().unwrap();
+    let run_res = crate::compute_pools::cluster_compute_pool()
+        .spawn(move || -> anyhow::Result<SearchClusterResponse> {
         let _in_flight = in_flight_guard;
-
+        if cancel_flag.load(Ordering::SeqCst) {
+            anyhow::bail!("SESSION_CANCELLED");
+        }
+        let _run_guard = run_lock_arc.lock().unwrap();
         if cancel_flag.load(Ordering::SeqCst) {
             anyhow::bail!("SESSION_CANCELLED");
         }
@@ -662,7 +665,12 @@ pub async fn cluster_session_run_handler(
             guarded_absorption_min_similarity: req.guarded_absorption_min_similarity,
         };
 
-        let result = search.cluster_with_options(&docs, prompt_emb.as_deref(), cluster_options)?;
+        let result = search.cluster_with_options_cancellable(
+            &docs,
+            prompt_emb.as_deref(),
+            cluster_options,
+            Some(cancel_flag.as_ref()),
+        )?;
         drop(docs);
 
         let resp = SearchClusterResponse {
@@ -689,7 +697,9 @@ pub async fn cluster_session_run_handler(
     match run_res {
         Ok(Ok(resp)) => (StatusCode::OK, Json(resp)).into_response(),
         Ok(Err(err)) => {
-            let cancelled = err.to_string().contains("SESSION_CANCELLED");
+            let err_str = err.to_string();
+            let cancelled =
+                err_str.contains("SESSION_CANCELLED") || err_str.contains("CLUSTER_CANCELLED");
             mgr.finish_run_failed(&session_id, epoch, cancelled);
             (
                 if cancelled {

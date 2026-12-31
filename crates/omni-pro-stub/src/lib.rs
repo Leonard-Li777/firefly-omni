@@ -2720,6 +2720,24 @@ pub mod search {
                 duration_ms: 0,
             })
         }
+        pub fn cluster_with_options_cancellable(
+            &self,
+            _docs: &[ClusterDocument],
+            _prompt_embedding: Option<&[f32]>,
+            _options: ClusterTreeOptions,
+            cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+        ) -> anyhow::Result<ClusterTreeResult> {
+            if let Some(flag) = cancel_flag {
+                if flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    anyhow::bail!("CLUSTER_CANCELLED");
+                }
+            }
+            Ok(ClusterTreeResult {
+                clusters: Vec::new(),
+                unclassified_files: Vec::new(),
+                duration_ms: 0,
+            })
+        }
         pub fn try_cut_cached(
             &self,
             _cache_key: &str,
@@ -2734,6 +2752,29 @@ pub mod search {
             _options: ClusterTreeOptions,
             _cache_key: String,
         ) -> anyhow::Result<ClusterCacheOutcome> {
+            Ok(ClusterCacheOutcome {
+                result: ClusterTreeResult {
+                    clusters: Vec::new(),
+                    unclassified_files: Vec::new(),
+                    duration_ms: 0,
+                },
+                cache_key: None,
+                cache_hit: false,
+            })
+        }
+        pub fn cluster_and_cache_cancellable(
+            &self,
+            _docs: &[ClusterDocument],
+            _prompt_embedding: Option<&[f32]>,
+            _options: ClusterTreeOptions,
+            _cache_key: String,
+            cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+        ) -> anyhow::Result<ClusterCacheOutcome> {
+            if let Some(flag) = cancel_flag {
+                if flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    anyhow::bail!("CLUSTER_CANCELLED");
+                }
+            }
             Ok(ClusterCacheOutcome {
                 result: ClusterTreeResult {
                     clusters: Vec::new(),

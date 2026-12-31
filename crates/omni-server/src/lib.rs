@@ -44,6 +44,7 @@ use omni_pro::{
 };
 
 pub mod cluster_prewarm_session;
+pub mod compute_pools;
 pub mod cpu_engine;
 pub mod routes;
 pub mod service_discovery;
@@ -998,41 +999,34 @@ async fn health_handler(
     Query(query): Query<HealthQuery>,
 ) -> Json<serde_json::Value> {
     let is_pro = omni_pro::is_pro_enabled();
-    let geo_available = if is_pro {
-        let geo = state.geo.clone();
-        tokio::task::spawn_blocking(move || geo.is_available())
-            .await
-            .unwrap_or(false)
-    } else {
-        false
-    };
-    let hownet_available = if is_pro {
-        let hownet = state.hownet.clone();
-        tokio::task::spawn_blocking(move || hownet.is_available())
-            .await
-            .unwrap_or(false)
-    } else {
-        false
-    };
-    let search_available = if is_pro {
-        let search = state.search.clone();
-        // 反映索引服务真实可用性：ensure_index 首调会打开/创建索引入口，
-        // 磁盘或权限异常时返回 Err → false（而非仅凭 is_pro 恒真判断）
-        tokio::task::spawn_blocking(move || search.ensure_index().is_ok())
-            .await
-            .unwrap_or(false)
-    } else {
-        false
-    };
-    // OMW 词库可用性：实际执行一次 SELECT 1 探测只读连接（与 is_pro 无关，直连会话独立）
-    //
-    // 能力位（2026-10-14 新增）：`omwAvailable` 仅证明"连接能跑 SELECT 1"（业务主库同样满足），
-    // 不足以反映**数据源正确性** —— 必须额外暴露 `omwSource` 与 `graphReady`，否则
-    // "语义包被换成业务主库"这类错源完全不可观测（M8 事故因此静默近一个月）。
+    let geo = state.geo.clone();
+    let hownet = state.hownet.clone();
+    let search = state.search.clone();
     let omw = state.omw.clone();
-    let omw_available = tokio::task::spawn_blocking(move || omw.validate())
-        .await
-        .unwrap_or(false);
+    // 独立健康探活线程池：与 Tokio spawn_blocking 池及重型聚类算力池彻底隔离，
+    // 防止大批量聚类占满算力时拖死 /health 探活
+    let (geo_available, hownet_available, search_available, omw_available) =
+        compute_pools::health_probe_pool()
+            .spawn(move || {
+                let geo_ok = if is_pro { geo.is_available() } else { false };
+                let hownet_ok = if is_pro { hownet.is_available() } else { false };
+                // 反映索引服务真实可用性：ensure_index 首调会打开/创建索引入口，
+                // 磁盘或权限异常时返回 Err → false（而非仅凭 is_pro 恒真判断）
+                let search_ok = if is_pro {
+                    search.ensure_index().is_ok()
+                } else {
+                    false
+                };
+                // OMW 词库可用性：实际执行一次 SELECT 1 探测只读连接（与 is_pro 无关，直连会话独立）
+                //
+                // 能力位（2026-10-14 新增）：`omwAvailable` 仅证明"连接能跑 SELECT 1"（业务主库同样满足），
+                // 不足以反映**数据源正确性** —— 必须额外暴露 `omwSource` 与 `graphReady`，否则
+                // "语义包被换成业务主库"这类错源完全不可观测（M8 事故因此静默近一个月）。
+                let omw_ok = omw.validate();
+                (geo_ok, hownet_ok, search_ok, omw_ok)
+            })
+            .await
+            .unwrap_or((false, false, false, false));
     let omw_source_label = omw_source(&state.omw);
     let graph_ready = state.omw.semantic_graph().is_some();
     // 规则资产健康块（规格书 `omni-failure-path-fail-closed-spec.md` §3.3）：
@@ -9515,7 +9509,8 @@ async fn search_cluster_handler(
 
     let (mut cancel_guard, cancel_flag) = CancelOnDrop::new();
 
-    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<ClusterTaskOutcome> {
+    let res = compute_pools::cluster_compute_pool()
+        .spawn(move || -> anyhow::Result<ClusterTaskOutcome> {
         let _keep_gemma_text_alive = _pinned_gemma_text_guard;
         if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
             tracing::debug!("[HAC] 聚类任务尚未开始即检测到取消令牌，提前退出");
@@ -9831,15 +9826,20 @@ async fn search_cluster_handler(
             return Ok(ClusterTaskOutcome::Cancelled);
         }
 
-        let outcome = if cluster_options.disable_keyword_jaccard {
+        let outcome_res = if cluster_options.disable_keyword_jaccard {
             // 禁用关键词 Jaccard 时直接走全选项 HAC 入口，确保不经由旧 3 参数缓存快照路径
-            let result =
-                search.cluster_with_options(&docs, prompt_emb.as_deref(), cluster_options)?;
-            omni_pro::search::ClusterCacheOutcome {
-                result,
-                cache_key: None,
-                cache_hit: false,
-            }
+            search
+                .cluster_with_options_cancellable(
+                    &docs,
+                    prompt_emb.as_deref(),
+                    cluster_options,
+                    Some(cancel_flag.as_ref()),
+                )
+                .map(|result| omni_pro::search::ClusterCacheOutcome {
+                    result,
+                    cache_key: None,
+                    cache_hit: false,
+                })
         } else {
             let new_cache_key = compute_cluster_cache_key(
                 &active_profile,
@@ -9853,9 +9853,26 @@ async fn search_cluster_handler(
                 req.prompt.as_deref(),
                 &docs,
             );
-            search.cluster_and_cache(&docs, prompt_emb.as_deref(), cluster_options, new_cache_key)?
+            search.cluster_and_cache_cancellable(
+                &docs,
+                prompt_emb.as_deref(),
+                cluster_options,
+                new_cache_key,
+                Some(cancel_flag.as_ref()),
+            )
         };
-        let mut outcome = outcome;
+        let mut outcome = match outcome_res {
+            Ok(outcome) => outcome,
+            Err(err) if err.to_string().contains("CLUSTER_CANCELLED") => {
+                tracing::debug!("[HAC] HAC 计算期间检测到取消令牌，提前中止孤儿计算");
+                return Ok(ClusterTaskOutcome::Cancelled);
+            }
+            Err(err) => return Err(err),
+        };
+        if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+            tracing::debug!("[HAC] L1/L2 命名富化前检测到取消令牌，提前退出");
+            return Ok(ClusterTaskOutcome::Cancelled);
+        }
         if req.naming_strategy.as_deref() == Some("ontology_medoid") {
             enrich_clusters_with_l1_l2_naming(&mut outcome.result, &docs, &omw, &hownet);
         }
