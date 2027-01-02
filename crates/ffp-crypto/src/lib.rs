@@ -25,6 +25,16 @@ use chacha20poly1305::{
     ChaCha20Poly1305, Nonce,
 };
 
+/// 定长 32 字节无分支常量时间相等比较（零第三方 crate 依赖）
+#[inline(never)]
+pub fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff: u8 = 0;
+    for i in 0..32 {
+        diff = std::hint::black_box(diff | (a[i] ^ b[i]));
+    }
+    diff == 0
+}
+
 /// 辅助测试与跨 Crate 验证：按规范打包构造一个合法 .ffpc 内存切片
 pub fn build_test_ffpc(
     master_key: &[u8; 32],
@@ -174,5 +184,19 @@ mod tests {
             }
             _ => panic!("预期 KeyEpochMismatch，实际 {:?}", err),
         }
+    }
+
+    #[test]
+    fn test_ct_eq_32_constant_time_semantics() {
+        let a = [0x5Au8; 32];
+        let b = [0x5Au8; 32];
+        assert!(ct_eq_32(&a, &b));
+
+        for idx in [0usize, 1, 15, 16, 31] {
+            let mut c = a;
+            c[idx] ^= 0x01;
+            assert!(!ct_eq_32(&a, &c), "byte {idx} diff must return false");
+        }
+        assert!(!ct_eq_32(&[0u8; 32], &[0xFFu8; 32]));
     }
 }

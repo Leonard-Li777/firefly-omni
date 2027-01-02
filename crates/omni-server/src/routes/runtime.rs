@@ -7,7 +7,7 @@
 //! - 安全门禁：配合 `enforce_local_origin_host` 中间件，并在设置 `FIREFLY_OMNI_TOKEN` 时强制校验 Bearer / `X-Omni-Token`。
 
 use axum::{
-    http::{HeaderMap, HeaderValue, StatusCode},
+    http::{Extensions, HeaderMap, HeaderValue, StatusCode},
     response::IntoResponse,
     Json,
 };
@@ -65,7 +65,16 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn check_omni_token(headers: &HeaderMap) -> Result<(), (StatusCode, Json<RuntimeErrorBody>)> {
+fn check_omni_token(
+    extensions: &Extensions,
+    headers: &HeaderMap,
+) -> Result<(), (StatusCode, Json<RuntimeErrorBody>)> {
+    // Spec v3.0 §4.4 / Ticket 03：外层 Pro 会话中间件验签通过并注入 `ProSessionVerified` 扩展标记时，
+    // 复用外层单一会话凭证放行（严禁用 `omni_pro::is_pro_enabled()` 直接短路）。
+    if extensions.get::<crate::ProSessionVerified>().is_some() {
+        return Ok(());
+    }
+
     let expected = match std::env::var("FIREFLY_OMNI_TOKEN") {
         Ok(v) if !v.trim().is_empty() => v,
         _ => {
@@ -116,8 +125,11 @@ fn check_omni_token(headers: &HeaderMap) -> Result<(), (StatusCode, Json<Runtime
 }
 
 /// GET /v1/runtime/memory
-pub async fn get_runtime_memory_handler(headers: HeaderMap) -> impl IntoResponse {
-    if let Err(err) = check_omni_token(&headers) {
+pub async fn get_runtime_memory_handler(
+    extensions: Extensions,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(err) = check_omni_token(&extensions, &headers) {
         return err.into_response();
     }
     let snapshot = tokio::task::spawn_blocking(|| global_session_vault().snapshot())
@@ -128,10 +140,11 @@ pub async fn get_runtime_memory_handler(headers: HeaderMap) -> impl IntoResponse
 
 /// POST /v1/runtime/evict
 pub async fn post_runtime_evict_handler(
+    extensions: Extensions,
     headers: HeaderMap,
     Json(req): Json<RuntimeEvictRequest>,
 ) -> impl IntoResponse {
-    if let Err(err) = check_omni_token(&headers) {
+    if let Err(err) = check_omni_token(&extensions, &headers) {
         return err.into_response();
     }
 

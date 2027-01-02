@@ -1,3 +1,4 @@
+// @oss-thin-shell: HTTP router shell & middleware delegation to omni-pro::run_startup_handshake / verify_session_token_hex
 use axum::{
     body::Body,
     extract::{DefaultBodyLimit, Multipart, Query, State},
@@ -166,6 +167,7 @@ impl AppState {
             master_db_path,
             target_vectors_dir,
             gemma_text_state: omni_pro::OmniVisionEngine::gemma_text_state().to_string(),
+            decision_load_state: Some(routes::decision::decision_load_state_wire().to_string()),
         }
     }
 
@@ -272,7 +274,14 @@ pub struct GeoReverseRequest {
     pub max_any_km: Option<f64>,
 }
 
-pub fn create_app_router(state: AppState) -> Router {
+/// Pro 单会话凭证已通过外层 `require_pro_session` 中间件验签的请求扩展标记（Spec v3.0 §4.4）
+///
+/// 下游端点（如 `routes::runtime::check_omni_token`）仅在 `Request::extensions()` 存在本类型时
+/// 复用外层验签结果，严禁通过 `omni_pro::is_pro_enabled()` 直接短路鉴权。
+#[derive(Clone, Copy, Debug)]
+pub struct ProSessionVerified(());
+
+fn build_base_and_cpu_routes(state: AppState) -> Router {
     // 1. 基础开源接口 (Open-Core Endpoints)
     let mut router = Router::new()
         .route("/health", get(health_handler))
@@ -458,11 +467,76 @@ pub fn create_app_router(state: AppState) -> Router {
         .layer(DefaultBodyLimit::max(500 * 1024 * 1024))
         .with_state(state.clone());
 
-    let router = cpu_engine::register_cpu_engine_routes(router, Arc::clone(&state.cpu_slot));
-    router.layer(axum::middleware::from_fn_with_state(
-        state.instance_id.clone(),
+    cpu_engine::register_cpu_engine_routes(router, Arc::clone(&state.cpu_slot))
+}
+
+/// 开源 CE 及既有集成测试通用路由入口（签名与零鉴权行为保持完全兼容）
+pub fn create_app_router(state: AppState) -> Router {
+    let instance_id = state.instance_id.clone();
+    build_base_and_cpu_routes(state).layer(axum::middleware::from_fn_with_state(
+        instance_id,
         attach_omni_instance_id_header,
     ))
+}
+
+/// Pro 生产/开发全量鉴权路由入口（Spec v3.0 §4.4）：
+/// 1. `require_pro_session` 覆盖全部端点（含 `/health`、`/api/version`、SSE、`/v1/engines/cpu/*`、`/v1/runtime/*` 等）
+/// 2. `attach_omni_instance_id_header` 位于最外层，确保即便 401 响应也携带同源 `X-Omni-Instance-Id`
+pub fn create_pro_authenticated_router(
+    state: AppState,
+    session_token: omni_core::decision_runtime::Zeroizing<[u8; 32]>,
+) -> Router {
+    let instance_id = state.instance_id.clone();
+    let expected = Arc::new(session_token);
+    build_base_and_cpu_routes(state)
+        .layer(axum::middleware::from_fn_with_state(
+            expected,
+            require_pro_session,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            instance_id,
+            attach_omni_instance_id_header,
+        ))
+}
+
+/// Pro 全局单会话凭证校验中间件（接受 `Authorization: Bearer <64-hex>` 或 `X-Omni-Token: <64-hex>`）
+async fn require_pro_session(
+    State(expected_token): State<Arc<omni_core::decision_runtime::Zeroizing<[u8; 32]>>>,
+    mut req: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let provided = if let Some(auth_val) = req.headers().get(axum::http::header::AUTHORIZATION) {
+        auth_val.to_str().ok().and_then(|raw| {
+            let trimmed = raw.trim();
+            (trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer "))
+                .then(|| trimmed[7..].trim())
+                .filter(|t| !t.is_empty())
+        })
+    } else {
+        req.headers()
+            .get("x-omni-token")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+    };
+
+    let authorized = provided
+        .map(|hex| omni_pro::verify_session_token_hex(hex, expected_token.as_ref()))
+        .unwrap_or(false);
+
+    if authorized {
+        req.extensions_mut().insert(ProSessionVerified(()));
+        next.run(req).await
+    } else {
+        (
+            axum::http::StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({
+                "error_code": "UNAUTHORIZED_PRO_SESSION",
+                "message": "missing or invalid pro session token"
+            })),
+        )
+            .into_response()
+    }
 }
 
 /// 全局响应头中间件：为所有 HTTP 响应统一附加同源 `X-Omni-Instance-Id` 身份头（spec §2.1 / §3.2）
@@ -488,7 +562,8 @@ async fn version_handler() -> Json<serde_json::Value> {
         "status": "ok",
         "server": "firefly-omni",
         "version": env!("CARGO_PKG_VERSION"),
-        "isPro": is_pro
+        "isPro": is_pro,
+        "decisionLoadState": routes::decision::decision_load_state_wire(),
     }))
 }
 
@@ -585,6 +660,7 @@ async fn engine_status_handler(
         "mountManifest": mount_manifest,
         "idleTimeoutSeconds": 300,
         "isPro": is_pro,
+        "decisionLoadState": routes::decision::decision_load_state_wire(),
         "version": env!("CARGO_PKG_VERSION"),
         "masterDbPath": master_db_path,
         "targetVectorsDir": target_vectors_dir,
@@ -1642,6 +1718,13 @@ pub fn is_pro_enabled() -> bool {
 pub async fn start_server_with_bootstrap(
     cfg: omni_core::OmniBootstrapConfig,
 ) -> anyhow::Result<()> {
+    start_server_with_bootstrap_and_handshake(cfg, false).await
+}
+
+pub async fn start_server_with_bootstrap_and_handshake(
+    cfg: omni_core::OmniBootstrapConfig,
+    pro_handshake_stdio: bool,
+) -> anyhow::Result<()> {
     cfg.validate()?;
     let addr: SocketAddr = cfg
         .listen_addr
@@ -1657,6 +1740,7 @@ pub async fn start_server_with_bootstrap(
         cfg.storage.vectors_dir.clone(),
         cfg.storage.user_data_dir.clone(),
         Some(cfg),
+        pro_handshake_stdio,
     )
     .await
 }
@@ -1670,6 +1754,29 @@ pub async fn start_server(
     vectors_path: Option<PathBuf>,
     discovery_dir: Option<PathBuf>,
 ) -> anyhow::Result<()> {
+    start_server_with_handshake(
+        addr,
+        db_path,
+        pack_path,
+        embedding_profile,
+        mrl_dimension,
+        vectors_path,
+        discovery_dir,
+        false,
+    )
+    .await
+}
+
+pub async fn start_server_with_handshake(
+    addr: SocketAddr,
+    db_path: Option<PathBuf>,
+    pack_path: Option<PathBuf>,
+    embedding_profile: Option<String>,
+    mrl_dimension: Option<usize>,
+    vectors_path: Option<PathBuf>,
+    discovery_dir: Option<PathBuf>,
+    pro_handshake_stdio: bool,
+) -> anyhow::Result<()> {
     start_server_inner(
         addr,
         db_path,
@@ -1679,6 +1786,7 @@ pub async fn start_server(
         vectors_path,
         discovery_dir,
         None,
+        pro_handshake_stdio,
     )
     .await
 }
@@ -1692,11 +1800,30 @@ async fn start_server_inner(
     vectors_path: Option<PathBuf>,
     discovery_dir: Option<PathBuf>,
     bootstrap: Option<omni_core::OmniBootstrapConfig>,
+    pro_handshake_stdio: bool,
 ) -> anyhow::Result<()> {
     tracing::info!(
         "[OmniServer] 启动构建态: build_profile={}",
         if cfg!(debug_assertions) { "debug" } else { "release" }
     );
+    // Spec v3.0 §4.2：Pro 完整版在加载任何重型模型与绑定 HTTP 端口前，必须通过匿名管道完成双向 AEAD 握手，
+    // 并将同一个 stdin BufReader 移交至后续 watch_stdin 停机监听，避免双读竞争。
+    let mut pro_stdin_reader: Option<tokio::io::BufReader<tokio::io::Stdin>> = None;
+    let mut pro_session_token: Option<omni_core::decision_runtime::Zeroizing<[u8; 32]>> = None;
+    if omni_pro::is_pro_enabled() {
+        let mut reader = tokio::io::BufReader::new(tokio::io::stdin());
+        match omni_pro::run_startup_handshake(&mut reader, pro_handshake_stdio).await {
+            Ok(res) => {
+                pro_session_token = Some(res.session_token);
+            }
+            Err(err) => {
+                omni_pro::exit_on_handshake_failure(&err);
+            }
+        }
+        pro_stdin_reader = Some(reader);
+        omni_pro::register_pro_decision_bundle_loader();
+        omni_pro::register_pro_decision_scorer();
+    }
     if let Some(ref cfg) = bootstrap {
         // 一旦通过 --bootstrap 启动，即便 plugin_mounts_file 为 None（如宿主写盘失败），
         // 仍锁定 strict=true 以强制进入 strict_missing_manifest (Fail-Closed)，严禁退化至 legacy_env_fallback
@@ -1715,8 +1842,25 @@ async fn start_server_inner(
             "DirectML 禁用标志已置位（桌面端检测到 DirectML 原生崩溃后强制 CPU 兜底）",
         );
     }
-    // 启动期按环境变量尝试自动加载 Track A 决策模型（失败仅记日志并优雅降级 Tier 3，绝不阻断启动）
-    routes::decision::load_decision_model_from_env();
+    // Track A 决策模型加载策略：
+    // - Pro 完整版：绝不在握手/绑定端口前同步加载 200MB .ffpc；若挂载了决策模型目录，先预置 Loading 状态，
+    //   待 HTTP 端口绑定与 FIREFLY_READY 发布后再后台单飞解密加载，终态通过 SSE 广播。
+    // - CE 开源版：保持既有同步加载 + 优雅降级 Tier 3 路径。
+    let pending_bg_decision_load: Option<(u64, PathBuf, Option<PathBuf>)> =
+        if omni_pro::is_pro_enabled() {
+            routes::decision::resolve_decision_model_dirs().map(|(model_dir, cal_dir)| {
+                let task_gen = routes::decision::decision_manager().begin_background_load();
+                tracing::info!(
+                    "[DecisionRuntime] 已检测到决策模型目录 ({})，预置 Loading 状态 (gen={})，待绑定端口后后台加载",
+                    model_dir.display(),
+                    task_gen
+                );
+                (task_gen, model_dir, cal_dir)
+            })
+        } else {
+            routes::decision::load_decision_model_from_env();
+            None
+        };
     let mut initial_config = load_config_from_disk();
     if let Some(profile) = embedding_profile {
         initial_config.embedding_profile = profile;
@@ -2101,10 +2245,29 @@ async fn start_server_inner(
         info!("omni-tts eager startup pre-warm skipped (OMNI_TTS_EAGER_WARMUP != 1, using on-demand POST /session)");
     }
 
-    let app = create_app_router(state.clone());
+    let app = if let Some(session_token) = pro_session_token {
+        create_pro_authenticated_router(state.clone(), session_token)
+    } else {
+        create_app_router(state.clone())
+    };
 
     // 绑定成功后双通道发布：① stdout FIREFLY_READY <1ms 快路径；② <userData>/run/omni-config.json 退避原子写盘
     service_discovery::emit_firefly_ready_stdout(actual_port, std::process::id(), &instance_id);
+    if let Some((task_gen, model_dir, cal_dir)) = pending_bg_decision_load {
+        let state_bg = state.clone();
+        routes::decision::spawn_background_decision_load(
+            task_gen,
+            model_dir,
+            cal_dir,
+            move |terminal_state| {
+                tracing::info!(
+                    "[DecisionRuntime] 后台单飞加载进入终态 ({})，广播 SSE 状态更新",
+                    terminal_state
+                );
+                state_bg.publish_status_event("ok");
+            },
+        );
+    }
     if let Some(ref ud_dir) = resolved_user_data_dir {
         let discovery_payload = service_discovery::build_discovery_payload_from_state(&state);
         match service_discovery::write_discovery_file(ud_dir, &discovery_payload) {
@@ -2134,10 +2297,15 @@ async fn start_server_inner(
     );
 
     let shutdown_state = state.clone();
-    let watch_stdin = bootstrap
-        .as_ref()
-        .map(|b| b.runtime.watch_stdin)
-        .unwrap_or_else(|| std::env::var("OMNI_WATCH_STDIN").map(|v| v == "1").unwrap_or(false));
+    let watch_stdin = pro_stdin_reader.is_some()
+        || bootstrap
+            .as_ref()
+            .map(|b| b.runtime.watch_stdin)
+            .unwrap_or_else(|| {
+                std::env::var("OMNI_WATCH_STDIN")
+                    .map(|v| v == "1")
+                    .unwrap_or(false)
+            });
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             tokio::select! {
@@ -2147,13 +2315,23 @@ async fn start_server_inner(
                         return;
                     }
                     use tokio::io::AsyncReadExt;
-                    let mut stdin = tokio::io::stdin();
                     let mut buf = [0u8; 1];
-                    loop {
-                        match stdin.read(&mut buf).await {
-                            Ok(0) => break, // 真正读到 EOF (宿主进程已销毁)
-                            Ok(_) => continue, // 宿主写入了心跳或数据，继续等待
-                            Err(_) => break, // 管道断开
+                    if let Some(mut reader) = pro_stdin_reader {
+                        loop {
+                            match reader.read(&mut buf).await {
+                                Ok(0) => break, // 真正读到 EOF (宿主进程已销毁)
+                                Ok(_) => continue, // 宿主写入了心跳或数据，继续等待
+                                Err(_) => break, // 管道断开
+                            }
+                        }
+                    } else {
+                        let mut stdin = tokio::io::stdin();
+                        loop {
+                            match stdin.read(&mut buf).await {
+                                Ok(0) => break, // 真正读到 EOF (宿主进程已销毁)
+                                Ok(_) => continue, // 宿主写入了心跳或数据，继续等待
+                                Err(_) => break, // 管道断开
+                            }
                         }
                     }
                 } => {

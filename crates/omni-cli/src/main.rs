@@ -55,6 +55,9 @@ enum Commands {
         /// 服务发现文件根目录（缺省时取 FIREFLY_USER_DATA_DIR 或 --db-path 父目录，写入 <dir>/run/omni-config.json）
         #[arg(long)]
         discovery_dir: Option<String>,
+        /// 启用 Pro 宿主 stdio 双向握手协议（Spec v3.0 §4.2，由 Desktop 宿主传入）
+        #[arg(long)]
+        pro_handshake_stdio: bool,
     },
     /// 输出编译期固化的自描述契约握手 JSON（零 I/O、零日志初始化）
     Contract {
@@ -153,12 +156,14 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             mrl_dimension,
             vectors_path,
             discovery_dir,
+            pro_handshake_stdio,
         }) => {
             let res = if let Some(bootstrap_path) = bootstrap {
                 let cfg = omni_core::OmniBootstrapConfig::load_from_file(std::path::Path::new(
                     bootstrap_path,
                 ))?;
-                omni_server::start_server_with_bootstrap(cfg).await
+                omni_server::start_server_with_bootstrap_and_handshake(cfg, *pro_handshake_stdio)
+                    .await
             } else {
                 let cfg = build_standalone_bootstrap_config(
                     addr,
@@ -171,7 +176,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 );
                 if let Some(explicit_pack) = pack_path.as_deref().map(std::path::PathBuf::from) {
                     let socket_addr: SocketAddr = cfg.listen_addr.parse()?;
-                    omni_server::start_server(
+                    omni_server::start_server_with_handshake(
                         socket_addr,
                         cfg.storage.db_path.clone(),
                         Some(explicit_pack),
@@ -179,10 +184,15 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                         Some(cfg.runtime.mrl_dimension),
                         cfg.storage.vectors_dir.clone(),
                         cfg.storage.user_data_dir.clone(),
+                        *pro_handshake_stdio,
                     )
                     .await
                 } else {
-                    omni_server::start_server_with_bootstrap(cfg).await
+                    omni_server::start_server_with_bootstrap_and_handshake(
+                        cfg,
+                        *pro_handshake_stdio,
+                    )
+                    .await
                 }
             };
             omni_extract::shutdown_exiftool_daemon();

@@ -44,6 +44,14 @@ pub struct OmniStatusEvent {
     /// EmbeddingGemma 文本塔运行态三态："cold_uninitialized" | "loaded" | "idle_evicted"
     #[serde(rename = "gemma_text_state", default = "default_gemma_text_state")]
     pub gemma_text_state: String,
+    /// Track A 决策模型加载态（camelCase: `decisionLoadState`）：
+    /// "not_mounted" | "loading" | "ready" | "unloaded" | "epoch_mismatch" | "failed"
+    #[serde(
+        rename = "decisionLoadState",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub decision_load_state: Option<String>,
 }
 
 /// 实例级服务发现文件 Schema V1（与 TS 侧 ServiceDiscoveryFileV1 对齐）

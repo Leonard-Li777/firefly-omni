@@ -13,6 +13,42 @@ pub fn is_text_nsfw_l3_ready() -> bool {
 
 pub fn register_pro_decision_scorer() {}
 
+pub fn register_pro_decision_bundle_loader() {}
+
+pub mod pro_handshake {
+    use omni_core::decision_runtime::Zeroizing;
+    use tokio::io::{AsyncRead, BufReader};
+
+    pub struct ProHandshakeResult {
+        pub session_token: Zeroizing<[u8; 32]>,
+        pub effective_master_key: Zeroizing<[u8; 32]>,
+        pub ack_hex: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ProHandshakeError;
+
+    pub async fn run_startup_handshake<R: AsyncRead + Unpin>(
+        _reader: &mut BufReader<R>,
+        _pro_handshake_stdio: bool,
+    ) -> Result<ProHandshakeResult, ProHandshakeError> {
+        Err(ProHandshakeError)
+    }
+
+    pub fn exit_on_handshake_failure(_err: &ProHandshakeError) -> ! {
+        std::process::exit(78);
+    }
+
+    pub fn verify_session_token_hex(_candidate_hex: &str, _expected_raw: &[u8; 32]) -> bool {
+        false
+    }
+}
+
+pub use pro_handshake::{
+    exit_on_handshake_failure, run_startup_handshake, verify_session_token_hex, ProHandshakeError,
+    ProHandshakeResult,
+};
+
 pub fn register_pro_provenance_provider() {}
 
 pub fn register_pro_windows_memory_probe() {}

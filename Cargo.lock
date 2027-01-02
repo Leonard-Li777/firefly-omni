@@ -4968,10 +4968,14 @@ version = "0.1.20"
 dependencies = [
  "aes-gcm",
  "anyhow",
+ "base64 0.22.1",
+ "chacha20poly1305",
  "crc32fast",
+ "ffp-crypto",
  "futures-util",
  "goblin",
  "hex",
+ "hkdf",
  "image 0.25.10",
  "jieba-rs",
  "kamadak-exif",
@@ -5004,6 +5008,7 @@ dependencies = [
  "unicode-segmentation",
  "url",
  "windows-sys 0.59.0",
+ "zeroize",
  "zstd",
 ]
 

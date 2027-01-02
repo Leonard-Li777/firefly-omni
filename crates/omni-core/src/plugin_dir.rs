@@ -196,7 +196,8 @@ pub fn builtin_hard_floor_bytes(resource_id: &str) -> u64 {
         "bekko-a8m" => 50_000_000,
         "pocket-cpu-int8-onnx" => 10_000_000,
         "chinese-clip" | "mobile-clip" | "nsfw-mobilenetv2" | "nsfw-l3" | "sensevoice-onnx"
-        | "moss-tts" | "m5-tts" => 1_000_000,
+        | "moss-tts" | "m5-tts" | "decision-model-cpu-onnx-avx2"
+        | "decision-model-cpu-onnx-vnni" | "decision-model-cpu-onnx-arm64" => 1_000_000,
         "embeddinggemma-2-onnx" => 100_000,
         _ => 1,
     }
@@ -229,6 +230,9 @@ pub fn builtin_expected_slot(resource_id: &str) -> Option<&'static str> {
         "nsfw-mobilenetv2" | "nsfw-l3" => Some("perception_nsfw"),
         "moss-tts" | "m5-tts" => Some("voice_tts"),
         "sensevoice-onnx" => Some("voice_asr"),
+        "decision-model-cpu-onnx-avx2"
+        | "decision-model-cpu-onnx-vnni"
+        | "decision-model-cpu-onnx-arm64" => Some("decision_model"),
         _ => None,
     }
 }

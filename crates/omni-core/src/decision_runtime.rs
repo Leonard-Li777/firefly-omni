@@ -1,4 +1,5 @@
 //! Track A 决策模型运行时（零 Python、纯 CPU `ort`、编译期 `EpPolicy::CpuOnly`）
+// @oss-thin-shell: FFDM container framing, 6-state runtime manager, and ProDecisionBundleLoader trait (actual .ffpc decryption & split-key live in omni-pro)
 //!
 //! 对齐 `docs/specs/decision-model-plugin-and-distillation-spec.md`（v1.10.4）：
 //! §2.1 编译期 EP 画像 / 线程配额 / 并发背压 / 资产校验
@@ -19,8 +20,106 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::sync::{Notify, Semaphore};
+pub use zeroize::Zeroizing;
 
-use crate::ort_runtime::{EpPolicy, ModelProfile, OmniOrtRuntime};
+use crate::ort_runtime::{EpPolicy, ModelProfile, ModelTier, OmniOrtRuntime};
+
+/// 决策模型 `.ffpc` v2 加密容器槽位名
+pub const DECISION_MODEL_FFPC_SLOT: &str = "decision_model";
+/// 决策模型 `.ffpc` v2 加密容器角色名
+pub const DECISION_MODEL_FFPC_ROLE: &str = "decision_bundle";
+/// 决策模型 `FFDM` 单文件双载荷内部明文帧魔数
+pub const DECISION_FFDM_MAGIC: &[u8; 4] = b"FFDM";
+/// 决策模型 `FFDM` 内部明文帧版本号
+pub const DECISION_FFDM_VERSION: u16 = 1;
+/// `FFDM` 固定头长度：magic(4) + version(2) + onnx_len(4) + tok_len(4)
+pub const DECISION_FFDM_HEADER_LEN: usize = 14;
+/// `.ffpc` 磁盘容器最大允许字节数（320 MiB，分配缓冲前强校验）
+pub const DECISION_MAX_FFPC_FILE_BYTES: usize = 320 * 1024 * 1024;
+/// 单文件自包含 ONNX 最大允许字节数（256 MiB）
+pub const DECISION_MAX_ONNX_BYTES: usize = 256 * 1024 * 1024;
+/// 裁剪后 `tokenizer.json` 最大允许字节数（32 MiB）
+pub const DECISION_MAX_TOK_BYTES: usize = 32 * 1024 * 1024;
+/// `FFDM` 明文总帧上限（封包与运行时共用）
+pub const DECISION_MAX_FFDM_PLAINTEXT_BYTES: usize =
+    DECISION_FFDM_HEADER_LEN + DECISION_MAX_ONNX_BYTES + DECISION_MAX_TOK_BYTES;
+
+/// 封装单文件自包含 ONNX 与裁剪 `tokenizer.json` 为 `FFDM` 双载荷明文帧
+///
+/// // @pitfall: commit_from_memory 要求单文件自包含 ONNX，严禁拆出 .onnx_data
+pub fn encode_ffdm_frame(onnx_bytes: &[u8], tok_bytes: &[u8]) -> Result<Vec<u8>, DecisionError> {
+    if onnx_bytes.is_empty() || onnx_bytes.len() > DECISION_MAX_ONNX_BYTES {
+        return Err(DecisionError::FfpcDecryptFailed(
+            FfpcDecryptFailureReason::FfdmFrameCorrupt,
+        ));
+    }
+    if tok_bytes.is_empty() || tok_bytes.len() > DECISION_MAX_TOK_BYTES {
+        return Err(DecisionError::FfpcDecryptFailed(
+            FfpcDecryptFailureReason::FfdmFrameCorrupt,
+        ));
+    }
+    let total_len = DECISION_FFDM_HEADER_LEN
+        .checked_add(onnx_bytes.len())
+        .and_then(|v| v.checked_add(tok_bytes.len()))
+        .filter(|&v| v <= DECISION_MAX_FFDM_PLAINTEXT_BYTES)
+        .ok_or(DecisionError::FfpcDecryptFailed(
+            FfpcDecryptFailureReason::FfdmFrameCorrupt,
+        ))?;
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(DECISION_FFDM_MAGIC);
+    out.extend_from_slice(&DECISION_FFDM_VERSION.to_le_bytes());
+    out.extend_from_slice(&(onnx_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(tok_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(onnx_bytes);
+    out.extend_from_slice(tok_bytes);
+    Ok(out)
+}
+
+/// 零拷贝切片解析 `FFDM` 双载荷明文帧（严格边界检查，任何越界/零长/尾部垃圾一律 fail-closed）
+pub fn parse_ffdm_frame<'a>(plaintext: &'a [u8]) -> Result<(&'a [u8], &'a [u8]), DecisionError> {
+    if plaintext.len() < DECISION_FFDM_HEADER_LEN
+        || plaintext.len() > DECISION_MAX_FFDM_PLAINTEXT_BYTES
+    {
+        return Err(DecisionError::FfpcDecryptFailed(
+            FfpcDecryptFailureReason::FfdmFrameCorrupt,
+        ));
+    }
+    if &plaintext[0..4] != DECISION_FFDM_MAGIC {
+        return Err(DecisionError::FfpcDecryptFailed(
+            FfpcDecryptFailureReason::FfdmFrameCorrupt,
+        ));
+    }
+    let version = u16::from_le_bytes([plaintext[4], plaintext[5]]);
+    if version != DECISION_FFDM_VERSION {
+        return Err(DecisionError::FfpcDecryptFailed(
+            FfpcDecryptFailureReason::FfdmFrameCorrupt,
+        ));
+    }
+    let onnx_len = u32::from_le_bytes([plaintext[6], plaintext[7], plaintext[8], plaintext[9]]) as usize;
+    let tok_len = u32::from_le_bytes([plaintext[10], plaintext[11], plaintext[12], plaintext[13]]) as usize;
+    if onnx_len == 0
+        || onnx_len > DECISION_MAX_ONNX_BYTES
+        || tok_len == 0
+        || tok_len > DECISION_MAX_TOK_BYTES
+    {
+        return Err(DecisionError::FfpcDecryptFailed(
+            FfpcDecryptFailureReason::FfdmFrameCorrupt,
+        ));
+    }
+    let expected_len = DECISION_FFDM_HEADER_LEN
+        .checked_add(onnx_len)
+        .and_then(|v| v.checked_add(tok_len));
+    if expected_len != Some(plaintext.len()) {
+        return Err(DecisionError::FfpcDecryptFailed(
+            FfpcDecryptFailureReason::FfdmFrameCorrupt,
+        ));
+    }
+    let onnx_end = DECISION_FFDM_HEADER_LEN + onnx_len;
+    Ok((
+        &plaintext[DECISION_FFDM_HEADER_LEN..onnx_end],
+        &plaintext[onnx_end..],
+    ))
+}
 
 /// 协议层临时逃生键（严禁裸串落库，持久化须映射为 `SENTINEL_NAMES.UNCLASSIFIED`）
 pub const DECISION_ESCAPE_OPTION_KEY: &str = "none_of_the_above";
@@ -423,11 +522,28 @@ pub struct DecisionUnloadResponse {
     pub in_flight_remaining: usize,
 }
 
+/// `.ffpc` 解密/装载内部细分失败原因（仅用于 `tracing::warn!` 脱敏日志，严禁透传至 HTTP 响应体防 oracle）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FfpcDecryptFailureReason {
+    HeaderMismatch,
+    EpochMismatch,
+    Sha256Mismatch,
+    AeadAuthFailed,
+    FfdmFrameCorrupt,
+    OrtCommitFailed,
+    TokenizerParseFailed,
+    HandshakeKeyUnavailable,
+    ExternalDataForbidden,
+    PlainOnnxForbidden,
+}
+
 /// 运行时错误类型
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum DecisionError {
     #[error("决策模型未安装")]
     ModelNotInstalled,
+    #[error("决策模型 .ffpc 解密或纯内存装载失败: {0:?}")]
+    FfpcDecryptFailed(FfpcDecryptFailureReason),
     #[error("运行时版本不兼容: min_runtime_version={min}, current={current}")]
     RuntimeVersionIncompatible { min: String, current: String },
     #[error("当前 CPU 指令集不支持量化变体: {0}")]
@@ -470,6 +586,7 @@ impl DecisionError {
             Self::CalibrationAssetCorrupt(_) => DecisionDegradeReason::CalibrationAssetCorrupt,
             Self::ContextLimitExceeded(_) => DecisionDegradeReason::ContextLimitExceeded,
             Self::RuntimeVersionIncompatible { .. }
+            | Self::FfpcDecryptFailed(_)
             | Self::UnsupportedCpuVariant(_)
             | Self::UnsafeAssetPath(_)
             | Self::AssetIo(_)
@@ -486,6 +603,7 @@ impl DecisionError {
     pub const fn sub_reason(&self) -> &'static str {
         match self {
             Self::ModelNotInstalled => "model_not_installed",
+            Self::FfpcDecryptFailed(_) => "decision_ffpc_decrypt_failed",
             Self::RuntimeVersionIncompatible { .. } => "runtime_version_incompatible",
             Self::UnsupportedCpuVariant(_) => "unsupported_cpu_variant",
             Self::UnsafeAssetPath(_) => "unsafe_asset_path",
@@ -562,6 +680,32 @@ pub struct DecisionManifest {
         skip_serializing_if = "Option::is_none"
     )]
     pub signature: Option<String>,
+    /// 资产封装格式（`"ffpc_v2"` | `"plain_onnx"`；缺省 `None` 视为 CE/旧明文格式）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_format: Option<String>,
+    /// `.ffpc` 单文件加密容器相对文件名（例如 `"decision-model.ffpc"`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ffpc_file: Option<String>,
+    /// 磁盘 `.ffpc` 密文文件 64-hex 小写 SHA-256（解密前强校验）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ffpc_sha256: Option<String>,
+    /// `.ffpc` v2 头部 16B `resource_id_hash` 的 32-hex 小写全量摘要
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_id_hash: Option<String>,
+    /// `.ffpc` 密钥代次（必须严格等于 `ffp_crypto::LOCAL_KEY_EPOCH` 与头部 `key_epoch`）
+    #[serde(
+        default,
+        alias = "ffpc_key_epoch",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub key_epoch: Option<u16>,
+}
+
+impl DecisionManifest {
+    /// 是否为 Pro `.ffpc` v2 加密容器资产格式
+    pub fn is_ffpc_v2(&self) -> bool {
+        self.asset_format.as_deref() == Some("ffpc_v2")
+    }
 }
 
 /// S1+ / S3+ 决策模型评分器架构（T15：`siamese` | `cross_encoder` | `listwise_schema`）
@@ -627,8 +771,11 @@ impl DecisionManifest {
     }
 
     /// 生成供验签使用的确定性 canonical JSON payload（覆盖所有门禁与摘要关键字段）
+    ///
+    /// 仅当 `asset_format == Some("ffpc_v2")` 时合并序列化 5 个 `.ffpc` 扩展字段，
+    /// `None`/`"plain_onnx"` 保持原 16 字段载荷逐字节不变以保障 CE 与既有夹具零回归。
     pub fn canonical_manifest_payload(&self) -> String {
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "manifest_schema_version": self.manifest_schema_version,
             "min_runtime_version": self.min_runtime_version,
             "student_id": self.student_id,
@@ -646,6 +793,30 @@ impl DecisionManifest {
             "supports_shared_option_embs": self.supports_shared_option_embs,
             "review_adoption_gate_passed": self.review_adoption_gate_passed,
         });
+        if self.asset_format.as_deref() == Some("ffpc_v2") {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert(
+                    "asset_format".to_string(),
+                    serde_json::json!("ffpc_v2"),
+                );
+                obj.insert(
+                    "ffpc_file".to_string(),
+                    serde_json::json!(self.ffpc_file.as_deref()),
+                );
+                obj.insert(
+                    "ffpc_sha256".to_string(),
+                    serde_json::json!(self.ffpc_sha256.as_deref().map(str::to_ascii_lowercase)),
+                );
+                obj.insert(
+                    "resource_id_hash".to_string(),
+                    serde_json::json!(self.resource_id_hash.as_deref().map(str::to_ascii_lowercase)),
+                );
+                obj.insert(
+                    "key_epoch".to_string(),
+                    serde_json::json!(self.key_epoch),
+                );
+            }
+        }
         serde_json::to_string(&payload).unwrap_or_default()
     }
 }
@@ -930,42 +1101,92 @@ pub fn verify_model_assets(
         ));
     }
 
-    // 主模型文件
-    let model_file = manifest.model_filename();
-    validate_safe_rel_path(model_file)?;
-    let model_path = model_dir.join(model_file);
-    let actual_model_sha = sha256_file(&model_path)?;
-    if !actual_model_sha.eq_ignore_ascii_case(&manifest.model_sha256) {
-        return Err(DecisionError::AssetHashMismatch {
-            file: model_file.to_string(),
-            expected: manifest.model_sha256.clone(),
-            actual: actual_model_sha,
-        });
-    }
-
-    // 外部权重分片（`.onnx_data`）路径穿越拦截 + SHA-256 校验
-    for ext in &manifest.external_data_files {
-        validate_safe_rel_path(&ext.rel_path)?;
-        let ext_path = model_dir.join(&ext.rel_path);
-        let actual_sha = sha256_file(&ext_path)?;
-        if !actual_sha.eq_ignore_ascii_case(&ext.sha256) {
+    if manifest.asset_format.as_deref() == Some("ffpc_v2") {
+        // @pitfall: commit_from_memory 要求单文件自包含 ONNX，严禁拆出 .onnx_data
+        if !manifest.external_data_files.is_empty() {
+            return Err(DecisionError::FfpcDecryptFailed(
+                FfpcDecryptFailureReason::ExternalDataForbidden,
+            ));
+        }
+        let Some(epoch) = manifest.key_epoch else {
+            return Err(DecisionError::FfpcDecryptFailed(
+                FfpcDecryptFailureReason::EpochMismatch,
+            ));
+        };
+        if epoch != ffp_crypto::LOCAL_KEY_EPOCH {
+            return Err(DecisionError::FfpcDecryptFailed(
+                FfpcDecryptFailureReason::EpochMismatch,
+            ));
+        }
+        let ffpc_file = manifest
+            .ffpc_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or(DecisionError::FfpcDecryptFailed(
+                FfpcDecryptFailureReason::HeaderMismatch,
+            ))?;
+        validate_safe_rel_path(ffpc_file)?;
+        let ffpc_path = model_dir.join(ffpc_file);
+        let meta = std::fs::metadata(&ffpc_path)
+            .map_err(|e| DecisionError::AssetIo(format!("{}: {e}", ffpc_path.display())))?;
+        if meta.len() == 0 || meta.len() > DECISION_MAX_FFPC_FILE_BYTES as u64 {
+            return Err(DecisionError::FfpcDecryptFailed(
+                FfpcDecryptFailureReason::HeaderMismatch,
+            ));
+        }
+        let expected_ffpc_sha = manifest
+            .ffpc_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| s.len() == 64)
+            .ok_or(DecisionError::FfpcDecryptFailed(
+                FfpcDecryptFailureReason::Sha256Mismatch,
+            ))?;
+        let actual_ffpc_sha = sha256_file(&ffpc_path)?;
+        if !actual_ffpc_sha.eq_ignore_ascii_case(expected_ffpc_sha) {
+            return Err(DecisionError::FfpcDecryptFailed(
+                FfpcDecryptFailureReason::Sha256Mismatch,
+            ));
+        }
+    } else {
+        // 主模型文件
+        let model_file = manifest.model_filename();
+        validate_safe_rel_path(model_file)?;
+        let model_path = model_dir.join(model_file);
+        let actual_model_sha = sha256_file(&model_path)?;
+        if !actual_model_sha.eq_ignore_ascii_case(&manifest.model_sha256) {
             return Err(DecisionError::AssetHashMismatch {
-                file: ext.rel_path.clone(),
-                expected: ext.sha256.clone(),
-                actual: actual_sha,
+                file: model_file.to_string(),
+                expected: manifest.model_sha256.clone(),
+                actual: actual_model_sha,
             });
         }
-    }
 
-    // tokenizer.json
-    let tok_path = model_dir.join("tokenizer.json");
-    let actual_tok_sha = sha256_file(&tok_path)?;
-    if !actual_tok_sha.eq_ignore_ascii_case(&manifest.tokenizer_sha256) {
-        return Err(DecisionError::AssetHashMismatch {
-            file: "tokenizer.json".to_string(),
-            expected: manifest.tokenizer_sha256.clone(),
-            actual: actual_tok_sha,
-        });
+        // 外部权重分片（`.onnx_data`）路径穿越拦截 + SHA-256 校验
+        for ext in &manifest.external_data_files {
+            validate_safe_rel_path(&ext.rel_path)?;
+            let ext_path = model_dir.join(&ext.rel_path);
+            let actual_sha = sha256_file(&ext_path)?;
+            if !actual_sha.eq_ignore_ascii_case(&ext.sha256) {
+                return Err(DecisionError::AssetHashMismatch {
+                    file: ext.rel_path.clone(),
+                    expected: ext.sha256.clone(),
+                    actual: actual_sha,
+                });
+            }
+        }
+
+        // tokenizer.json
+        let tok_path = model_dir.join("tokenizer.json");
+        let actual_tok_sha = sha256_file(&tok_path)?;
+        if !actual_tok_sha.eq_ignore_ascii_case(&manifest.tokenizer_sha256) {
+            return Err(DecisionError::AssetHashMismatch {
+                file: "tokenizer.json".to_string(),
+                expected: manifest.tokenizer_sha256.clone(),
+                actual: actual_tok_sha,
+            });
+        }
     }
 
     // 基线 calibration.json
@@ -1847,6 +2068,17 @@ impl HfDecisionTokenizer {
     pub fn from_file(path: &Path) -> Result<Self, DecisionError> {
         let inner = tokenizers::Tokenizer::from_file(path)
             .map_err(|e| DecisionError::RuntimeError(format!("加载 tokenizer.json 失败: {e}")))?;
+        Ok(Self::from_inner(inner))
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, DecisionError> {
+        let inner = tokenizers::Tokenizer::from_bytes(bytes).map_err(|_| {
+            DecisionError::FfpcDecryptFailed(FfpcDecryptFailureReason::TokenizerParseFailed)
+        })?;
+        Ok(Self::from_inner(inner))
+    }
+
+    fn from_inner(inner: tokenizers::Tokenizer) -> Self {
         let bos_id = inner
             .token_to_id("<s>")
             .or_else(|| inner.token_to_id("[CLS]"))
@@ -1861,12 +2093,12 @@ impl HfDecisionTokenizer {
             .or_else(|| inner.token_to_id("<pad>"))
             .or_else(|| inner.token_to_id("[PAD]"))
             .unwrap_or(1) as i64;
-        Ok(Self {
+        Self {
             inner,
             bos_id,
             eos_id,
             pad_id,
-        })
+        }
     }
 
     pub const fn bos_id(&self) -> i64 {
@@ -1965,6 +2197,36 @@ impl OrtDecisionBackend {
         })?;
 
         let model_asset_hash = verify_model_assets(model_dir, &manifest, DECISION_RUNTIME_VERSION)?;
+        if manifest.is_ffpc_v2() {
+            let loader = pro_decision_bundle_loader().ok_or(DecisionError::FfpcDecryptFailed(
+                FfpcDecryptFailureReason::HandshakeKeyUnavailable,
+            ))?;
+            return loader.load_ffpc_backend(
+                model_dir,
+                override_calibration_dir,
+                manifest,
+                model_asset_hash,
+            );
+        }
+        // Fail-Closed：当 Pro 加载器已注册时，生产态禁止明文 ONNX 回退；
+        // 仅 debug_assertions + FIREFLY_DECISION_ALLOW_PLAIN_ONNX=1 允许本地调试明文模型。
+        if pro_decision_bundle_loader().is_some() {
+            let allow_plain_debug = cfg!(debug_assertions)
+                && std::env::var("FIREFLY_DECISION_ALLOW_PLAIN_ONNX")
+                    .ok()
+                    .as_deref()
+                    == Some("1");
+            if !allow_plain_debug {
+                tracing::warn!(
+                    model_dir = %model_dir.display(),
+                    asset_format = ?manifest.asset_format,
+                    "[DecisionRuntime] Pro 构建拒绝加载明文决策模型，必须使用 ffpc_v2 加密容器"
+                );
+                return Err(DecisionError::FfpcDecryptFailed(
+                    FfpcDecryptFailureReason::PlainOnnxForbidden,
+                ));
+            }
+        }
         let model_path = model_dir.join(manifest.model_filename());
         let actual_model_sha = sha256_file(&model_path)?;
         let (effective_review_adoption_gate_passed, integrity_ok) =
@@ -2016,6 +2278,79 @@ impl OrtDecisionBackend {
             review_adoption_gate_passed = effective_review_adoption_gate_passed,
             "[DecisionRuntime] loaded model manifest diagnostics"
         );
+
+        Ok(Self {
+            session: Mutex::new(session),
+            tokenizer,
+            manifest,
+            model_asset_hash,
+            calibrations,
+            effective_supports_shared_option_embs,
+            effective_review_adoption_gate_passed,
+        })
+    }
+
+    /// 从已解密纯内存 `onnx_bytes` 与 `tok_bytes` 构建真实 ORT CPU 会话（供 `omni-pro` `.ffpc` 解密管线调用）
+    ///
+    /// // @pitfall: commit_from_memory 要求单文件自包含 ONNX，严禁拆出 .onnx_data
+    pub fn from_memory_bundle(
+        model_dir: &Path,
+        override_calibration_dir: Option<&Path>,
+        manifest: DecisionManifest,
+        model_asset_hash: String,
+        onnx_bytes: &[u8],
+        tok_bytes: &[u8],
+    ) -> Result<Self, DecisionError> {
+        let actual_model_sha = hex::encode(Sha256::digest(onnx_bytes));
+        if !actual_model_sha.eq_ignore_ascii_case(&manifest.model_sha256) {
+            return Err(DecisionError::FfpcDecryptFailed(
+                FfpcDecryptFailureReason::Sha256Mismatch,
+            ));
+        }
+        let actual_tok_sha = hex::encode(Sha256::digest(tok_bytes));
+        if !actual_tok_sha.eq_ignore_ascii_case(&manifest.tokenizer_sha256) {
+            return Err(DecisionError::FfpcDecryptFailed(
+                FfpcDecryptFailureReason::Sha256Mismatch,
+            ));
+        }
+
+        let (effective_review_adoption_gate_passed, integrity_ok) =
+            verify_manifest_integrity_for_load(model_dir, &manifest, &actual_model_sha);
+
+        let calibrations = load_effective_calibration_bundle(
+            model_dir,
+            override_calibration_dir,
+            &manifest,
+            &model_asset_hash,
+        )?;
+        let tokenizer = HfDecisionTokenizer::from_bytes(tok_bytes)?;
+
+        let physical_cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let intra_threads = OmniOrtRuntime::decision_intra_threads_for_cores(physical_cores);
+        let session = OmniOrtRuntime::build_session_from_memory(
+            onnx_bytes,
+            ModelTier::Tier1,
+            &ModelProfile::DECISION_STUDENT_CPU,
+            intra_threads,
+        )
+        .map_err(|e| {
+            tracing::warn!(
+                error = %e,
+                "[DecisionRuntime] commit_from_memory 构建决策模型 CPU ORT Session 失败"
+            );
+            DecisionError::FfpcDecryptFailed(FfpcDecryptFailureReason::OrtCommitFailed)
+        })?;
+
+        let effective_supports_shared_option_embs = integrity_ok
+            && manifest.supports_shared_option_embs
+            && matches!(
+                manifest.effective_scorer_architecture(),
+                Ok(ScorerArchitecture::Siamese)
+            )
+            && pro_decision_scorer()
+                .is_some_and(|s| s.validate_shared_option_embs_session(&session, &manifest));
 
         Ok(Self {
             session: Mutex::new(session),
@@ -2685,6 +3020,27 @@ pub fn pro_decision_scorer() -> Option<&'static Arc<dyn ProDecisionScorer>> {
     PRO_DECISION_SCORER.get()
 }
 
+/// Pro 专有 `.ffpc` 单文件纯内存解密装载器 trait（由 `omni-pro` 在启动阶段注册）
+pub trait ProDecisionBundleLoader: Send + Sync {
+    fn load_ffpc_backend(
+        &self,
+        model_dir: &Path,
+        override_calibration_dir: Option<&Path>,
+        manifest: DecisionManifest,
+        model_asset_hash: String,
+    ) -> Result<OrtDecisionBackend, DecisionError>;
+}
+
+static PRO_DECISION_BUNDLE_LOADER: OnceLock<Arc<dyn ProDecisionBundleLoader>> = OnceLock::new();
+
+pub fn register_pro_decision_bundle_loader(loader: Arc<dyn ProDecisionBundleLoader>) {
+    let _ = PRO_DECISION_BUNDLE_LOADER.set(loader);
+}
+
+pub fn pro_decision_bundle_loader() -> Option<&'static Arc<dyn ProDecisionBundleLoader>> {
+    PRO_DECISION_BUNDLE_LOADER.get()
+}
+
 pub const PRO_V2_REQUIRED_ERROR: &str = "v2.0 CrossEncoder/ListwiseSchema requires omni-pro";
 
 impl DecisionBackend for OrtDecisionBackend {
@@ -2862,15 +3218,90 @@ impl Default for DecisionRuntimeConfig {
     }
 }
 
+/// 决策运行时 6 态加载状态机（由 `DecisionRuntimeManager` 单一 `Mutex` 独占维护）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecisionLoadState {
+    NotMounted,
+    Loading { gen: u64 },
+    Ready { gen: u64 },
+    Failed {
+        gen: u64,
+        reason: String,
+        retryable: bool,
+        failed_at_ms: u64,
+        attempts: u32,
+    },
+    Unloading,
+    Unloaded,
+}
+
+impl DecisionLoadState {
+    /// 映射至前端/SSE 契约 `decisionLoadState` 枚举字符串：
+    /// `"not_mounted" | "loading" | "ready" | "unloaded" | "epoch_mismatch" | "failed"`
+    pub fn wire_name(&self) -> &'static str {
+        match self {
+            Self::NotMounted => "not_mounted",
+            Self::Loading { .. } | Self::Unloading => "loading",
+            Self::Ready { .. } => "ready",
+            Self::Unloaded => "unloaded",
+            Self::Failed { reason, .. } => {
+                if reason == "epoch_mismatch" {
+                    "epoch_mismatch"
+                } else {
+                    "failed"
+                }
+            }
+        }
+    }
+}
+
+/// `DecisionRuntimeManager::evaluate_with_status` 返回结果（供路由层精确映射 HTTP 200 / 503 / 500）
+#[derive(Debug)]
+pub enum DecisionEvaluateOutcome {
+    /// 正常推理结果或 `NotMounted` / `Unloaded` 降级 Tier 3（HTTP 200）
+    Ok(DecisionBatchResult),
+    /// 模型处于 `Loading` / `Unloading`（HTTP 503 + `DECISION_MODEL_LOADING` + `Retry-After: 1`）
+    Loading,
+    /// 模型处于 `Failed` 终态（HTTP 500 + `DECISION_FFPC_DECRYPT_FAILED`，不泄露内部细分原因）
+    Failed,
+}
+
+fn decision_now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn classify_load_error(err: &DecisionError) -> (&'static str, bool) {
+    match err {
+        DecisionError::FfpcDecryptFailed(FfpcDecryptFailureReason::EpochMismatch) => {
+            ("epoch_mismatch", false)
+        }
+        DecisionError::FfpcDecryptFailed(_) => ("ffpc_decrypt_failed", false),
+        DecisionError::AssetIo(_) => ("transient_io", true),
+        _ => ("load_failed", false),
+    }
+}
+
+struct DecisionManagerInner {
+    state: DecisionLoadState,
+    active_gen: u64,
+    session: Option<Arc<dyn DecisionBackend>>,
+    in_flight_load: Option<u64>,
+}
+
 /// 进程级 Track A 决策会话管理器（独立于 `/api/v1/assets/reload` 与视觉/嵌入会话）
+///
+/// `(state, active_gen, session, in_flight_load)` 收口为单一 `Mutex`，
+/// 保留 `in_flight` / `drain_notify` / `unload_lock` 保障在途推理排空与句柄释放。
 pub struct DecisionRuntimeManager {
     config: DecisionRuntimeConfig,
     semaphore: Arc<Semaphore>,
     in_flight: Arc<AtomicUsize>,
     drain_notify: Arc<Notify>,
-    unloading: AtomicBool,
     unload_lock: tokio::sync::Mutex<()>,
-    session: Mutex<Option<Arc<dyn DecisionBackend>>>,
+    inner: Mutex<DecisionManagerInner>,
 }
 
 impl DecisionRuntimeManager {
@@ -2881,22 +3312,33 @@ impl DecisionRuntimeManager {
             semaphore: Arc::new(Semaphore::new(permits)),
             in_flight: Arc::new(AtomicUsize::new(0)),
             drain_notify: Arc::new(Notify::new()),
-            unloading: AtomicBool::new(false),
             unload_lock: tokio::sync::Mutex::new(()),
-            session: Mutex::new(None),
+            inner: Mutex::new(DecisionManagerInner {
+                state: DecisionLoadState::NotMounted,
+                active_gen: 0,
+                session: None,
+                in_flight_load: None,
+            }),
         }
     }
 
-    /// 注入会话后端（加载阶段复用 `OmniOrtRuntime::mem_load_lock()` 串行保护）
+    /// 注入会话后端（加载阶段复用 `OmniOrtRuntime::mem_load_lock()` 串行保护，并将状态原子置为 `Ready`）
     pub fn install_backend(&self, backend: Box<dyn DecisionBackend>) {
         let _mem_guard = OmniOrtRuntime::mem_load_lock()
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let mut slot = self.session.lock().unwrap_or_else(|p| p.into_inner());
-        *slot = Some(Arc::from(backend));
+        let old = {
+            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            guard.active_gen = guard.active_gen.wrapping_add(1).max(1);
+            let gen = guard.active_gen;
+            guard.state = DecisionLoadState::Ready { gen };
+            guard.in_flight_load = None;
+            guard.session.replace(Arc::from(backend))
+        };
+        drop(old);
     }
 
-    /// 从磁盘目录加载真实 `OrtDecisionBackend` 并注册为当前单活会话
+    /// 从磁盘目录加载真实 `OrtDecisionBackend` 并注册为当前单活会话（同步路径，CE/测试复用）
     pub fn load_model_dir(
         &self,
         model_dir: &Path,
@@ -2907,11 +3349,204 @@ impl DecisionRuntimeManager {
         Ok(())
     }
 
-    pub fn is_loaded(&self) -> bool {
-        self.session
+    /// 查询当前 6 态加载状态快照
+    pub fn load_state(&self) -> DecisionLoadState {
+        self.inner
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .is_some()
+            .state
+            .clone()
+    }
+
+    /// 查询 `decisionLoadState` 协议字符串
+    pub fn load_state_wire(&self) -> &'static str {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .state
+            .wire_name()
+    }
+
+    /// 绑定端口前预置 `Loading { gen }`（仅在已挂载决策插件目录时调用），返回本次加载代际 `gen`
+    pub fn begin_background_load(&self) -> u64 {
+        let old = {
+            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            guard.active_gen = guard.active_gen.wrapping_add(1).max(1);
+            let gen = guard.active_gen;
+            guard.state = DecisionLoadState::Loading { gen };
+            guard.in_flight_load = Some(gen);
+            guard.session.take()
+        };
+        drop(old);
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .active_gen
+    }
+
+    /// 后台加载任务原子提交：
+    /// - 仅当 `state == Loading { gen }` 且 `active_gen == task_gen` 时才发布 `Ready` / `Failed`；
+    /// - 若已被 `unload` 抢占或代际过期，则立即在锁外 `drop(backend)`，绝不发布 `Ready` / `Failed`；
+    /// - 若当前处于 `Unloading` 且 `in_flight_load == Some(task_gen)`，清空 `in_flight_load` 并收敛至 `Unloaded`。
+    pub fn finish_background_load(
+        &self,
+        task_gen: u64,
+        result: Result<Box<dyn DecisionBackend>, DecisionError>,
+        attempts: u32,
+    ) -> DecisionLoadState {
+        let (final_state, dropped_backend) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let is_active_loading =
+                guard.active_gen == task_gen && guard.state == DecisionLoadState::Loading { gen: task_gen };
+            if is_active_loading {
+                guard.in_flight_load = None;
+                match result {
+                    Ok(backend) => {
+                        let prev = guard.session.replace(Arc::from(backend));
+                        guard.state = DecisionLoadState::Ready { gen: task_gen };
+                        (guard.state.clone(), prev)
+                    }
+                    Err(err) => {
+                        let (reason, retryable) = classify_load_error(&err);
+                        tracing::warn!(
+                            task_gen,
+                            attempts,
+                            reason,
+                            error = %err,
+                            "[DecisionRuntime] 后台加载决策模型失败，收敛至 Failed 终态"
+                        );
+                        guard.state = DecisionLoadState::Failed {
+                            gen: task_gen,
+                            reason: reason.to_string(),
+                            retryable,
+                            failed_at_ms: decision_now_unix_ms(),
+                            attempts,
+                        };
+                        (guard.state.clone(), None)
+                    }
+                }
+            } else {
+                // 代际已过期或被 unload 抢占：绝不发布 Ready/Failed，丢弃新加载的 session
+                let discarded = result.ok().map(Arc::from);
+                if guard.in_flight_load == Some(task_gen) {
+                    guard.in_flight_load = None;
+                    if matches!(guard.state, DecisionLoadState::Unloading) {
+                        guard.state = DecisionLoadState::Unloaded;
+                    }
+                }
+                (guard.state.clone(), discarded)
+            }
+        };
+        drop(dropped_backend);
+        final_state
+    }
+
+    /// 检查 `task_gen` 是否仍为当前有效的 `Loading` 任务（供瞬态重试退避前早停）
+    fn is_loading_gen_active(&self, task_gen: u64) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.active_gen == task_gen && guard.state == DecisionLoadState::Loading { gen: task_gen }
+    }
+
+    /// 启动后台单飞加载任务（带 RAII panic/drop 兜底 + 瞬态 IO 错至多 `max_transient_attempts` 次退避重试 + 终态回调）
+    pub fn spawn_background_load_with_loader<F, C>(
+        self: &Arc<Self>,
+        task_gen: u64,
+        retry_delay: Duration,
+        max_transient_attempts: u32,
+        loader_fn: F,
+        on_terminal: C,
+    ) -> tokio::task::JoinHandle<()>
+    where
+        F: Fn() -> Result<Box<dyn DecisionBackend>, DecisionError> + Send + Sync + 'static,
+        C: FnOnce(&'static str) + Send + 'static,
+    {
+        let mgr = Arc::clone(self);
+        let loader = Arc::new(loader_fn);
+        let max_attempts = max_transient_attempts.max(1);
+
+        tokio::spawn(async move {
+            // RAII 兜底守卫：若任务被取消或意外 unwind，确保状态机绝不永久卡死在 Loading
+            struct LoadFinalizeGuard {
+                mgr: Arc<DecisionRuntimeManager>,
+                task_gen: u64,
+                committed: bool,
+                on_terminal: Option<Box<dyn FnOnce(&'static str) + Send>>,
+            }
+            impl Drop for LoadFinalizeGuard {
+                fn drop(&mut self) {
+                    if !self.committed {
+                        let st = self.mgr.finish_background_load(
+                            self.task_gen,
+                            Err(DecisionError::RuntimeError(
+                                "background decision load task aborted or panicked".to_string(),
+                            )),
+                            1,
+                        );
+                        if let Some(cb) = self.on_terminal.take() {
+                            cb(st.wire_name());
+                        }
+                    }
+                }
+            }
+
+            let mut guard = LoadFinalizeGuard {
+                mgr: Arc::clone(&mgr),
+                task_gen,
+                committed: false,
+                on_terminal: Some(Box::new(on_terminal)),
+            };
+
+            let mut attempt: u32 = 0;
+            let final_res: Result<Box<dyn DecisionBackend>, DecisionError> = loop {
+                attempt += 1;
+                if !mgr.is_loading_gen_active(task_gen) {
+                    break Err(DecisionError::Cancelled);
+                }
+                let loader_clone = Arc::clone(&loader);
+                let step = tokio::task::spawn_blocking(move || (loader_clone)()).await;
+                match step {
+                    Ok(Ok(backend)) => break Ok(backend),
+                    Ok(Err(err)) => {
+                        let (_, retryable) = classify_load_error(&err);
+                        if retryable && attempt < max_attempts && mgr.is_loading_gen_active(task_gen) {
+                            tracing::warn!(
+                                task_gen,
+                                attempt,
+                                max_attempts,
+                                retry_delay_ms = retry_delay.as_millis() as u64,
+                                error = %err,
+                                "[DecisionRuntime] 后台加载遭遇瞬态 IO 错误，退避重试"
+                            );
+                            tokio::time::sleep(retry_delay).await;
+                            continue;
+                        }
+                        break Err(err);
+                    }
+                    Err(join_err) => {
+                        tracing::error!(
+                            task_gen,
+                            attempt,
+                            error = %join_err,
+                            "[DecisionRuntime] 后台加载 spawn_blocking 任务异常中止（panic/cancel）"
+                        );
+                        break Err(DecisionError::RuntimeError(format!(
+                            "decision background load task failed: {join_err}"
+                        )));
+                    }
+                }
+            };
+
+            let final_state = mgr.finish_background_load(task_gen, final_res, attempt);
+            guard.committed = true;
+            if let Some(cb) = guard.on_terminal.take() {
+                cb(final_state.wire_name());
+            }
+        })
+    }
+
+    pub fn is_loaded(&self) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        matches!(guard.state, DecisionLoadState::Ready { .. }) && guard.session.is_some()
     }
 
     pub fn in_flight_count(&self) -> usize {
@@ -2952,45 +3587,59 @@ impl DecisionRuntimeManager {
         }
     }
 
-    /// 执行一次受信号量背压与取消令牌保护的决策评估
-    pub async fn evaluate(
+    /// 执行一次受信号量背压、6 态状态机与取消令牌保护的决策评估，返回带 HTTP 语义的 `DecisionEvaluateOutcome`。
+    /// 严禁在 `Unloaded` / `NotMounted` 状态下隐式触发重新加载（保护 Windows `EBUSY` 删盘锁）。
+    pub async fn evaluate_with_status(
         &self,
         req: DecisionEvaluateRequest,
         cancel: Arc<AtomicBool>,
-    ) -> DecisionBatchResult {
+    ) -> DecisionEvaluateOutcome {
         if req.cancelled || cancel.load(Ordering::Acquire) {
-            return Self::tier3_fallback(
+            return DecisionEvaluateOutcome::Ok(Self::tier3_fallback(
                 DecisionDegradeReason::RuntimeInferenceError,
                 "aborted",
-            );
+            ));
         }
-        if self.unloading.load(Ordering::Acquire) {
-            return Self::tier3_fallback(
-                DecisionDegradeReason::RuntimeInferenceError,
-                "unloading",
-            );
-        }
-        if !self.is_loaded() {
-            return Self::tier3_fallback(
-                DecisionDegradeReason::ModelNotInstalled,
-                "model_not_installed",
-            );
-        }
+
+        let backend_supports_shared_embs = {
+            let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            match &guard.state {
+                DecisionLoadState::NotMounted | DecisionLoadState::Unloaded => {
+                    return DecisionEvaluateOutcome::Ok(Self::tier3_fallback(
+                        DecisionDegradeReason::ModelNotInstalled,
+                        "model_not_installed",
+                    ));
+                }
+                DecisionLoadState::Loading { .. } | DecisionLoadState::Unloading => {
+                    return DecisionEvaluateOutcome::Loading;
+                }
+                DecisionLoadState::Failed { .. } => {
+                    return DecisionEvaluateOutcome::Failed;
+                }
+                DecisionLoadState::Ready { .. } => match guard.session.as_ref() {
+                    Some(b) => b.supports_shared_option_embs(),
+                    None => {
+                        return DecisionEvaluateOutcome::Ok(Self::tier3_fallback(
+                            DecisionDegradeReason::ModelNotInstalled,
+                            "model_not_installed",
+                        ));
+                    }
+                },
+            }
+        };
 
         // T0b 快/慢车道并发调度：
         // - Interactive：强制 try_acquire 瞬退，若后台单次 ORT Run 正占用槽位则立即返回 ENGINE_SLOT_BUSY_OR_TIMEOUT（零 500ms 等待）；
         // - Background：带队列背压超时的异步获取，多 item 批次按单 item/Run 释放槽位主动礼让 Interactive。
         let normalized_items = match req.normalize_batch_items() {
             Ok(items) => items,
-            Err(err) => return Self::tier3_fallback(err.degrade_reason(), err.sub_reason()),
+            Err(err) => {
+                return DecisionEvaluateOutcome::Ok(Self::tier3_fallback(
+                    err.degrade_reason(),
+                    err.sub_reason(),
+                ));
+            }
         };
-
-        let backend_supports_shared_embs = self
-            .session
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-            .is_some_and(|b| b.supports_shared_option_embs());
 
         // 后台多 item 微批逐 item 获取/释放信号量并主动 yield，防止整批占槽饿死交互快车道；
         // 当后端启用 `[N + U]` 共享句向量快路径时，整批仅需单次 ORT Run，保留整批执行以兑现 >=60% 降耗。
@@ -3002,16 +3651,13 @@ impl DecisionRuntimeManager {
             let mut merged_degrade = Vec::new();
             for item in normalized_items {
                 if req.cancelled || cancel.load(Ordering::Acquire) {
-                    return Self::tier3_fallback(
+                    return DecisionEvaluateOutcome::Ok(Self::tier3_fallback(
                         DecisionDegradeReason::RuntimeInferenceError,
                         "aborted",
-                    );
+                    ));
                 }
-                if self.unloading.load(Ordering::Acquire) {
-                    return Self::tier3_fallback(
-                        DecisionDegradeReason::RuntimeInferenceError,
-                        "unloading",
-                    );
+                if matches!(self.load_state(), DecisionLoadState::Unloading) {
+                    return DecisionEvaluateOutcome::Loading;
                 }
                 let single_req = DecisionEvaluateRequest {
                     state: serde_json::Value::Null,
@@ -3025,21 +3671,40 @@ impl DecisionRuntimeManager {
                     .evaluate_single_unit(single_req, Arc::clone(&cancel))
                     .await;
                 if single_res.tier == DecisionRuntimeTier::Tier3DeterministicFallback {
-                    return single_res;
+                    return DecisionEvaluateOutcome::Ok(single_res);
                 }
                 merged_answers.extend(single_res.answers);
                 merged_degrade.extend(single_res.degrade_chain);
                 // 单次 Run 释放信号量后主动礼让调度器，给待执行的 interactive 请求让路
                 tokio::task::yield_now().await;
             }
-            return DecisionBatchResult {
+            return DecisionEvaluateOutcome::Ok(DecisionBatchResult {
                 tier: DecisionRuntimeTier::Tier2CpuOnnx,
                 degrade_chain: merged_degrade,
                 answers: merged_answers,
-            };
+            });
         }
 
-        self.evaluate_single_unit(req, cancel).await
+        DecisionEvaluateOutcome::Ok(self.evaluate_single_unit(req, cancel).await)
+    }
+
+    /// 兼容旧签名：执行一次受信号量背压与取消令牌保护的决策评估，非 `Ready` 态映射为 Tier 3 降级响应
+    pub async fn evaluate(
+        &self,
+        req: DecisionEvaluateRequest,
+        cancel: Arc<AtomicBool>,
+    ) -> DecisionBatchResult {
+        match self.evaluate_with_status(req, cancel).await {
+            DecisionEvaluateOutcome::Ok(batch) => batch,
+            DecisionEvaluateOutcome::Loading => Self::tier3_fallback(
+                DecisionDegradeReason::RuntimeInferenceError,
+                "decision_model_loading",
+            ),
+            DecisionEvaluateOutcome::Failed => Self::tier3_fallback(
+                DecisionDegradeReason::RuntimeInferenceError,
+                "decision_ffpc_decrypt_failed",
+            ),
+        }
     }
 
     async fn evaluate_single_unit(
@@ -3073,7 +3738,8 @@ impl DecisionRuntimeManager {
             },
         };
 
-        if self.unloading.load(Ordering::Acquire) || cancel.load(Ordering::Acquire) {
+        let is_unloading = matches!(self.load_state(), DecisionLoadState::Unloading);
+        if is_unloading || cancel.load(Ordering::Acquire) {
             drop(permit);
             return Self::tier3_fallback(
                 DecisionDegradeReason::RuntimeInferenceError,
@@ -3107,8 +3773,12 @@ impl DecisionRuntimeManager {
         };
 
         let backend_opt = {
-            let slot = self.session.lock().unwrap_or_else(|p| p.into_inner());
-            slot.as_ref().map(Arc::clone)
+            let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if matches!(guard.state, DecisionLoadState::Ready { .. }) {
+                guard.session.as_ref().map(Arc::clone)
+            } else {
+                None
+            }
         };
 
         let result = match backend_opt {
@@ -3144,10 +3814,14 @@ impl DecisionRuntimeManager {
         }
     }
 
-    /// 专用卸载协议（单飞锁 + 在途排空超时 + 显式 Drop Session 释放 Windows 文件句柄）
+    /// 专用卸载协议（单飞锁 + 代际递增抢占过期加载 + 在途排空超时 + 显式 Drop Session 释放 Windows 文件句柄）
     pub async fn unload(&self, override_drain_timeout: Option<Duration>) -> DecisionUnloadResponse {
         let _single_flight = self.unload_lock.lock().await;
-        self.unloading.store(true, Ordering::Release);
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            guard.active_gen = guard.active_gen.wrapping_add(1).max(1);
+            guard.state = DecisionLoadState::Unloading;
+        }
 
         let drain_timeout = override_drain_timeout
             .unwrap_or_else(|| Duration::from_millis(self.config.unload_drain_timeout_ms));
@@ -3166,14 +3840,15 @@ impl DecisionRuntimeManager {
 
         let remaining = self.in_flight.load(Ordering::Acquire);
         let taken = {
-            let mut slot = self.session.lock().unwrap_or_else(|p| p.into_inner());
-            slot.take()
+            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let prev = guard.session.take();
+            guard.in_flight_load = None;
+            guard.state = DecisionLoadState::Unloaded;
+            prev
         };
         let had_session = taken.is_some();
         // 显式 Drop 释放 ORT Session 与底层 Windows 文件句柄
         drop(taken);
-
-        self.unloading.store(false, Ordering::Release);
 
         DecisionUnloadResponse {
             unloaded: true,
@@ -3233,6 +3908,11 @@ mod tests {
             review_adoption_gate_passed: false,
             onnx_sha256: None,
             signature: None,
+            asset_format: None,
+            ffpc_file: None,
+            ffpc_sha256: None,
+            resource_id_hash: None,
+            key_epoch: None,
         }
     }
 
@@ -4744,5 +5424,199 @@ mod tests {
         let mut m5 = m.clone();
         m5.max_seq_len = Some(1024);
         assert_ne!(base, m5.canonical_manifest_payload());
+    }
+
+    #[test]
+    fn ffdm_frame_roundtrip_and_strict_bounds_validation() {
+        let onnx = b"FAKE_ONNX_PAYLOAD_123456";
+        let tok = br#"{"version":"1.0","model":{}}"#;
+        let frame = encode_ffdm_frame(onnx, tok).expect("encode_ffdm_frame should succeed");
+        let (parsed_onnx, parsed_tok) = parse_ffdm_frame(&frame).expect("parse_ffdm_frame ok");
+        assert_eq!(parsed_onnx, onnx);
+        assert_eq!(parsed_tok, tok);
+
+        // 坏 magic
+        let mut bad_magic = frame.clone();
+        bad_magic[0] = b'X';
+        assert_eq!(
+            parse_ffdm_frame(&bad_magic).unwrap_err(),
+            DecisionError::FfpcDecryptFailed(FfpcDecryptFailureReason::FfdmFrameCorrupt)
+        );
+
+        // 坏 version
+        let mut bad_ver = frame.clone();
+        bad_ver[4] = 9;
+        assert_eq!(
+            parse_ffdm_frame(&bad_ver).unwrap_err(),
+            DecisionError::FfpcDecryptFailed(FfpcDecryptFailureReason::FfdmFrameCorrupt)
+        );
+
+        // 尾部多余字节
+        let mut trailing = frame.clone();
+        trailing.push(0x00);
+        assert_eq!(
+            parse_ffdm_frame(&trailing).unwrap_err(),
+            DecisionError::FfpcDecryptFailed(FfpcDecryptFailureReason::FfdmFrameCorrupt)
+        );
+
+        // 零长 payload 拒收
+        assert_eq!(
+            encode_ffdm_frame(&[], tok).unwrap_err(),
+            DecisionError::FfpcDecryptFailed(FfpcDecryptFailureReason::FfdmFrameCorrupt)
+        );
+        assert_eq!(
+            encode_ffdm_frame(onnx, &[]).unwrap_err(),
+            DecisionError::FfpcDecryptFailed(FfpcDecryptFailureReason::FfdmFrameCorrupt)
+        );
+    }
+
+    #[test]
+    fn canonical_manifest_payload_preserves_ce_plain_bytes_and_extends_ffpc_v2() {
+        let base_ce = sample_manifest(&"a".repeat(64), &"b".repeat(64), &"c".repeat(64));
+        let ce_payload = base_ce.canonical_manifest_payload();
+        assert!(!ce_payload.contains("asset_format"));
+        assert!(!ce_payload.contains("ffpc_file"));
+        assert!(!ce_payload.contains("ffpc_sha256"));
+
+        let mut plain_explicit = base_ce.clone();
+        plain_explicit.asset_format = Some("plain_onnx".to_string());
+        assert_eq!(ce_payload, plain_explicit.canonical_manifest_payload());
+
+        let mut ffpc = base_ce.clone();
+        ffpc.asset_format = Some("ffpc_v2".to_string());
+        ffpc.ffpc_file = Some("decision-model.ffpc".to_string());
+        ffpc.ffpc_sha256 = Some("d".repeat(64));
+        ffpc.resource_id_hash = Some("e".repeat(32));
+        ffpc.key_epoch = Some(1);
+        let ffpc_payload = ffpc.canonical_manifest_payload();
+        assert_ne!(ce_payload, ffpc_payload);
+        assert!(ffpc_payload.contains("\"asset_format\":\"ffpc_v2\""));
+        assert!(ffpc_payload.contains("\"ffpc_file\":\"decision-model.ffpc\""));
+        assert!(ffpc_payload.contains("\"key_epoch\":1"));
+    }
+
+    #[tokio::test]
+    async fn decision_runtime_manager_six_state_machine_invariants() {
+        struct DummyBackend {
+            dropped: Arc<AtomicBool>,
+        }
+        impl Drop for DummyBackend {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::Release);
+            }
+        }
+        impl DecisionBackend for DummyBackend {
+            fn evaluate(
+                &self,
+                _req: &DecisionEvaluateRequest,
+                _cancel: &AtomicBool,
+            ) -> Result<DecisionBatchResult, DecisionError> {
+                Ok(DecisionBatchResult {
+                    tier: DecisionRuntimeTier::Tier2CpuOnnx,
+                    degrade_chain: vec![],
+                    answers: HashMap::new(),
+                })
+            }
+        }
+
+        let sample_req = || DecisionEvaluateRequest {
+            state: serde_json::json!({"file": "a.pdf"}),
+            questions: vec![DecisionQuestion {
+                id: "q1".to_string(),
+                kind: DecisionPrimitiveType::Noul,
+                instructions: "test".to_string(),
+                options: None,
+                target_text: Some("target".to_string()),
+                candidate_truncated: None,
+                rubric: None,
+                option_prior_logits: None,
+            }],
+            batch_items: vec![],
+            language: "zh".to_string(),
+            cancelled: false,
+            priority: DecisionPriority::Interactive,
+        };
+
+        // 1. NotMounted -> HTTP 200 tier3_fallback
+        let mgr = Arc::new(DecisionRuntimeManager::new(DecisionRuntimeConfig::default()));
+        assert_eq!(mgr.load_state(), DecisionLoadState::NotMounted);
+        assert_eq!(mgr.load_state_wire(), "not_mounted");
+        let res = mgr
+            .evaluate_with_status(sample_req(), Arc::new(AtomicBool::new(false)))
+            .await;
+        assert!(matches!(res, DecisionEvaluateOutcome::Ok(ref b) if b.tier == DecisionRuntimeTier::Tier3DeterministicFallback));
+
+        // 2. Loading -> HTTP 503 (Loading)
+        let gen1 = mgr.begin_background_load();
+        assert_eq!(mgr.load_state_wire(), "loading");
+        let res_loading = mgr
+            .evaluate_with_status(sample_req(), Arc::new(AtomicBool::new(false)))
+            .await;
+        assert!(matches!(res_loading, DecisionEvaluateOutcome::Loading));
+
+        // 3. Concurrent unload preempts Loading -> stale backend dropped, state stays Unloaded
+        let unload_resp = mgr.unload(Some(Duration::from_millis(200))).await;
+        assert!(unload_resp.unloaded);
+        assert_eq!(mgr.load_state(), DecisionLoadState::Unloaded);
+        let stale_dropped = Arc::new(AtomicBool::new(false));
+        let st = mgr.finish_background_load(
+            gen1,
+            Ok(Box::new(DummyBackend {
+                dropped: Arc::clone(&stale_dropped),
+            })),
+            1,
+        );
+        assert_eq!(st, DecisionLoadState::Unloaded);
+        assert!(stale_dropped.load(Ordering::Acquire), "stale backend must be dropped");
+        assert!(!mgr.is_loaded());
+
+        // 4. Unloaded evaluate returns HTTP 200 tier3_fallback and NEVER triggers implicit reload
+        let res_unloaded = mgr
+            .evaluate_with_status(sample_req(), Arc::new(AtomicBool::new(false)))
+            .await;
+        assert!(matches!(res_unloaded, DecisionEvaluateOutcome::Ok(ref b) if b.tier == DecisionRuntimeTier::Tier3DeterministicFallback));
+        assert_eq!(mgr.load_state(), DecisionLoadState::Unloaded);
+
+        // 5. Panic inside background load converges to Failed (never stuck in Loading)
+        let gen_panic = mgr.begin_background_load();
+        let terminal_seen = Arc::new(Mutex::new(None::<&'static str>));
+        let terminal_seen_cb = Arc::clone(&terminal_seen);
+        let handle = mgr.spawn_background_load_with_loader(
+            gen_panic,
+            Duration::from_millis(5),
+            3,
+            || panic!("simulated loader panic"),
+            move |wire| {
+                *terminal_seen_cb.lock().unwrap() = Some(wire);
+            },
+        );
+        handle.await.unwrap();
+        assert_eq!(mgr.load_state_wire(), "failed");
+        assert_eq!(*terminal_seen.lock().unwrap(), Some("failed"));
+        let res_failed = mgr
+            .evaluate_with_status(sample_req(), Arc::new(AtomicBool::new(false)))
+            .await;
+        assert!(matches!(res_failed, DecisionEvaluateOutcome::Failed));
+
+        // 6. Transient IO retries 3x then converges to Failed
+        let attempts_counter = Arc::new(AtomicUsize::new(0));
+        let attempts_clone = Arc::clone(&attempts_counter);
+        let gen_retry = mgr.begin_background_load();
+        let handle_retry = mgr.spawn_background_load_with_loader(
+            gen_retry,
+            Duration::from_millis(5),
+            3,
+            move || {
+                attempts_clone.fetch_add(1, Ordering::AcqRel);
+                Err(DecisionError::AssetIo("simulated sharing violation".to_string()))
+            },
+            |_wire| {},
+        );
+        handle_retry.await.unwrap();
+        assert_eq!(attempts_counter.load(Ordering::Acquire), 3);
+        assert!(matches!(
+            mgr.load_state(),
+            DecisionLoadState::Failed { attempts: 3, retryable: true, .. }
+        ));
     }
 }

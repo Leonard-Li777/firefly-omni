@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "description": "Firefly Omni Pro <-> Host anonymous-pipe AEAD handshake golden test vectors (Spec v3.0)",
+  "dev_seeds": {
+    "handshake_key_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+    "omni_half_key_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+    "desktop_half_key_hex": "3333333333333333333333333333333333333333333333333333333333333333",
+    "desktop_half_commitment_hex": "ce77eed8c1730605ca8c1e4dc729851775ac6adb45ffc2ae8e55d5f015a686fd",
+    "key_epoch": 1
+  },
+  "positive_case": {
+    "v": 1,
+    "key_epoch": 1,
+    "nonce_o_hex": "a1b2c3d4e5f60718293a4b5c6d7e8f900112233445566778899aabbccddeeff0",
+    "salt_d_hex": "0f1e2d3c4b5a69788796a5b4c3d2e1f0ffeeddccbbaa99887766554433221100",
+    "session_token_hex": "55aa66bb77cc88dd99ee00ff112233445566778899aabbccddeeff0011223344",
+    "aead_key_hex": "2b9111e2c5f5d0fa627e64482d5c122c6b798bca399af19b1ff868dc7690497d",
+    "aead_nonce_hex": "672cf0ab4f60823648e74f2d",
+    "aad_hex": "66662d70726f2d68732d76317c01000100a1b2c3d4e5f60718293a4b5c6d7e8f900112233445566778899aabbccddeeff00f1e2d3c4b5a69788796a5b4c3d2e1f0ffeeddccbbaa99887766554433221100",
+    "ct_b64": "kTv7D1/Lyimx6NAToMpEOGn/Cr1wKWR/UBaSozQaEVFmGxBcZXkhe3qmEJlQmOkpm2pJGnwiO42ub1qiobJAVV9HHmYw6HOqyyjQqZ50x1M=",
+    "effective_master_key_hex": "64a0e924b02fcd885b2ed9e08c46fb490d9745c1dae4530b3b300daefd8b92cf",
+    "ack_hex": "cc5dffd015c34f55f77e5813768e7ae78abc52e5cceb7620019084a66aa3b2e2",
+    "hello_line": "FIREFLY_PRO_HELLO:{\"v\":1,\"nonce_o_hex\":\"a1b2c3d4e5f60718293a4b5c6d7e8f900112233445566778899aabbccddeeff0\",\"key_epoch\":1}",
+    "auth_line": "{\"type\":\"desktop_auth\",\"v\":1,\"salt_d_hex\":\"0f1e2d3c4b5a69788796a5b4c3d2e1f0ffeeddccbbaa99887766554433221100\",\"ct_b64\":\"kTv7D1/Lyimx6NAToMpEOGn/Cr1wKWR/UBaSozQaEVFmGxBcZXkhe3qmEJlQmOkpm2pJGnwiO42ub1qiobJAVV9HHmYw6HOqyyjQqZ50x1M=\"}",
+    "ready_line": "FIREFLY_PRO_READY:{\"v\":1,\"ack_hex\":\"cc5dffd015c34f55f77e5813768e7ae78abc52e5cceb7620019084a66aa3b2e2\"}"
+  },
+  "negative_cases": [
+    {
+      "name": "non_canonical_base64_missing_padding",
+      "ct_b64": "kTv7D1/Lyimx6NAToMpEOGn/Cr1wKWR/UBaSozQaEVFmGxBcZXkhe3qmEJlQmOkpm2pJGnwiO42ub1qiobJAVV9HHmYw6HOqyyjQqZ50x1M",
+      "expected_exit_code": 78,
+      "expected_reason": "PRO_HANDSHAKE_PROTOCOL_VIOLATION"
+    },
+    {
+      "name": "non_canonical_base64_url_safe_or_whitespace",
+      "ct_b64": "kTv7D1/Lyimx6NAToMpEOGn/Cr1wKWR/UBaSozQaEVFmGxBcZXkhe3qmEJlQmOkpm2pJGnwiO42ub1qiobJAVV9HHmYw6HOqyyjQqZ50x1 \n",
+      "expected_exit_code": 78,
+      "expected_reason": "PRO_HANDSHAKE_PROTOCOL_VIOLATION"
+    },
+    {
+      "name": "ascii_hex_in_aad_instead_of_raw_32b",
+      "ct_b64": "kTv7D1/Lyimx6NAToMpEOGn/Cr1wKWR/UBaSozQaEVFmGxBcZXkhe3qmEJlQmOkpm2pJGnwiO42ub1qiobJAVcBrfqyM9yBbq0UsYxOD1M8=",
+      "expected_exit_code": 78,
+      "expected_reason": "PRO_HANDSHAKE_AEAD_FAILED"
+    }
+  ]
+}

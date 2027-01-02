@@ -1,17 +1,22 @@
 //! Track A 决策模型 HTTP 路由：`POST /api/v1/decision/evaluate` 与专用 `POST /api/v1/decision/unload`
+// @oss-thin-shell: HTTP status mapping (200/503/500) and background load wiring for DecisionRuntimeManager
 //!
 //! 物理隔离：独立于 `/api/v1/assets/reload` 与嵌入/视觉/搜索会话，严禁相互干扰。
 
+use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
+use axum::http::{HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Deserialize;
 
 use omni_core::decision_runtime::{
-    DecisionBatchResult, DecisionError, DecisionEvaluateRequest, DecisionRuntimeConfig,
-    DecisionRuntimeManager, DecisionTokenizer, DecisionUnloadResponse,
+    DecisionBackend, DecisionError, DecisionEvaluateOutcome, DecisionEvaluateRequest,
+    DecisionRuntimeConfig, DecisionRuntimeManager, DecisionTokenizer, DecisionUnloadResponse,
+    OrtDecisionBackend,
 };
 
 /// 进程级 Track A 决策运行时管理器（单活隔离）
@@ -20,6 +25,88 @@ static DECISION_MANAGER: LazyLock<Arc<DecisionRuntimeManager>> =
 
 pub fn decision_manager() -> Arc<DecisionRuntimeManager> {
     Arc::clone(&DECISION_MANAGER)
+}
+
+/// 当前 Track A 决策模型加载态线协议字符串：
+/// `"not_mounted" | "loading" | "ready" | "unloaded" | "epoch_mismatch" | "failed"`
+pub fn decision_load_state_wire() -> &'static str {
+    DECISION_MANAGER.load_state_wire()
+}
+
+/// 解析已挂载或环境变量指向的决策模型目录与可选校准子目录（仅返回真实存在的目录）。
+pub fn resolve_decision_model_dirs() -> Option<(PathBuf, Option<PathBuf>)> {
+    let mounted_model = [
+        "decision-model-cpu-onnx-vnni",
+        "decision-model-cpu-onnx-avx2",
+        "decision-model-cpu-onnx-arm64",
+    ]
+    .iter()
+    .find_map(|rid| {
+        omni_core::plugin_dir::resolve_mounted_dir(rid)
+            .ok()
+            .flatten()
+    });
+    let model_dir = mounted_model.or_else(|| {
+        std::env::var("OMNI_DECISION_MODEL_PATH")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    })?;
+    if !model_dir.is_dir() {
+        tracing::warn!(
+            "[DecisionRuntime] 决策模型目录不存在或非目录 ({})，跳过后台加载",
+            model_dir.display()
+        );
+        return None;
+    }
+
+    let mounted_cal = omni_core::plugin_dir::resolve_mounted_dir("decision-calibration-cpu-onnx")
+        .ok()
+        .flatten();
+    let cal_dir = mounted_cal
+        .or_else(|| {
+            std::env::var("OMNI_DECISION_CALIBRATION_PATH")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        })
+        .filter(|p| {
+            if p.is_dir() {
+                true
+            } else {
+                tracing::warn!(
+                    "[DecisionRuntime] 决策校准目录不存在或非目录 ({})，忽略覆盖",
+                    p.display()
+                );
+                false
+            }
+        });
+
+    Some((model_dir, cal_dir))
+}
+
+/// 在绑定端口后启动后台单飞加载任务（瞬态 IO 错 5s 退避最多 3 次，进入终态时调用 `on_terminal` 广播 SSE）。
+pub fn spawn_background_decision_load<C>(
+    task_gen: u64,
+    model_dir: PathBuf,
+    cal_dir: Option<PathBuf>,
+    on_terminal: C,
+) -> tokio::task::JoinHandle<()>
+where
+    C: FnOnce(&'static str) + Send + 'static,
+{
+    DECISION_MANAGER.spawn_background_load_with_loader(
+        task_gen,
+        Duration::from_secs(5),
+        3,
+        move || {
+            OrtDecisionBackend::load_from_dir(&model_dir, cal_dir.as_deref())
+                .map(|b| Box::new(b) as Box<dyn DecisionBackend>)
+        },
+        on_terminal,
+    )
 }
 
 /// 从磁盘模型目录加载真实 `OrtDecisionBackend` 到进程级单活决策运行时（支持可选独立校准子资源目录）
@@ -164,28 +251,78 @@ impl Drop for CancelOnDrop {
     }
 }
 
-/// `POST /api/v1/decision/evaluate`
-///
-/// 支持 `cancelled` 协作取消标记与 HTTP 断连取消；未安装模型 / 队列背压 / 异常均平滑返回 `tier3_deterministic_fallback`。
-pub async fn decision_evaluate_handler(
-    Json(req): Json<DecisionEvaluateRequest>,
-) -> Json<DecisionBatchResult> {
+async fn evaluate_with_http_response(
+    mgr: &DecisionRuntimeManager,
+    req: DecisionEvaluateRequest,
+    cancel: Arc<AtomicBool>,
+) -> Response {
     let started = std::time::Instant::now();
     let questions = req.total_question_count();
     let priority = req.priority;
+    match mgr.evaluate_with_status(req, cancel).await {
+        DecisionEvaluateOutcome::Ok(result) => {
+            let degraded = !result.degrade_chain.is_empty();
+            tracing::info!(
+                questions,
+                priority = ?priority,
+                elapsed_ms = started.elapsed().as_millis(),
+                tier = ?result.tier,
+                degraded,
+                "[DecisionRuntime] evaluate completed"
+            );
+            (StatusCode::OK, Json(result)).into_response()
+        }
+        DecisionEvaluateOutcome::Loading => {
+            tracing::info!(
+                questions,
+                priority = ?priority,
+                elapsed_ms = started.elapsed().as_millis(),
+                "[DecisionRuntime] evaluate rejected with 503 DECISION_MODEL_LOADING"
+            );
+            let mut resp = (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "error_code": "DECISION_MODEL_LOADING",
+                    "message": "decision model is loading in background"
+                })),
+            )
+                .into_response();
+            resp.headers_mut()
+                .insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));
+            resp
+        }
+        DecisionEvaluateOutcome::Failed => {
+            tracing::warn!(
+                questions,
+                priority = ?priority,
+                elapsed_ms = started.elapsed().as_millis(),
+                load_state = mgr.load_state_wire(),
+                "[DecisionRuntime] evaluate rejected with 500 DECISION_FFPC_DECRYPT_FAILED"
+            );
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error_code": "DECISION_FFPC_DECRYPT_FAILED",
+                    "message": "decision model asset decrypt or load failed"
+                })),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// `POST /api/v1/decision/evaluate`
+///
+/// 支持 `cancelled` 协作取消标记与 HTTP 断连取消：
+/// - `Ready` / `NotMounted` / `Unloaded`：返回 HTTP 200（`Tier2CpuOnnx` 或 `Tier3DeterministicFallback`）
+/// - `Loading` / `Unloading`：返回 HTTP 503 + `Retry-After: 1` + `DECISION_MODEL_LOADING`
+/// - `Failed`（含 `epoch_mismatch`）：返回 HTTP 500 + `DECISION_FFPC_DECRYPT_FAILED`
+pub async fn decision_evaluate_handler(
+    Json(req): Json<DecisionEvaluateRequest>,
+) -> Response {
     let cancel = Arc::new(AtomicBool::new(req.cancelled));
     let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
-    let result = DECISION_MANAGER.evaluate(req, cancel).await;
-    let degraded = !result.degrade_chain.is_empty();
-    tracing::info!(
-        questions,
-        priority = ?priority,
-        elapsed_ms = started.elapsed().as_millis(),
-        tier = ?result.tier,
-        degraded,
-        "[DecisionRuntime] evaluate completed"
-    );
-    Json(result)
+    evaluate_with_http_response(&DECISION_MANAGER, req, cancel).await
 }
 
 /// 专用 `POST /api/v1/decision/unload`
@@ -210,7 +347,7 @@ mod tests {
     use axum::routing::post;
     use axum::Router;
     use omni_core::decision_runtime::{
-        DecisionBackend, DecisionDegradeReason, DecisionRuntimeTier,
+        DecisionBackend, DecisionBatchResult, DecisionDegradeReason, DecisionRuntimeTier,
     };
     use std::collections::HashMap;
     use std::sync::atomic::Ordering;
@@ -226,7 +363,7 @@ mod tests {
                         let m = Arc::clone(&m);
                         async move {
                             let cancel = Arc::new(AtomicBool::new(req.cancelled));
-                            Json(m.evaluate(req, cancel).await)
+                            evaluate_with_http_response(&m, req, cancel).await
                         }
                     }
                 }),
@@ -462,5 +599,64 @@ mod tests {
         let _ = release_tx.send(());
         let bg_resp = bg_handle.await.unwrap();
         assert_eq!(bg_resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn decision_evaluate_maps_loading_to_503_and_failed_to_500() {
+        let mgr = Arc::new(DecisionRuntimeManager::new(DecisionRuntimeConfig::default()));
+        let app = test_router(Arc::clone(&mgr));
+
+        // 1. Loading -> 503 + Retry-After: 1 + DECISION_MODEL_LOADING
+        let gen = mgr.begin_background_load();
+        assert_eq!(mgr.load_state_wire(), "loading");
+
+        let req_loading = Request::builder()
+            .method("POST")
+            .uri("/api/v1/decision/evaluate")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"state":"s","questions":[{"id":"q1","type":"noul","instructions":"i"}],"language":"zh"}"#,
+            ))
+            .unwrap();
+        let resp_loading = app.clone().oneshot(req_loading).await.unwrap();
+        assert_eq!(resp_loading.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            resp_loading
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        let body_loading = axum::body::to_bytes(resp_loading.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json_loading: serde_json::Value = serde_json::from_slice(&body_loading).unwrap();
+        assert_eq!(json_loading["error_code"], "DECISION_MODEL_LOADING");
+
+        // 2. Failed (epoch_mismatch) -> 500 + DECISION_FFPC_DECRYPT_FAILED
+        mgr.finish_background_load(
+            gen,
+            Err(DecisionError::FfpcDecryptFailed(
+                omni_core::decision_runtime::FfpcDecryptFailureReason::EpochMismatch,
+            )),
+            1,
+        );
+        assert_eq!(mgr.load_state_wire(), "epoch_mismatch");
+
+        let req_failed = Request::builder()
+            .method("POST")
+            .uri("/api/v1/decision/evaluate")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"state":"s","questions":[{"id":"q1","type":"noul","instructions":"i"}],"language":"zh"}"#,
+            ))
+            .unwrap();
+        let resp_failed = app.oneshot(req_failed).await.unwrap();
+        assert_eq!(resp_failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body_failed = axum::body::to_bytes(resp_failed.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json_failed: serde_json::Value = serde_json::from_slice(&body_failed).unwrap();
+        assert_eq!(json_failed["error_code"], "DECISION_FFPC_DECRYPT_FAILED");
     }
 }
